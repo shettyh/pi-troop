@@ -8,13 +8,11 @@ import {
   TROOP_SUBCOMMAND_SPECS,
   formatAuditLogs,
   formatContractReviewSummary,
-  formatFooterStatus,
   formatHelpText,
   formatPauseReasonMessage,
   formatProposalsList,
   formatStatusReport,
   formatTaskInspection,
-  formatWidgetLines,
   parseTroopCommand,
   type TroopStatusSnapshotLike,
 } from "../src/cli-format.ts";
@@ -41,6 +39,7 @@ import {
   runProposalsInteractiveLoop,
 } from "../src/extension/review-flows.ts";
 import { registerTroopScrollbackRenderers } from "../src/extension/scrollback.ts";
+import { createTroopWidgetFactory } from "../src/extension/widget.ts";
 import {
   formatError,
   type ApplyIntegrationModeWithAuto,
@@ -216,11 +215,21 @@ export function createPiTroopExtension(
       snapshot: TroopStatusSnapshotLike | null,
     ): void {
       if (!ctx || !ctx.hasUI) return;
-      const lines = formatWidgetLines(snapshot);
-      ctx.ui.setWidget(WIDGET_KEY, lines.length > 0 ? lines : undefined, {
-        placement: "aboveEditor",
-      });
-      ctx.ui.setStatus(WIDGET_KEY, formatFooterStatus(snapshot));
+      if (!snapshot || snapshot.run.status === "aborted") {
+        ctx.ui.setWidget(WIDGET_KEY, undefined, { placement: "belowEditor" });
+        ctx.ui.setStatus(WIDGET_KEY, undefined);
+        return;
+      }
+      const landing = lifecycle.getLandingState();
+      const effectiveLanding =
+        landing && landing.runId === snapshot.run.id ? landing : null;
+      ctx.ui.setWidget(
+        WIDGET_KEY,
+        createTroopWidgetFactory(snapshot, { landing: effectiveLanding }),
+        { placement: "belowEditor" },
+      );
+      // Clear legacy footer status so it never duplicates or clips below the footer.
+      ctx.ui.setStatus(WIDGET_KEY, undefined);
     }
 
     const lifecycle = new TroopLifecycleCoordinator({
@@ -555,7 +564,7 @@ export function createPiTroopExtension(
         return;
       }
       lifecycle.emitUndoMilestone(snap.run.id, res);
-      refreshWidget(ctx, null);
+      refreshWidget(ctx, snap);
       const fromShort = res.revertedFromSha?.slice(0, 8) ?? "unknown";
       const toShort = res.restoredHeadSha?.slice(0, 8) ?? "unknown";
       ctx.ui.notify(
@@ -655,6 +664,7 @@ export function createPiTroopExtension(
             appliedHeadSha: res.appliedHeadSha ?? res.headSha,
           });
         }
+        refreshWidget(ctx, snap);
       }
 
       ctx.ui.notify(formatApplyResult(res), res.ok ? "info" : "error");

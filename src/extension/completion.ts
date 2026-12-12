@@ -805,15 +805,10 @@ export class TroopLifecycleCoordinator {
       const landedOnFallbackBranch = applyRes.ok && strategy === "branch";
 
       if (landedOnBranch) {
-        let cleaned = false;
         try {
           await ctrl.clean({ deleteBranches: true });
-          cleaned = true;
         } catch {
           // Best-effort cleanup after a clean landing.
-        }
-        if (cleaned) {
-          this.host.refreshWidget(ctx, null);
         }
 
         const preSha = applyRes.preApplyHeadSha ?? snapshot.run.baseCommit;
@@ -916,6 +911,7 @@ export class TroopLifecycleCoordinator {
     }
 
     this.lastLanding = landing;
+    this.host.refreshWidget(ctx, snapshot);
 
     if (ctx?.hasUI) {
       const summary = await safeGetCompletionSummary(ctrl, snapshot, landing);

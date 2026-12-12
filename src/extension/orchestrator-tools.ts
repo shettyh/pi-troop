@@ -645,20 +645,16 @@ export function registerTroopOrchestratorHooksAndTools(
               error: err,
               branchName: snap.run.integrationBranch,
             });
+            host.refreshWidget(ctx, snap);
             return textResult(err, { ok: false, action: "apply", result: res });
           }
 
           const strategy = resolveAppliedStrategy(res);
           if (strategy === "ff" || strategy === "merge") {
-            let cleaned = false;
             try {
               await ctrl.clean({ deleteBranches: true });
-              cleaned = true;
             } catch {
               // Best-effort cleanup.
-            }
-            if (cleaned) {
-              host.refreshWidget(ctx, null);
             }
             const preSha = res.preApplyHeadSha ?? snap.run.baseCommit;
             const headSha =
@@ -671,6 +667,7 @@ export function registerTroopOrchestratorHooksAndTools(
               preApplyHeadSha: preSha,
               appliedHeadSha: headSha,
             });
+            host.refreshWidget(ctx, snap);
             return textResult(
               `Applied swarm changes via ${strategy} (${shortSha(preSha)}..${shortSha(headSha)}). Use /troop undo to revert.`,
               { ok: true, action: "apply", strategy, result: res },
@@ -685,6 +682,7 @@ export function registerTroopOrchestratorHooksAndTools(
             fallbackReason: res.fallbackReason,
             appliedHeadSha: res.appliedHeadSha ?? res.headSha,
           });
+          host.refreshWidget(ctx, snap);
           return textResult(
             `Saved swarm changes to branch ${res.branchName ?? snap.run.integrationBranch}${res.fallbackReason ? ` (${res.fallbackReason})` : ""}.`,
             { ok: true, action: "apply", strategy, result: res },
@@ -710,7 +708,7 @@ export function registerTroopOrchestratorHooksAndTools(
             );
           }
           host.emitUndoMilestone(snap.run.id, res);
-          host.refreshWidget(ctx, null);
+          host.refreshWidget(ctx, snap);
           return textResult(
             `Reverted swarm wave ${snap.run.id}${res.branchName ? ` on ${res.branchName}` : ""} (${shortSha(res.revertedFromSha)} -> ${shortSha(res.restoredHeadSha)}).`,
             { ok: true, action: "undo", result: res },

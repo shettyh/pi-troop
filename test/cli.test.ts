@@ -1210,7 +1210,11 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     availableModels?: Array<{ provider?: string; id: string } | string>;
   }) {
     const notifications: Array<{ message: string; type?: string }> = [];
-    const widgets: Array<{ key: string; content: unknown }> = [];
+    const widgets: Array<{
+      key: string;
+      content: unknown;
+      options?: { placement?: string };
+    }> = [];
     const statuses: Array<{ key: string; text: string | undefined }> = [];
     const selectCalls: Array<{ title: string; options: string[] }> = [];
     const inputCalls: Array<{ title: string; prefill?: string }> = [];
@@ -1239,8 +1243,12 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
         notify(message: string, type?: string) {
           notifications.push({ message, type });
         },
-        setWidget(key: string, content: unknown) {
-          widgets.push({ key, content });
+        setWidget(
+          key: string,
+          content: unknown,
+          options?: { placement?: string },
+        ) {
+          widgets.push({ key, content, options });
         },
         setStatus(key: string, text: string | undefined) {
           statuses.push({ key, text });
@@ -1264,6 +1272,24 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       },
     } as unknown as ExtensionCommandContext;
 
+    function renderWidgetEntry(
+      entry: { content: unknown } | undefined,
+      width = 120,
+    ): string[] {
+      if (!entry?.content) return [];
+      if (Array.isArray(entry.content)) return entry.content as string[];
+      if (typeof entry.content === "function") {
+        const comp = (
+          entry.content as (
+            tui: unknown,
+            theme: unknown,
+          ) => { render(w: number): string[] }
+        )(undefined, undefined);
+        return comp.render(width);
+      }
+      return [];
+    }
+
     return {
       ctx,
       notifications,
@@ -1273,6 +1299,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       inputCalls,
       editorCalls,
       confirmCalls,
+      renderWidgetEntry,
     };
   }
 
@@ -1639,7 +1666,14 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       confirms: [true, true],
     });
     await events.get("session_start")?.({ type: "session_start", reason: "startup" }, ctx);
-    assert.ok(widgets.some((w) => w.key === "pi-troop" && Array.isArray(w.content)));
+    assert.ok(
+      widgets.some(
+        (w) =>
+          w.key === "pi-troop" &&
+          typeof w.content === "function" &&
+          w.options?.placement === "belowEditor",
+      ),
+    );
     assert.ok(notifications.some((n) => /Recovered pi-troop run/.test(n.message)));
 
     // Commands
@@ -2520,7 +2554,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       },
     })(pi);
 
-    const { ctx, notifications, widgets } = makeFakeCtx();
+    const { ctx, notifications, widgets, renderWidgetEntry } = makeFakeCtx();
     await events.get("session_start")?.({ type: "session_start", reason: "startup" }, ctx);
     assert.ok(onStateChangeCb);
     assert.ok(onAlertCb);
@@ -2539,7 +2573,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
           /1 pending task proposal.*\/troop proposals/.test(n.message),
       ),
     );
-    const lastWidgetAfterCreate = widgets[widgets.length - 1].content as string[];
+    const lastWidgetAfterCreate = renderWidgetEntry(widgets[widgets.length - 1]);
     assert.ok(lastWidgetAfterCreate.some((line) => /1 proposal/.test(line)));
 
     // 2. Quiescence pause for proposal_review notifies once (deduped on repeat)
@@ -2561,7 +2595,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
         pendingProposalsCount: 0,
       }),
     );
-    const widgetAfterResolve = widgets[widgets.length - 1].content as string[];
+    const widgetAfterResolve = renderWidgetEntry(widgets[widgets.length - 1]);
     assert.ok(!widgetAfterResolve.some((line) => /proposal/.test(line)));
 
     // 4. contract_amendment pause + contract_amended version bump -> widget reflects v2
@@ -2589,7 +2623,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
         pendingContractBlockersCount: 0,
       }),
     );
-    const widgetAfterAmend = widgets[widgets.length - 1].content as string[];
+    const widgetAfterAmend = renderWidgetEntry(widgets[widgets.length - 1]);
     assert.ok(widgetAfterAmend.some((line) => /v2/.test(line)));
 
     // 5. Controller onAlert forwards alerts cleanly
@@ -2993,7 +3027,12 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       c1.notifications.some((n) => /Recovered pi-troop run/.test(n.message)),
     );
     assert.ok(
-      c1.widgets.some((w) => w.key === "pi-troop" && Array.isArray(w.content)),
+      c1.widgets.some(
+        (w) =>
+          w.key === "pi-troop" &&
+          typeof w.content === "function" &&
+          w.options?.placement === "belowEditor",
+      ),
     );
     await ev1.get("session_shutdown")?.(
       { type: "session_shutdown", reason: "quit" },
@@ -3360,11 +3399,19 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     assert.equal(calls.some((c) => c.method === "abort"), false);
     assert.ok(ctxEsc2.notifications.some((n) => /Left run in contract_review/.test(n.message)));
 
-    // 4. Successful auto-apply + clean clears the stale completed widget
+    // 4. Successful auto-apply + clean transitions to the calm 1-line warm/ready widget
     const ctxApply = makeFakeCtx({ selects: ["Approve & start swarm"] });
     await troopCmd.handler("run Auto-apply widget clear", ctxApply.ctx);
     await new Promise((r) => setImmediate(r));
-    assert.equal(ctxApply.widgets[ctxApply.widgets.length - 1]?.content, undefined);
+    const landedWidgetLines = ctxApply.renderWidgetEntry(
+      ctxApply.widgets[ctxApply.widgets.length - 1],
+    );
+    assert.equal(landedWidgetLines.length, 2); // 1 warm line + divider
+    assert.match(landedWidgetLines[0], /landed.*ready for follow-ups/);
+    assert.equal(
+      ctxApply.statuses[ctxApply.statuses.length - 1]?.text,
+      undefined,
+    );
 
     // 5. Pressing Escape (undefined) on proposal rejection reason cancels rejection
     const { pi: piProp, commands: cmdsProp } = makeFakePi();
@@ -3491,20 +3538,19 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     const insComp = troopCmd.getArgumentCompletions?.("in") as Array<{ value: string }>;
     assert.deepEqual(insComp.map((c) => c.value), []);
 
-    // 1. session_start sets footer status pill and does NOT emit spurious milestone toasts
+    // 1. session_start mounts belowEditor widget without duplicate footer status or spurious milestone toasts
     const c1 = makeFakeCtx();
     await events.get("session_start")?.({ type: "session_start", reason: "startup" }, c1.ctx);
     assert.ok(onStateChangeCb);
-    assert.equal(
-      c1.statuses[c1.statuses.length - 1]?.text,
-      "troop: running 1/3 (1 active)",
-    );
+    assert.equal(c1.statuses[c1.statuses.length - 1]?.text, undefined);
+    const startLines = c1.renderWidgetEntry(c1.widgets[c1.widgets.length - 1]);
+    assert.match(startLines[0], /1\/3.*1 active/);
     assert.equal(
       c1.notifications.some((n) => /Integrated task|Verifying task/.test(n.message)),
       false,
     );
 
-    // 2. Verifying and integrated transitions update footer status without redundant toast spam
+    // 2. Verifying and integrated transitions update belowEditor widget without duplicate footer status or toast spam
     const verifyingSnap = makeSnapshot({
       run: makeRun({ status: "running" }),
       tasks: [
@@ -3521,10 +3567,12 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       c1.notifications.some((n) => /Verifying task "t2"/.test(n.message)),
       false,
     );
-    assert.equal(
-      c1.statuses[c1.statuses.length - 1]?.text,
-      "troop: running 1/3 (1 active, verifying t2)",
+    assert.equal(c1.statuses[c1.statuses.length - 1]?.text, undefined);
+    const verifyingLines = c1.renderWidgetEntry(
+      c1.widgets[c1.widgets.length - 1],
     );
+    assert.match(verifyingLines[0], /1\/3.*1 active.*1 verifying/);
+    assert.ok(verifyingLines.some((l) => /◆ t2.*verifying…/.test(l)));
 
     const integratedSnap = makeSnapshot({
       run: makeRun({ status: "running" }),
@@ -3540,10 +3588,11 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       c1.notifications.some((n) => /Integrated task "t2"/.test(n.message)),
       false,
     );
-    assert.equal(
-      c1.statuses[c1.statuses.length - 1]?.text,
-      "troop: running 2/3 (1 active)",
+    assert.equal(c1.statuses[c1.statuses.length - 1]?.text, undefined);
+    const integratedLines = c1.renderWidgetEntry(
+      c1.widgets[c1.widgets.length - 1],
     );
+    assert.match(integratedLines[0], /2\/3.*1 active/);
 
     // 3. /troop inspect & /troop logs commands
     await troopCmd.handler("inspect t1", c1.ctx);
@@ -3632,10 +3681,12 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
           /paused \(setup_required\).*--worktree-setup/.test(n.message),
       ),
     );
-    assert.equal(
-      cSetup.statuses[cSetup.statuses.length - 1]?.text,
-      "troop: paused (setup_required)",
+    assert.equal(cSetup.statuses[cSetup.statuses.length - 1]?.text, undefined);
+    const setupLines = cSetup.renderWidgetEntry(
+      cSetup.widgets[cSetup.widgets.length - 1],
     );
+    assert.match(setupLines[0], /paused: setup required/);
+    assert.ok(setupLines.some((l) => /--worktree-setup/.test(l)));
 
     await events.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, c1.ctx);
     assert.equal(c1.statuses[c1.statuses.length - 1]?.text, undefined);
