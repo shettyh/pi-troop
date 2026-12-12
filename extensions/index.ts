@@ -364,7 +364,7 @@ export function createPiTroopExtension(
         fleetPublisher = null;
       }
       if (uiCtx?.hasUI) {
-        uiCtx.ui.setWidget(WIDGET_KEY, undefined);
+        uiCtx.ui.setWidget(WIDGET_KEY, undefined, { placement: "belowEditor" });
         uiCtx.ui.setStatus(WIDGET_KEY, undefined);
       }
       runAutoApplyOverrides.clear();
@@ -563,12 +563,13 @@ export function createPiTroopExtension(
         );
         return;
       }
-      lifecycle.emitUndoMilestone(snap.run.id, res);
-      refreshWidget(ctx, snap);
+      const freshSnap = ctrl.getSnapshot();
+      lifecycle.emitUndoMilestone(freshSnap.run.id, res);
+      refreshWidget(ctx, freshSnap);
       const fromShort = res.revertedFromSha?.slice(0, 8) ?? "unknown";
       const toShort = res.restoredHeadSha?.slice(0, 8) ?? "unknown";
       ctx.ui.notify(
-        `Reverted swarm wave ${snap.run.id}${res.branchName ? ` on ${res.branchName}` : ""} (${fromShort} -> ${toShort}).`,
+        `Reverted swarm wave ${freshSnap.run.id}${res.branchName ? ` on ${res.branchName}` : ""} (${fromShort} -> ${toShort}).`,
         "info",
       );
     }
@@ -634,37 +635,63 @@ export function createPiTroopExtension(
         branchName = entered.trim();
       }
 
-      const snap = ctrl.getSnapshot();
       const res =
         mode === "auto"
           ? await applyAutoWithFallback(ctrl)
           : await ctrl.apply(mode, branchName);
+      const freshSnap = ctrl.getSnapshot();
 
       if (res.ok) {
         const strategy = resolveAppliedStrategy(res);
-        if (strategy === "ff" || strategy === "merge") {
+        if (
+          strategy === "ff" ||
+          strategy === "merge" ||
+          strategy === "cherry-pick"
+        ) {
           lifecycle.setLandingState({
-            runId: snap.run.id,
+            runId: freshSnap.run.id,
             status: "applied",
             strategyUsed: strategy,
-            targetBranch: res.targetBranch ?? res.branchName,
-            preApplyHeadSha: res.preApplyHeadSha ?? snap.run.baseCommit,
+            targetBranch:
+              res.targetBranch ?? res.branchName ?? freshSnap.run.targetBranch,
+            preApplyHeadSha:
+              res.preApplyHeadSha ??
+              freshSnap.run.preApplyHeadSha ??
+              freshSnap.run.baseCommit,
             appliedHeadSha:
               res.appliedHeadSha ??
               res.headSha ??
-              snap.run.expectedIntegrationSha,
+              freshSnap.run.appliedHeadSha ??
+              freshSnap.run.expectedIntegrationSha,
           });
         } else if (strategy === "branch") {
           lifecycle.setLandingState({
-            runId: snap.run.id,
+            runId: freshSnap.run.id,
             status: "fallback_branch",
             strategyUsed: "branch",
-            branchName: res.branchName ?? branchName ?? snap.run.integrationBranch,
+            branchName:
+              res.branchName ?? branchName ?? freshSnap.run.integrationBranch,
             fallbackReason: res.fallbackReason,
             appliedHeadSha: res.appliedHeadSha ?? res.headSha,
           });
         }
-        refreshWidget(ctx, snap);
+        refreshWidget(ctx, freshSnap);
+      } else {
+        const prevLanding = lifecycle.getLandingState();
+        const alreadyApplied =
+          prevLanding?.runId === freshSnap.run.id &&
+          prevLanding.status === "applied";
+        if (!alreadyApplied) {
+          lifecycle.setLandingState({
+            runId: freshSnap.run.id,
+            status: "failed",
+            error:
+              res.error ??
+              `Failed to apply integration branch (mode: ${res.mode}).`,
+            branchName: freshSnap.run.integrationBranch,
+          });
+        }
+        refreshWidget(ctx, freshSnap);
       }
 
       ctx.ui.notify(formatApplyResult(res), res.ok ? "info" : "error");
@@ -703,6 +730,11 @@ export function createPiTroopExtension(
         }
         await controller.shutdown();
         controller = null;
+        lifecycle.clearWarmState();
+        refreshWidget(ctx, null);
+      } else if (lifecycle.getWarmSnapshot() || lifecycle.getLandingState()) {
+        lifecycle.clearWarmState();
+        refreshWidget(ctx, null);
       }
 
       // Enforce two-tier untrusted project shell command trust checks.
@@ -982,7 +1014,15 @@ export function createPiTroopExtension(
               ) {
                 await controller.shutdown();
                 controller = null;
+                lifecycle.clearWarmState();
+                refreshWidget(ctx, null);
               }
+            } else if (
+              lifecycle.getWarmSnapshot() ||
+              lifecycle.getLandingState()
+            ) {
+              lifecycle.clearWarmState();
+              refreshWidget(ctx, null);
             }
 
             const mergedConfig = await resolveRunEffectiveOverrides(

@@ -5,7 +5,10 @@ import { DEFAULT_RUN_CONFIG } from "../src/config.ts";
 import type { TroopLandingState } from "../src/extension/types.ts";
 import {
   createTroopWidgetFactory,
+  measureVisibleWidth,
   renderTroopWidgetLines,
+  sliceActiveAgentsForBudget,
+  stripTerminalEscapes,
   type MinimalWidgetThemeLike,
 } from "../src/extension/widget.ts";
 import type { SwarmRun, TaskNode } from "../src/types.ts";
@@ -371,8 +374,8 @@ describe("below-editor Troop widget renderer", () => {
       });
       for (const line of plainLines) {
         assert.ok(
-          line.length <= width,
-          `Expected line length <= ${width}, got ${line.length}: ${JSON.stringify(line)}`,
+          measureVisibleWidth(line) <= width,
+          `Expected line visibleWidth <= ${width}, got ${measureVisibleWidth(line)}: ${JSON.stringify(line)}`,
         );
       }
     }
@@ -395,5 +398,496 @@ describe("below-editor Troop widget renderer", () => {
     for (const line of themedLines) {
       assert.ok(stripAnsi(line).length > 0);
     }
+  });
+
+  it("handles narrow, zero, and non-finite widths without ever exceeding target width", () => {
+    const snap = makeSnapshot({
+      tasks: [
+        makeTask({ id: "t0", status: "integrated" }),
+        makeTask({ id: "t1", title: "Worker task", status: "running" }),
+      ],
+      activeWorkers: 1,
+      activeWorkerActivities: {
+        t1: {
+          taskId: "t1",
+          attempt: 1,
+          startedAt: "2026-12-12T10:05:00Z",
+          lastActivityAt: "2026-12-12T10:05:40Z",
+          currentAction: "editing src/extension/widget.ts",
+          stalled: true,
+        },
+      },
+    });
+
+    assert.deepEqual(renderTroopWidgetLines(snap, { width: 0 }), []);
+    assert.deepEqual(renderTroopWidgetLines(snap, { width: -10 }), []);
+    assert.deepEqual(renderTroopWidgetLines(snap, { width: Number.NaN }), []);
+    assert.deepEqual(
+      renderTroopWidgetLines(snap, { width: Number.POSITIVE_INFINITY }),
+      [],
+    );
+
+    const widths = [1, 2, 5, 10, 20, 23, 24, 26, 30, 37, 40, 60, 80, 100, 120, 160];
+    const nowMs = Date.parse("2026-12-12T10:08:00Z");
+    for (const width of widths) {
+      const lines = renderTroopWidgetLines(snap, { width, nowMs });
+      assert.ok(lines.length >= 2, `Expected lines at width=${width}`);
+      for (const line of lines) {
+        const vw = measureVisibleWidth(line);
+        assert.ok(
+          vw <= width,
+          `Width overflow at width=${width}: visibleWidth=${vw} line=${JSON.stringify(line)}`,
+        );
+      }
+      // Bottom divider matches exact width
+      assert.equal(measureVisibleWidth(lines[lines.length - 1]), width);
+    }
+  });
+
+  it("strictly clamps CJK, BMP/ZWJ emoji, flags, and combining marks without splitting surrogate pairs", () => {
+    const nowMs = Date.parse("2026-12-12T10:08:00Z");
+    const unicodeRunning = makeSnapshot({
+      run: makeRun({
+        goal: "🚀 离线同步引擎 👨‍👩‍👧‍👦 🇺🇸 café\u0301 ✅ ⚡ 日本語テスト",
+      }),
+      tasks: [
+        makeTask({ id: "t0", status: "integrated" }),
+        makeTask({
+          id: "t1-中文",
+          title: "实现离线队列同步模块 👨‍👩‍👧‍👦 ✅",
+          status: "running",
+        }),
+      ],
+      activeWorkers: 1,
+      activeWorkerActivities: {
+        "t1-中文": {
+          taskId: "t1-中文",
+          attempt: 2,
+          startedAt: "2026-12-12T10:05:00Z",
+          lastActivityAt: "2026-12-12T10:05:10Z",
+          currentAction: "⚡ 正在运行完整测试套件 👨‍👩‍👧‍👦 🚀 検証中",
+          stalled: true,
+        },
+      },
+    });
+
+    const unicodePaused = makeSnapshot({
+      run: makeRun({
+        status: "paused",
+        pauseReason: "task_failed",
+        goal: "日本語ゴール 🚀",
+      }),
+      tasks: [makeTask({ id: "t1", title: "テスト", status: "failed" })],
+      activeWorkers: 0,
+      lastDiagnostic: "错误：验证失败，请检查数据库连接设置与权限配置 ✅ 👨‍👩‍👧‍👦",
+    });
+
+    const unicodeBranch = makeSnapshot({
+      run: makeRun({
+        status: "completed",
+        goal: "機能追加テスト 🚀",
+        integrationBranch: "troop/日本語ブランチ名-🚀-テスト",
+      }),
+      tasks: [makeTask({ id: "t1", status: "integrated" })],
+      activeWorkers: 0,
+    });
+
+    const widths = [1, 10, 20, 24, 26, 30, 37, 40, 60, 80, 100, 120, 160];
+    const hasLoneSurrogate = (s: string): boolean => {
+      for (let i = 0; i < s.length; i++) {
+        const code = s.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdbff) {
+          const next = s.charCodeAt(i + 1);
+          if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+          i++;
+        } else if (code >= 0xdc00 && code <= 0xdfff) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const scenarios: Array<{
+      name: string;
+      snap: TroopStatusSnapshotLike;
+      landing?: TroopLandingState | null;
+    }> = [
+      { name: "unicode-running", snap: unicodeRunning },
+      { name: "unicode-paused", snap: unicodePaused },
+      {
+        name: "unicode-fallback-branch",
+        snap: unicodeBranch,
+        landing: {
+          runId: unicodeBranch.run.id,
+          status: "fallback_branch",
+          strategyUsed: "branch",
+          branchName: "troop/日本語ブランチ名-🚀-テスト",
+        },
+      },
+    ];
+
+    for (const sc of scenarios) {
+      for (const width of widths) {
+        const lines = renderTroopWidgetLines(sc.snap, {
+          width,
+          nowMs,
+          landing: sc.landing,
+        });
+        for (const line of lines) {
+          const vw = measureVisibleWidth(line);
+          assert.ok(
+            vw <= width,
+            `${sc.name} overflowed width=${width}: visibleWidth=${vw} line=${JSON.stringify(line)}`,
+          );
+          assert.equal(
+            hasLoneSurrogate(line),
+            false,
+            `${sc.name} split a surrogate pair at width=${width}: ${JSON.stringify(line)}`,
+          );
+        }
+      }
+    }
+  });
+
+  it("strips CSI, OSC (BEL & ST), DCS, APC, PM, SOS, 2-byte ESC, and C0/C1 controls from all untrusted fields", () => {
+    const hostile = [
+      "\x1b[31mRED\x1b[0m",
+      "\x1b]0;HIJACK\x07",
+      "\x1b]8;;https://evil.example\x07link\x1b]8;;\x07",
+      "\x1b]8;;https://evil.example\x1b\\stlink\x1b]8;;\x1b\\",
+      "\x1b_pi:cursor\x07",
+      "\x1bP+q544e\x1b\\",
+      "\x1b^pm\x1b\\",
+      "\x1bXsos\x1b\\",
+      "\x1bc",
+      "a\nb\rc\td\x00\x07\x7f\x9b31mclean",
+    ].join(" ");
+
+    const runningSnap = makeSnapshot({
+      run: makeRun({ goal: hostile }),
+      tasks: [
+        makeTask({
+          id: "t1\x1b]0;ID\x07\n",
+          title: `Title ${hostile}`,
+          status: "running",
+        }),
+      ],
+      activeWorkers: 1,
+      activeWorkerActivities: {
+        "t1\x1b]0;ID\x07\n": {
+          taskId: "t1\x1b]0;ID\x07\n",
+          attempt: 1,
+          startedAt: "2026-12-12T10:05:00Z",
+          lastActivityAt: "2026-12-12T10:05:30Z",
+          currentAction: hostile,
+        },
+      },
+    });
+
+    const branchSnap = makeSnapshot({
+      run: makeRun({
+        status: "completed",
+        goal: "Safe goal",
+        integrationBranch: "troop/\x1b[31mbad\x07\nbranch",
+      }),
+      tasks: [makeTask({ id: "t1", status: "integrated" })],
+      activeWorkers: 0,
+    });
+
+    const diagSnap = makeSnapshot({
+      run: makeRun({ status: "paused", pauseReason: "task_failed" }),
+      tasks: [makeTask({ id: "t1\x1b[31m\n", status: "failed" })],
+      activeWorkers: 0,
+      lastDiagnostic: hostile,
+    });
+
+    const allLines = [
+      ...renderTroopWidgetLines(runningSnap, { width: 100 }),
+      ...renderTroopWidgetLines(runningSnap, { width: 25 }),
+      ...renderTroopWidgetLines(branchSnap, {
+        width: 100,
+        landing: {
+          runId: branchSnap.run.id,
+          status: "fallback_branch",
+          strategyUsed: "branch",
+          branchName: "troop/\x1b]8;;https://evil\x07evil\x1b]8;;\x07\n",
+        },
+      }),
+      ...renderTroopWidgetLines(diagSnap, { width: 100 }),
+    ];
+
+    for (const line of allLines) {
+      assert.equal(
+        /[\x00-\x1f\x7f-\x9f]/.test(line),
+        false,
+        `Control or escape sequence leaked: ${JSON.stringify(line)}`,
+      );
+      assert.equal(line.includes("HIJACK"), false);
+      assert.equal(line.includes("pi:cursor"), false);
+      assert.equal(line.includes("+q544e"), false);
+    }
+    assert.equal(stripTerminalEscapes("\x1b[38;5;208mhi\x1b[0m"), "hi");
+  });
+
+  it("evaluates fresh Date.now() on each redraw when nowMs is not pinned in createTroopWidgetFactory", () => {
+    const snap = makeSnapshot({
+      tasks: [makeTask({ id: "t1", title: "Worker", status: "running" })],
+      activeWorkers: 1,
+      activeWorkerActivities: {
+        t1: {
+          taskId: "t1",
+          attempt: 1,
+          startedAt: "2026-12-12T10:05:00Z",
+          lastActivityAt: "2026-12-12T10:05:05Z",
+          currentAction: "compiling",
+        },
+      },
+    });
+
+    const origNow = Date.now;
+    try {
+      let fakeNow = Date.parse("2026-12-12T10:05:10Z");
+      Date.now = () => fakeNow;
+
+      const factory = createTroopWidgetFactory(snap);
+      const comp = factory(undefined, undefined);
+
+      const first = comp.render(100);
+      assert.match(first[1], /\b10s$/);
+
+      fakeNow = Date.parse("2026-12-12T10:05:45Z");
+      const second = comp.render(100);
+      assert.match(second[1], /\b45s$/);
+    } finally {
+      Date.now = origNow;
+    }
+  });
+
+  it("deduplicates verifying tasks from activeWorkerActivities, ignores stale activities, and supports fallbacks", () => {
+    const nowMs = Date.parse("2026-12-12T10:05:30Z");
+    const snap = makeSnapshot({
+      tasks: [
+        makeTask({ id: "t0", title: "Done task", status: "integrated" }),
+        makeTask({ id: "t1", title: "Verifying task", status: "verifying" }),
+        makeTask({
+          id: "t2",
+          title: "Fallback recentOutput",
+          status: "running",
+        }),
+        makeTask({
+          id: "t3",
+          title: "Starting without heartbeat",
+          status: "running",
+          attempts: [
+            {
+              attempt: 1,
+              startedAt: "2026-12-12T10:05:20Z",
+              outcome: "running",
+            } as unknown as TaskNode["attempts"][number],
+          ],
+        }),
+      ],
+      activeWorkers: 2,
+      activeVerifyingTaskId: "t1",
+      activeWorkerActivities: {
+        // Stale integrated task -> must be ignored
+        t0: {
+          taskId: "t0",
+          attempt: 1,
+          startedAt: "2026-12-12T10:00:00Z",
+          lastActivityAt: "2026-12-12T10:01:00Z",
+          currentAction: "stale action",
+        },
+        // Same task as activeVerifyingTaskId -> must appear ONLY as verifier
+        t1: {
+          taskId: "t1",
+          attempt: 1,
+          startedAt: "2026-12-12T10:04:00Z",
+          lastActivityAt: "2026-12-12T10:05:20Z",
+          currentAction: "running tests",
+        },
+        // Empty currentAction falls back to recentOutput
+        t2: {
+          taskId: "t2",
+          attempt: 1,
+          startedAt: "2026-12-12T10:05:00Z",
+          lastActivityAt: "2026-12-12T10:05:25Z",
+          currentAction: "  \x1b[32m  \x1b[0m ",
+          recentOutput: "wrote migration 002.sql",
+        },
+      },
+    });
+
+    const lines = renderTroopWidgetLines(snap, {
+      width: 110,
+      nowMs,
+      includeDivider: false,
+    });
+    // Root + t2 (worker) + t3 (starting worker) + t1 (verifier) = 4 lines (no divider)
+    assert.equal(lines.length, 4);
+    assert.equal(
+      lines.filter((l) => l.includes("t1")).length,
+      1,
+      "t1 should appear only once (as verifier)",
+    );
+    assert.equal(
+      lines.some((l) => l.includes("t0") || l.includes("stale action")),
+      false,
+      "stale integrated task activity must be ignored",
+    );
+    assert.ok(lines.some((l) => /● t2.*wrote migration 002\.sql/.test(l)));
+    assert.ok(lines.some((l) => /● t3.*starting….*10s$/.test(l)));
+    assert.ok(lines.some((l) => /◆ t1.*verifying…/.test(l)));
+
+    // mergeQueueDepth fallback when 0 active and 0 verifying
+    const queuedSnap = makeSnapshot({
+      tasks: [
+        makeTask({ id: "t0", status: "integrated" }),
+        makeTask({ id: "t1", status: "queued_for_merge" }),
+      ],
+      activeWorkers: 0,
+      mergeQueueDepth: 1,
+    });
+    const queuedLines = renderTroopWidgetLines(queuedSnap, {
+      width: 100,
+      includeDivider: false,
+    });
+    assert.equal(queuedLines.length, 1);
+    assert.match(queuedLines[0], /1\/2 · 1 queued/);
+  });
+
+  it("never leaves dangling dot separators or trailing whitespace when clamping", () => {
+    const snap = makeSnapshot({
+      run: makeRun({
+        goal: "Android offline sync",
+        budget: {
+          estimatedCostUsd: 0.48,
+          inputTokens: 1000,
+          outputTokens: 500,
+          spawnsUsed: 4,
+        },
+      }),
+      tasks: [
+        makeTask({ id: "t0", status: "integrated" }),
+        makeTask({ id: "t1", status: "running" }),
+      ],
+      activeWorkers: 1,
+    });
+
+    for (let width = 1; width <= 65; width++) {
+      const lines = renderTroopWidgetLines(snap, {
+        width,
+        includeDivider: false,
+      });
+      for (const line of lines) {
+        assert.ok(
+          measureVisibleWidth(line) <= width,
+          `Overflow at width=${width}: ${JSON.stringify(line)}`,
+        );
+        assert.equal(
+          /(?:·|\s)\s*$|·\s*…$/.test(line),
+          false,
+          `Dangling separator/whitespace at width=${width}: ${JSON.stringify(line)}`,
+        );
+      }
+    }
+  });
+
+  it("prioritizes stalled workers and verifiers ahead of healthy workers on overflow", () => {
+    const nowMs = Date.parse("2026-12-12T10:10:00Z");
+    const tasks = [
+      makeTask({ id: "t1", title: "Healthy 1", status: "running" }),
+      makeTask({ id: "t2", title: "Healthy 2", status: "running" }),
+      makeTask({ id: "t3", title: "Healthy 3", status: "running" }),
+      makeTask({ id: "t4", title: "Healthy 4", status: "running" }),
+      makeTask({ id: "t5", title: "Stalled Late", status: "running" }),
+      makeTask({ id: "t6", title: "Verifier Late", status: "verifying" }),
+    ];
+    const activeWorkerActivities = Object.fromEntries(
+      tasks.slice(0, 5).map((t) => [
+        t.id,
+        {
+          taskId: t.id,
+          attempt: 1,
+          startedAt: "2026-12-12T10:05:00Z",
+          lastActivityAt: "2026-12-12T10:09:50Z",
+          currentAction: `working ${t.id}`,
+          stalled: t.id === "t5",
+        },
+      ]),
+    );
+
+    const snap = makeSnapshot({
+      tasks,
+      activeWorkers: 5,
+      activeVerifyingTaskId: "t6",
+      activeWorkerActivities,
+      pendingContractBlockersCount: 1,
+      pendingProposalsCount: 1,
+    });
+
+    const lines = renderTroopWidgetLines(snap, { width: 110, nowMs });
+    // Root + 2 prioritized agents (t5 stalled, t6 verifier) + overflow (+4 more) + 2 attention + divider = 7
+    assert.equal(lines.length, 7);
+    assert.match(lines[1], /^ ├─ ⚠ t5.*\[stalled\?\]/);
+    assert.match(lines[2], /^ ├─ ◆ t6.*verifying…/);
+    assert.match(lines[3], /^ ├─ … \+4 more active$/);
+    assert.match(lines[4], /^ ├─ ⚠ 1 contract blocker/);
+    assert.match(lines[5], /^ └─ ⚠ 1 pending proposal/);
+
+    // Explicit agentBudget === 0 and agentBudget === 1 edge cases
+    const sampleAgents = [
+      { kind: "worker" as const, taskId: "t1", action: "a" },
+      { kind: "worker" as const, taskId: "t2", action: "b", stalled: true },
+      { kind: "verifier" as const, taskId: "t3", action: "verifying…" },
+    ];
+    assert.deepEqual(sliceActiveAgentsForBudget(sampleAgents, 0), []);
+    assert.deepEqual(sliceActiveAgentsForBudget(sampleAgents, 1), [
+      { kind: "overflow", count: 3, shown: 0 },
+    ]);
+  });
+
+  it("shows draining workers during graceful pause and scopes diagnostic task-ID prefix to task-scoped reasons", () => {
+    const nowMs = Date.parse("2026-12-12T10:06:00Z");
+    const drainingPaused = makeSnapshot({
+      run: makeRun({ status: "paused", pauseReason: "user" }),
+      tasks: [
+        makeTask({ id: "t0", status: "integrated" }),
+        makeTask({ id: "t1", title: "Draining worker", status: "running" }),
+        makeTask({ id: "t2", title: "Unrelated failure", status: "failed" }),
+      ],
+      activeWorkers: 1,
+      activeWorkerActivities: {
+        t1: {
+          taskId: "t1",
+          attempt: 1,
+          startedAt: "2026-12-12T10:05:00Z",
+          lastActivityAt: "2026-12-12T10:05:50Z",
+          currentAction: "finishing current test run",
+        },
+      },
+      lastDiagnostic: "Paused by user request",
+    });
+
+    const drainLines = renderTroopWidgetLines(drainingPaused, {
+      width: 110,
+      nowMs,
+    });
+    assert.match(drainLines[0], /paused · 1\/3 · 1 draining · 1 failed/);
+    assert.match(drainLines[1], /^ ├─ ⚠ paused — \/troop resume/);
+    // pauseReason="user" is NOT task-scoped -> must not prefix t2
+    assert.match(drainLines[2], /^ ├─ ✗ Paused by user request$/);
+    assert.match(drainLines[3], /^ └─ ● t1 · Draining worker.*finishing current test run.*1m00s$/);
+
+    // Run-level pauseReason (final_verify_failed) also does not prefix unrelated failed task ID
+    const runLevelPaused = makeSnapshot({
+      run: makeRun({ status: "paused", pauseReason: "final_verify_failed" }),
+      tasks: [makeTask({ id: "t9", title: "Old failure", status: "failed" })],
+      activeWorkers: 0,
+      lastDiagnostic: "integration suite exited 1",
+    });
+    const runLevelLines = renderTroopWidgetLines(runLevelPaused, { width: 110 });
+    assert.match(runLevelLines[2], /^ └─ ✗ integration suite exited 1$/);
+    assert.equal(runLevelLines[2].includes("t9"), false);
   });
 });
