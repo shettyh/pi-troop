@@ -556,8 +556,14 @@ export class TroopLifecycleCoordinator {
       }
     }
 
-    // 3. Pending task proposals
-    if (nextPending > prevPending) {
+    // 3. Pending task proposals (only notify when human review is actually needed:
+    // human_gate policy or paused on proposal_review — never for transient
+    // auto_admit deferrals waiting on an in-flight sibling to settle)
+    const needsHumanProposalReview =
+      snapshot.run.config.proposalPolicy !== "auto_admit" ||
+      (snapshot.run.status === "paused" &&
+        snapshot.run.pauseReason === "proposal_review");
+    if (nextPending > prevPending && needsHumanProposalReview) {
       const msg = `${nextPending} pending task proposal${nextPending === 1 ? "" : "s"} — run /troop or ask in chat to review.`;
       emitTroopMilestone(this.host.pi, {
         runId: snapshot.run.id,

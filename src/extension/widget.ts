@@ -413,16 +413,19 @@ function resolveDotTone(
     case "scouting":
     case "verifying_final":
       return "accent";
-    case "running":
+    case "running": {
+      const hasHumanGatedProposals =
+        pendingProposals > 0 && run.config.proposalPolicy !== "auto_admit";
       if (
         hasStalledWorker ||
         pendingBlockers > 0 ||
-        pendingProposals > 0 ||
+        hasHumanGatedProposals ||
         counts.failed > 0
       ) {
         return "warning";
       }
       return "accent";
+    }
     case "contract_review":
     case "paused":
       return "warning";
@@ -515,7 +518,7 @@ function buildSummarySegments(
           { text: pluralize(pendingBlockers, "blocker"), tone: "warning" },
         ]);
       }
-      if (pendingProposals > 0) {
+      if (pendingProposals > 0 && run.config.proposalPolicy !== "auto_admit") {
         groups.push([
           { text: pluralize(pendingProposals, "proposal"), tone: "warning" },
         ]);
@@ -842,7 +845,7 @@ function buildTreeRows(
         text: `${pluralize(pendingBlockers, "contract blocker")} — /troop or ask in chat`,
       });
     }
-    if (pendingProposals > 0) {
+    if (pendingProposals > 0 && run.config.proposalPolicy !== "auto_admit") {
       attention.push({
         kind: "attention",
         glyph: "⚠",
