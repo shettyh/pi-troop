@@ -239,20 +239,46 @@ export async function reconcileRunOnOpen(host: ControllerHost): Promise<void> {
 
   // State-specific cold-start status transitions.
   const postRun = host.requireRun();
+  const hasContractBlocker =
+    recoveredContractBlocker ||
+    host.store.listPendingContractBlockers().length > 0;
+  let shouldKickAutoResume = false;
+
   if (postRun.status === "running" || postRun.status === "verifying_final") {
-    const pauseReason: PauseReason = recoveredContractBlocker
-      ? "contract_amendment"
-      : "recovered";
-    host.store.updateRun({ status: "paused", pauseReason });
-    host.appendAudit({
-      type: "run_status_changed",
-      from: postRun.status,
-      to: "paused",
-      pauseReason,
-      reason: recoveredContractBlocker
-        ? "Cold-start recovery with pending contract_blocker"
-        : "Cold-start recovery",
-    });
+    if (hasContractBlocker || !host.shouldAutoResumeOnRecover()) {
+      const pauseReason: PauseReason = hasContractBlocker
+        ? "contract_amendment"
+        : "recovered";
+      host.store.updateRun({ status: "paused", pauseReason });
+      host.appendAudit({
+        type: "run_status_changed",
+        from: postRun.status,
+        to: "paused",
+        pauseReason,
+        reason: hasContractBlocker
+          ? "Cold-start recovery with pending contract_blocker"
+          : "Cold-start recovery",
+      });
+    } else {
+      // Clean cold-start /reload recovery: SQLite + Git integrity passed and
+      // no contract_blocker exists -> auto-resume cleanly (bounded by
+      // maxInterruptionsPerTask already enforced during reconciliation).
+      if (postRun.status === "verifying_final") {
+        host.store.updateRun({ status: "running", pauseReason: null });
+        host.appendAudit({
+          type: "run_status_changed",
+          from: "verifying_final",
+          to: "running",
+          reason: "Clean cold-start recovery auto-resume",
+        });
+      }
+      host.appendAudit({
+        type: "recovery_action",
+        action: "auto_reload_resumed",
+        details: `Auto-resumed ${postRun.status} run after clean cold-start recovery`,
+      });
+      shouldKickAutoResume = true;
+    }
   } else if (postRun.status === "scouting") {
     if (host.getCurrentDraft()) {
       host.store.updateRun({ status: "contract_review" });
@@ -274,4 +300,7 @@ export async function reconcileRunOnOpen(host: ControllerHost): Promise<void> {
   }
 
   host.emitStateChange();
+  if (shouldKickAutoResume) {
+    host.scheduleTick();
+  }
 }

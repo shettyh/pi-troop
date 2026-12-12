@@ -11,6 +11,7 @@ import {
   formatTaskInspection,
   type TroopStatusSnapshotLike,
 } from "../cli-format.ts";
+import { formatUsd, shortSha } from "../format-utils.ts";
 import {
   applyAutoWithFallback,
   resolveAppliedStrategy,
@@ -61,17 +62,6 @@ const WORKSPACE_MUTATING_STATUSES = new Set([
   "running",
   "verifying_final",
 ]);
-
-function shortSha(sha: string | undefined): string {
-  if (!sha) return "unknown";
-  return sha.length > 8 ? sha.slice(0, 8) : sha;
-}
-
-function formatUsd(cost: number): string {
-  if (!Number.isFinite(cost) || cost <= 0) return "$0.00";
-  if (cost < 0.01) return `$${cost.toFixed(4)}`;
-  return `$${cost.toFixed(2)}`;
-}
 
 /**
  * Builds the ephemeral `[PI-TROOP LIVE ORCHESTRATOR CONTEXT]` system prompt
@@ -471,9 +461,9 @@ export function registerTroopOrchestratorHooksAndTools(
     name: "troop_control",
     label: "Troop Control",
     description:
-      "Execute Troop lifecycle and governance actions requested by the user: pause, resume (optionally raising maxBudgetUsd), skip_task, approve_proposal, reject_proposal, apply, undo, or stop. Never modifies protectedPaths or shell command trust.",
+      "Execute Troop lifecycle and governance actions requested by the user: pause, resume (optionally raising maxBudgetUsd), skip_task, approve_proposal, reject_proposal, amend_contract, diagnose, apply, undo, or stop. Never modifies protectedPaths or shell command trust.",
     promptSnippet:
-      "Control the active/recent pi-troop run (pause, resume, skip_task, approve/reject proposal, apply, undo, stop).",
+      "Control the active/recent pi-troop run (pause, resume, skip_task, approve/reject proposal, amend_contract, diagnose, apply, undo, stop).",
     parameters: Type.Object({
       action: Type.Enum(
         [
@@ -482,6 +472,8 @@ export function registerTroopOrchestratorHooksAndTools(
           "skip_task",
           "approve_proposal",
           "reject_proposal",
+          "amend_contract",
+          "diagnose",
           "apply",
           "undo",
           "stop",
@@ -500,7 +492,16 @@ export function registerTroopOrchestratorHooksAndTools(
         }),
       ),
       reason: Type.Optional(
-        Type.String({ description: "Optional reason (for reject_proposal)." }),
+        Type.String({
+          description:
+            "Optional reason (for reject_proposal) or feedback (for amend_contract).",
+        }),
+      ),
+      allowBreaking: Type.Optional(
+        Type.Boolean({
+          description:
+            "For amend_contract: set true only after user confirms resetting already-integrated tasks.",
+        }),
       ),
       maxBudgetUsd: Type.Optional(
         Type.Number({
@@ -630,6 +631,79 @@ export function registerTroopOrchestratorHooksAndTools(
           return textResult(
             `Rejected proposal ${rejected.id}${rejected.rejectionReason ? `: ${rejected.rejectionReason}` : "."}`,
             { ok: true, action: "reject_proposal", proposalId: rejected.id },
+          );
+        }
+
+        case "amend_contract": {
+          const feedback = params.reason?.trim() || undefined;
+          const draft = await ctrl.draftAmendment(feedback);
+          const beforeSnap = ctrl.getSnapshot();
+          const nextVersion = beforeSnap.run.contractVersion + 1;
+          const staleIntegrated = beforeSnap.tasks
+            .filter(
+              (t) =>
+                t.status === "integrated" &&
+                (t.integratedContractVersion ?? 0) < nextVersion,
+            )
+            .map((t) => t.id);
+          const isBreaking =
+            staleIntegrated.length > 0 || draft.reconciliationTasks.length > 0;
+          if (isBreaking && params.allowBreaking !== true) {
+            return textResult(
+              [
+                `Drafted breaking contract amendment (${draft.summary}).`,
+                `Stale already-integrated tasks: ${staleIntegrated.length > 0 ? staleIntegrated.join(", ") : "none"}.`,
+                `Reconciliation tasks: ${draft.reconciliationTasks.length}.`,
+                'Ask the user to confirm, then re-invoke troop_control(action="amend_contract", allowBreaking=true) or have them run /troop.',
+              ].join("\n"),
+              {
+                ok: false,
+                requiresConfirmation: true,
+                action: "amend_contract",
+                staleIntegrated,
+                reconciliationTasksCount: draft.reconciliationTasks.length,
+                summary: draft.summary,
+              },
+            );
+          }
+          const applied = await ctrl.applyAmendment(draft);
+          let snap = ctrl.getSnapshot();
+          if (snap.run.status === "paused") {
+            await ctrl.resume();
+            snap = ctrl.getSnapshot();
+          }
+          host.syncAndRefresh(ctx, snap);
+          const addedTaskIds = applied.addedTasks.map((t) => t.id);
+          return textResult(
+            `Applied contract amendment v${applied.run.contractVersion} (reset ${applied.resetTaskIds.length} stale task(s), added ${addedTaskIds.length} reconciliation task(s)) and run is now ${snap.run.status}.`,
+            {
+              ok: true,
+              action: "amend_contract",
+              contractVersion: applied.run.contractVersion,
+              resetTaskIds: applied.resetTaskIds,
+              addedTaskIds,
+              status: snap.run.status,
+            },
+          );
+        }
+
+        case "diagnose": {
+          const draft = await ctrl.diagnose();
+          const added = await ctrl.applyDiagnosis(draft);
+          let snap = ctrl.getSnapshot();
+          if (snap.run.status === "paused") {
+            await ctrl.resume();
+            snap = ctrl.getSnapshot();
+          }
+          host.syncAndRefresh(ctx, snap);
+          return textResult(
+            `Diagnosed failure and admitted ${added.length} remediation task(s); run is now ${snap.run.status}.`,
+            {
+              ok: true,
+              action: "diagnose",
+              addedTaskIds: added.map((t) => t.id),
+              status: snap.run.status,
+            },
           );
         }
 

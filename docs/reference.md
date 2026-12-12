@@ -1,6 +1,6 @@
 # pi-troop Command & Configuration Reference
 
-This document covers the live conversational workflow, primary `/troop` commands, Pi orchestrator tools, hidden compatibility aliases, CLI flags, configuration options, persistence paths, and extension details.
+This document covers the live conversational workflow, primary `/troop` commands, Pi orchestrator tools, headless/scripting aliases, CLI flags, profiles and configuration, persistence paths, and extension details.
 
 ---
 
@@ -16,7 +16,7 @@ This document covers the live conversational workflow, primary `/troop` commands
    - *"Raise budget to $15 and continue"* or *"Skip docs"* → `troop_control`
    - When idle (no active or warm run), `before_agent_start` returns `undefined` for zero overhead.
 4. **Automatic landing & reactive summary:** When a run finishes (across uninterrupted `/troop "<goal>"`, `--plan` / `plan`, and paused-then-resumed runs), the controller automatically runs smart landing (`apply("auto")`) and — in interactive Pi (`ctx.hasUI`) — wakes Pi's main agent up once via `pi-troop-wakeup` to deliver a crisp summary of what changed, what passed verification, how it landed, and how to roll back with `/troop undo`. Interactive pause checkpoints also trigger a wakeup explaining the cause and options.
-5. **Headless safety (`!ctx.hasUI`):** Non-interactive and CI runs **never** trigger LLM wakeup turns (`triggerTurn: true`) and never block on interactive prompts.
+5. **Headless safety (`!ctx.hasUI`):** Non-interactive and CI runs **never** trigger LLM wakeup turns (`triggerTurn: true`) and never block on interactive prompts. Untrusted project shell commands fail loudly instead of being silently skipped (see [Project Command Trust](#project-command-trust)).
 
 ---
 
@@ -24,16 +24,33 @@ This document covers the live conversational workflow, primary `/troop` commands
 
 | Command | Description |
 | --- | --- |
-| `/troop "<goal>" [flags]` | Default 1-command run: scouts the repo, freezes contracts, runs workers in parallel, verifies, and auto-applies cleanly. Primary flags: `--plan`, `--no-apply`, `--max-budget <usd\|none>`, `--concurrency <n>`, `--yes` |
-| `/troop` | Bare contextual TUI hub (`ctx.ui.select`) when a run exists in interactive Pi (Status, Diff, Apply/Undo, Pause/Resume, Stop, Configure, Help); prints compact primary help when idle or headless |
-| `/troop status` | Show current run progress, task states (with inline 1-line failure reasons for failed/blocked tasks), and budget usage |
+| `/troop "<goal>" [flags]` | Default 1-command run: scouts the repo, freezes contracts, runs workers in parallel, verifies, and auto-applies cleanly. See [Goal Flags](#goal-flags) |
+| `/troop` | Bare contextual TUI hub (`ctx.ui.select`) when a run exists in interactive Pi: contract review, status/diff, pause/resume, budget bumps, recovery actions for escalated failures (retry with hint, skip & continue, amendment review), apply/undo, stop, configure, help. Prints compact primary help when idle or headless |
+| `/troop status [taskId] [--logs [limit]]` | Run progress, task states (with inline 1-line failure reasons), and budget usage. Pass `taskId` to drill into one task, `--logs [limit]` for recent audit log entries |
 | `/troop diff [taskId]` | Inspect the integration branch diff or a single task's diff |
 | `/troop undo` | Safe 1-step rollback of the last applied run (refuses cleanly with an exact `git revert` command if branch changed, tree is dirty, or `HEAD` moved) |
-| `/troop stop [--force]` | Zero-LLM kill switch: aborts the active run immediately without prompting (`--force` also cleans up worktrees and temporary branches). Aliases: `/troop exit`, `/troop abort` |
-| `/troop configure [subcommand]` | Interactive setup wizard (`show`, `set`, `unset`, `reset` also supported for CLI/JSON) |
-| `/troop help [--all]` | Show compact primary command card; pass `--all` to list all hidden compatibility aliases |
+| `/troop stop [--force]` | Zero-LLM kill switch: aborts the active run immediately without prompting (`--force` also cleans up worktrees and temporary branches). Alias: `/troop exit` |
+| `/troop configure [show\|set\|unset\|reset] [--project]` | 6-choice setup wizard; sub-actions for scripting (see [Configuration](#configuration)) |
+| `/troop help [--all]` | Show compact primary command card; pass `--all` to also list headless/scripting aliases |
 
 > **Tip:** Wrapping your goal in quotes (e.g. `/troop "clean up auth module"`) guarantees it will never collide with subcommand names such as `clean`, `apply`, or `status`. Unquoted multi-word goals also work whenever the first word isn't a subcommand. Both `--flag value` and `--flag=value` syntax are supported.
+
+### Contract Review (`--plan`)
+
+With `--plan` (or `planByDefault` under the `thorough` profile in interactive Pi), the run pauses at contract review and shows a readable structured excerpt of `contracts.md` (interfaces, invariants, verification commands) with:
+
+- `[Approve & run]` — proceeds through execution, verification, and auto-apply identically to a normal `/troop "<goal>"` run
+- `[View full contracts.md]` — scrollable full view
+- `[Edit contracts.md in $EDITOR]` — edits the raw markdown directly (no embedded JSON)
+- `[Revise with feedback]` — plain-text feedback triggers a re-scout
+- `[Abort]`
+- `[Run single-agent instead]` — offered when the scout does not recommend a swarm
+
+Pressing Esc asks `[Keep draft paused | Abort draft]` so drafts are never silently stranded. Headless scripts use `/troop approve` or `/troop abort`.
+
+### Pause Checkpoints
+
+Runs pause for a human only on: plan/contract review (opt-in), untrusted project shell commands, the budget ceiling (`budget_exceeded`), operator pauses, and escalated failures after bounded auto-remediation is exhausted. Resolve them from the bare `/troop` hub or by asking Pi. The `integrity_error` pause means the integration ref `refs/heads/troop/<runId>/integration` diverged externally; it is a hard checkpoint — inspect with `/troop diff` and `/troop status --logs`, then `/troop stop`.
 
 ### Auto-Apply, Smart Landing & Safe `/troop undo`
 
@@ -102,63 +119,75 @@ Deterministic lifecycle and checkpoint control invoked by Pi on your behalf. Nev
 
 ---
 
-## Run & Plan Flags
+## Goal Flags
 
-Primary flags (accepted on `/troop "<goal>"`, as well as hidden aliases `run` and `plan`):
+Accepted on `/troop "<goal>"` and the scripting aliases `run` and `plan`. Both `--flag value` and `--flag=value` work.
 
 | Flag | Description |
 | --- | --- |
-| `--plan` | Gate on interactive contract & task review before execution (still auto-applies cleanly on completion unless `--no-apply` is set) |
-| `--no-apply` / `--apply` | Disable or enable automatic smart landing onto your current branch |
-| `--max-budget <usd\|none>` | Optional maximum estimated spend in USD before pausing (default: unlimited) |
+| `--plan` | Gate on interactive contract & task review before execution (still auto-applies on completion unless `--no-apply` is set) |
+| `--no-apply` | Keep verified commits on the integration branch instead of auto-landing |
+| `--yes` | Skip interactive confirmation prompts (for headless/scripted runs) |
+| `--profile <fast\|balanced\|thorough>` | Intent profile for this run (see [Profiles](#profiles)) |
+| `--max-budget <usd\|none>` | Maximum estimated spend in USD before pausing (default: unlimited) |
 | `--concurrency <n>` | Maximum parallel workers |
-| `--yes`, `-y` | Skip interactive confirmation prompts (for headless/scripted runs) |
+| `--trust-project-commands` | Honor untrusted `.pi/troop.json` shell commands for this run only, without persisting trust (required headless) |
 
-Advanced & per-role override flags:
+Advanced flags:
 
 | Flag | Description |
 | --- | --- |
-| `--max-spawns <n\|none>` | Optional maximum total subagent spawns per run (default: unlimited) |
-| `--subagent-timeout <ms\|none>` | Optional hard per-subagent timeout in ms (`1..2147483647`; default: unlimited) |
-| `--scout-tool-budget <soft/hard\|hard\|none>` | Optional read/search tool-call cap for `troop-scout` (default: unlimited) |
-| `--verifier-tool-budget <soft/hard\|hard\|none>` | Optional read/search tool-call cap for `troop-verifier` (default: unlimited) |
+| `--subagent-timeout <ms\|none>` | Hard per-subagent timeout in ms (`1..2147483647`; default: unlimited) |
+| `--scout-tool-budget <soft/hard\|hard\|none>` | Read/search tool-call cap for `troop-scout` (default: unlimited) |
+| `--verifier-tool-budget <soft/hard\|hard\|none>` | Read/search tool-call cap for `troop-verifier` (default: unlimited) |
 | `--no-verifier` | Skip fresh-context verifier review before merging |
 | `--proposal-policy <human_gate\|auto_admit>` | Require manual approval or auto-admit worker task proposals |
-| `--worker-mode <delegation\|rpc_detached>` | Explicit worker execution mode (`rpc_detached` is auto-preferred when `pi-subagents` advertises `suppressNotify`; `delegation` supports steering via graceful cancel-with-note + retry) |
-| `--scout-model <m[:t]>` | Override scout model (and optional `:thinking` level) |
-| `--worker-model <m[:t]>` | Override worker model (and optional `:thinking` level) |
-| `--verifier-model <m[:t]>` | Override verifier model (and optional `:thinking` level) |
-| `--scout-thinking <lvl>` | Override scout thinking level (`off\|minimal\|low\|medium\|high\|xhigh\|max`) |
-| `--worker-thinking <lvl>` | Override worker thinking level |
-| `--verifier-thinking <lvl>` | Override verifier thinking level |
+| `--scout-model <provider/model[:thinking]\|inherit>` | Override the scout model (optional inline thinking level `off\|minimal\|low\|medium\|high\|xhigh\|max`) |
+| `--worker-model <provider/model[:thinking]\|inherit>` | Override the worker model |
+| `--verifier-model <provider/model[:thinking]\|inherit>` | Override the verifier model |
 
-Example with per-role overrides:
+Example:
 
 ```text
 /troop --plan --max-budget=15 --scout-model anthropic/claude-opus-4:high --worker-model anthropic/claude-sonnet-4:medium "Refactor storage layer"
 ```
 
+Worker execution mode is auto-selected (`rpc_detached` when `pi-subagents` advertises `suppressNotify`, else `delegation`), and the subagent spawn ceiling is derived dynamically as `max(32, tasks × 5)`.
+
 ---
 
-## Hidden Compatibility Aliases (`/troop help --all`)
+## Headless & Scripting Aliases (`/troop help --all`)
 
-All legacy subcommands continue working for existing scripts and muscle memory, hidden from default `/troop help` and Tab completion:
+Hidden from default `/troop help` and Tab completion; intended for CI and scripts:
 
-| Legacy Command | Primary / Conversational Equivalent |
+| Command | Description |
 | --- | --- |
-| `/troop plan <goal> [flags]` | `/troop --plan "<goal>" [flags]` |
-| `/troop run <goal> [flags]` | `/troop "<goal>" [flags]` |
-| `/troop review`, `/troop approve` | Bare `/troop` hub (or `--yes` for headless) |
-| `/troop inspect <taskId>` | `/troop status` or ask Pi (`troop_inspect`) |
-| `/troop logs [limit]` | Ask Pi (`troop_inspect`) |
-| `/troop apply [auto\|ff\|merge\|cherry-pick\|branch] [name]` | Automatic smart landing on completion; bare `/troop` hub or `troop_control` |
-| `/troop pause [--stop-active]`, `/troop resume [--max-budget <usd\|none>] [--max-spawns <n\|none>]` | Ask Pi (`troop_control`) or bare `/troop` hub |
-| `/troop steer <taskId> <message...>` | Type naturally in Pi chat (`troop_steer`) |
-| `/troop retry <taskId>`, `/troop skip <taskId> [--unblock-dependents]` | Type naturally in Pi chat (`troop_steer` / `troop_control`) |
-| `/troop proposals [approve\|reject ...]`, `/troop amend [--manual] [feedback...]`, `/troop diagnose` | Ask Pi (`troop_control` / `troop_inspect`) or bare `/troop` |
-| `/troop add-task ...` | Follow-up goal or `troop_steer(action: "followup")` |
-| `/troop exit`, `/troop abort`, `/troop fail [reason]` | `/troop stop [--force]` |
-| `/troop clean [--delete-branches]` | Runs automatically after clean branch landing |
+| `/troop plan <goal> [flags]` | Same as `/troop --plan "<goal>"` |
+| `/troop run <goal> [--yes] [--plan] [--no-apply] [flags]` | Same as `/troop "<goal>"` |
+| `/troop approve` | Approve a run waiting in contract review |
+| `/troop apply [auto\|ff\|merge\|cherry-pick\|branch] [branch]` | Manually land a completed run (normally automatic) |
+| `/troop pause [--stop-active]` | Pause the active run (optionally stopping active workers) |
+| `/troop resume [--max-budget <usd\|none>] [--max-spawns <n\|none>] [--worktree-setup "<cmd>"]` | Resume a paused run; `--max-spawns` exists only to recover from a `spawn_ceiling` pause |
+| `/troop abort` | Abort the active run |
+| `/troop clean [--delete-branches]` | Remove leftover worktrees (and optionally temporary branches); normally automatic after landing |
+
+### Removed in Phase B
+
+These now fail with a parse error and a hint:
+
+| Removed | Use instead |
+| --- | --- |
+| `/troop inspect <taskId>` | `/troop status <taskId>` |
+| `/troop logs [limit]` | `/troop status --logs [limit]` |
+| `/troop review` | Bare `/troop` (headless: `/troop approve` / `/troop abort`) |
+| `/troop retry`, `skip`, `proposals`, `amend`, `diagnose` | Bare `/troop` hub recovery actions, or ask Pi naturally |
+| `/troop steer` | Tell Pi in chat (`troop_steer`) |
+| `/troop add-task` | Follow-up goal (ask Pi, `troop_steer` `followup`) |
+| `/troop fail` | `/troop stop` |
+| `--worker-mode` | Auto-selected by runner capability |
+| `--scout-thinking`, `--worker-thinking`, `--verifier-thinking` | Inline `provider/model:thinking` or `--profile` |
+| `--max-spawns` (goal commands) | Dynamic ceiling `max(32, tasks × 5)`; use `--max-budget` for cost control |
+| Config keys `workerExecutionMode`, `scout/worker/verifier.thinking`, `maxTotalSpawns`, `stallTimeoutMs`, `maxProposedTasksPerRun`, `maxProposalDepth` | Ignored with a deprecation warning in `/troop configure show`; legacy `roleModels.<role>.thinking` migrates onto the role model spec automatically |
 
 ---
 
@@ -171,26 +200,46 @@ Settings resolve in order of increasing precedence:
 3. Project config — `<repoRoot>/.pi/troop.json`
 4. Per-run CLI flags
 
+Explicit JSON keys and CLI flags always beat profile defaults.
+
 Manage settings with `/troop configure`:
 
-- `/troop configure` — interactive setup wizard (role models, guardrails, verification commands, raw JSON editor)
-- `/troop configure show` — inspect effective settings and where each value comes from
-- `/troop configure set <key> <value> [--project]` — e.g. `worker.model anthropic/claude-sonnet-4:high`, `maxConcurrency 6`, `autoApply false`
+- `/troop configure` — interactive wizard with exactly 6 choices:
+  1. **`profile`** — `fast` \| `balanced` *(default)* \| `thorough`, showing the settings each implies
+  2. **model** — one `provider/model[:thinking]` for all roles, plus `[Customize scout / worker / verifier roles]`
+  3. **`maxBudgetUsd`** — `$5` / `$10` / `$25` / Custom / Unlimited
+  4. **`maxConcurrency`** — parallel worker limit
+  5. **`autoApply`** — auto-land verified runs vs keep on the integration branch
+  6. **`finalVerifyCommands`** — **project scope only**; auto-suggested from `package.json`, `Cargo.toml`, `pyproject.toml`, or `Makefile`
+
+  The wizard refuses to save shell commands or `protectedPaths` to global config.
+- `/troop configure show` — active profile, effective values with their source `[profile|global|project|default]`, and deprecation warnings for retired keys
+- `/troop configure set <key> <value> [--project]` — e.g. `profile thorough`, `worker.model anthropic/claude-sonnet-4:high`, `maxConcurrency 6`, `autoApply false`
 - `/troop configure unset <key> [--project]` / `reset [--project]` — clear or reset saved settings
+
+### Profiles
+
+| Setting | `fast` | `balanced` *(default)* | `thorough` |
+| --- | --- | --- | --- |
+| Default thinking (when a model has no `:thinking` suffix) | `low` | `medium` | `high` |
+| `requireFreshVerifier` | `false` | `true` | `true` |
+| `proposalPolicy` | `auto_admit` | `auto_admit` | `human_gate` |
+| Plan gate by default (interactive only) | `false` | `false` | `true` |
+| `maxAutoRemediations` | `1` | `2` | `2` |
+| `maxAutoAmendments` | `1` | `1` | `1` |
 
 ### Configurable Keys
 
-- **Models & Thinking:** `scout.model`, `scout.thinking`, `worker.model`, `worker.thinking`, `verifier.model`, `verifier.thinking`
-- **Execution & Guardrails:** `workerExecutionMode`, `proposalPolicy`, `maxConcurrency`, `maxBudgetUsd`, `scoutToolBudget`, `verifierToolBudget`, `maxTotalSpawns`, `requireFreshVerifier`, `autoApply`, `subagentTimeoutMs`, `stallTimeoutMs`, `maxProposedTasksPerRun`, `maxProposalDepth`
-- **Worktree & Verification:** `worktreeNodeModulesMode`, `worktreeSetupCommand`, `perMergeVerifyCommands`, `finalVerifyCommands`, `protectedPaths`, `preserveVerifyCachePaths`
+- **Tier 1 (wizard):** `profile`, `scout.model`, `worker.model`, `verifier.model`, `maxConcurrency`, `maxBudgetUsd`, `autoApply`, `finalVerifyCommands`
+- **Tier 2 (JSON / `configure set` escape hatches):** `proposalPolicy`, `requireFreshVerifier`, `maxAutoRemediations`, `maxAutoAmendments`, `scoutToolBudget`, `verifierToolBudget`, `subagentTimeoutMs`, `worktreeNodeModulesMode`, `worktreeSetupCommand`, `perMergeVerifyCommands`, `protectedPaths`, `preserveVerifyCachePaths`
 
-`maxBudgetUsd`, `maxTotalSpawns`, `subagentTimeoutMs`, `scoutToolBudget`, and `verifierToolBudget` all default to **unlimited** (no cap enforced unless configured). Configure `maxBudgetUsd` with a positive USD amount (e.g. `15.5`), `maxTotalSpawns` with a positive integer (e.g. `32`), `subagentTimeoutMs` with a hard per-subagent timeout in milliseconds (`1..2147483647`; when unlimited, `pi-troop` explicitly sends `2147483647` ms so `pi-subagents` never applies its 30-minute default timeout), and `scoutToolBudget`/`verifierToolBudget` with `<soft>/<hard>` (e.g. `25/40`), `<hard>` (e.g. `40`), or a JSON object (`{"soft":25,"hard":40}` or `{"hard":40}`). All five caps accept `none`/`unlimited` (saved as `null`, allowing project config or CLI flags to override a global cap back to unlimited while `unset` inherits).
+Model keys accept `provider/model[:thinking]` (e.g. `anthropic/claude-sonnet-4:high`). `maxBudgetUsd`, `subagentTimeoutMs`, `scoutToolBudget`, and `verifierToolBudget` default to **unlimited**. Configure `maxBudgetUsd` with a positive USD amount (e.g. `15.5`), `subagentTimeoutMs` with a hard per-subagent timeout in milliseconds (`1..2147483647`; when unlimited, `pi-troop` explicitly sends `2147483647` ms so `pi-subagents` never applies its 30-minute default timeout), and `scoutToolBudget`/`verifierToolBudget` with `<soft>/<hard>` (e.g. `25/40`), `<hard>` (e.g. `40`), or a JSON object (`{"soft":25,"hard":40}` or `{"hard":40}`). These caps accept `none`/`unlimited` (saved as `null`, allowing project config or CLI flags to override a global cap back to unlimited while `unset` inherits).
 
-`stallTimeoutMs` (default `300000` ms) is strictly an **advisory inactivity alert** (notification + audit log) and never kills, stops, or fails a subagent.
+Legacy config files containing retired keys still load without error; those values are ignored (see [Removed in Phase B](#removed-in-phase-b)).
 
 ### Project Command Trust
 
-Shell commands configured in `<repoRoot>/.pi/troop.json` (`worktreeSetupCommand`, `perMergeVerifyCommands`, `finalVerifyCommands`) are never run automatically. Interactive runs prompt once for approval and re-prompt if any command changes; non-interactive runs ignore untrusted commands unless previously approved interactively.
+Shell commands configured in `<repoRoot>/.pi/troop.json` (`worktreeSetupCommand`, `perMergeVerifyCommands`, `finalVerifyCommands`) are never run automatically. Interactive runs prompt once for approval and re-prompt if any command changes. Headless runs (`!ctx.hasUI`) **fail loudly** with an actionable error on untrusted commands unless `--trust-project-commands` is passed, which honors them for that run only without persisting trust.
 
 ---
 
@@ -223,5 +272,5 @@ Shell commands configured in `<repoRoot>/.pi/troop.json` (`worktreeSetupCommand`
 
 - Requires **Node.js `>= 24.0.0`**, **Git**, **Pi (`@earendil-works/pi-coding-agent >= 1.9.0`)**, and **`pi-subagents >= 0.90.0`** loaded in your Pi session.
 - Requires a Git repository. When auto-applying with a dirty working tree or merge conflict, `pi-troop` leaves your working files untouched and creates a non-destructive `troop/result-<runId>` review branch.
-- Plain-English steering works in both `rpc_detached` (live RPC steer, auto-preferred when `pi-subagents` advertises `suppressNotify`) and `delegation` (graceful cancel-with-note + retry fallback). Active-worker `/reload` survival requires `rpc_detached`.
-- Project-configured shell commands in `.pi/troop.json` are ignored in non-interactive sessions unless previously approved interactively.
+- Plain-English steering works in both auto-selected execution modes: `rpc_detached` (live RPC steer, used when `pi-subagents` advertises `suppressNotify`) and `delegation` (graceful cancel-with-note + retry fallback). Active-worker `/reload` survival requires `rpc_detached`.
+- Untrusted project-configured shell commands in `.pi/troop.json` cause non-interactive runs to fail loudly unless `--trust-project-commands` is passed.

@@ -35,6 +35,51 @@ import {
 const SETUP_RECOVERY_HINT =
   'Configure worktreeSetupCommand (e.g., via /troop resume --worktree-setup "<cmd>" or /troop configure set worktreeSetupCommand "<cmd>" --project).';
 
+export interface LockfileOfflineSetup {
+  readonly lockfile: string;
+  readonly command: string;
+}
+
+/**
+ * Deterministic lockfile -> offline auto-setup mapping.
+ * Always passes `--ignore-scripts` so repository lifecycle scripts (`postinstall`,
+ * etc.) never execute without explicit trust.
+ */
+export const LOCKFILE_OFFLINE_SETUP_TABLE: readonly LockfileOfflineSetup[] =
+  Object.freeze([
+    Object.freeze({
+      lockfile: "pnpm-lock.yaml",
+      command: "pnpm install --offline --frozen-lockfile --ignore-scripts",
+    }),
+    Object.freeze({
+      lockfile: "package-lock.json",
+      command: "npm ci --offline --ignore-scripts",
+    }),
+    Object.freeze({
+      lockfile: "yarn.lock",
+      command: "yarn install --frozen-lockfile --ignore-scripts",
+    }),
+    Object.freeze({
+      lockfile: "bun.lock",
+      command: "bun install --frozen-lockfile --ignore-scripts",
+    }),
+    Object.freeze({
+      lockfile: "bun.lockb",
+      command: "bun install --frozen-lockfile --ignore-scripts",
+    }),
+  ]);
+
+export async function detectOfflineLockfileSetupCommand(
+  dirPath: string,
+): Promise<LockfileOfflineSetup | undefined> {
+  for (const entry of LOCKFILE_OFFLINE_SETUP_TABLE) {
+    if (await pathExists(path.join(dirPath, entry.lockfile))) {
+      return entry;
+    }
+  }
+  return undefined;
+}
+
 export interface WorktreeDepsHost {
   readonly repoRoot: string;
   readonly subdirPrefix: string;
@@ -495,11 +540,20 @@ export async function checkDependencyProvisioningPreFlight(
     trackedFiles,
     existingNodeModules,
   );
-  const reason = evaluateProvisioningBlockReason(
+  let reason = evaluateProvisioningBlockReason(
     config,
     existingNodeModules,
     traps,
   );
+  if (reason !== undefined && config.worktreeNodeModulesMode !== "setup_command") {
+    const commandDir = host.subdirPrefix
+      ? path.join(host.repoRoot, host.subdirPrefix)
+      : host.repoRoot;
+    const autoLockfile = await detectOfflineLockfileSetupCommand(commandDir);
+    if (autoLockfile) {
+      reason = undefined;
+    }
+  }
   return {
     blocked: reason !== undefined,
     traps,
@@ -524,6 +578,68 @@ async function tryCowClone(src: string, dst: string): Promise<boolean> {
     await fs.rm(dst, { recursive: true, force: true });
     return false;
   }
+}
+
+async function executeSetupCommandInWorktree(
+  host: WorktreeDepsHost,
+  wtPath: string,
+  setupCmd: string,
+  signal?: AbortSignal,
+): Promise<{ ok: true } | { ok: false; aborted: boolean; exitCode: number; output: string }> {
+  const beforeStatus = parseStatusPorcelainZ(
+    (
+      await gitExec(wtPath, ["status", "--porcelain=v1", "-z", "-uall"], {
+        allowFailure: true,
+      })
+    ).stdout,
+  );
+  const beforeUntracked = new Set(
+    beforeStatus
+      .filter((e) => e.indexStatus === "?" && e.worktreeStatus === "?")
+      .map((e) => e.path),
+  );
+
+  const cmdRes = await runShellCommand(setupCmd, host.commandCwd(wtPath), {
+    signal,
+  });
+  if (cmdRes.exitCode !== 0 || cmdRes.aborted) {
+    return {
+      ok: false,
+      aborted: cmdRes.aborted,
+      exitCode: cmdRes.exitCode,
+      output: cmdRes.stderr.trim() || cmdRes.stdout.trim(),
+    };
+  }
+
+  const afterStatus = parseStatusPorcelainZ(
+    (
+      await gitExec(wtPath, ["status", "--porcelain=v1", "-z", "-uall"], {
+        allowFailure: true,
+      })
+    ).stdout,
+  );
+  const addedSynthetic: string[] = [];
+  for (const entry of afterStatus) {
+    if (
+      entry.indexStatus === "?" &&
+      entry.worktreeStatus === "?" &&
+      !beforeUntracked.has(entry.path)
+    ) {
+      addedSynthetic.push(entry.path);
+    }
+  }
+  const wtCandidateNms = await discoverCandidateNodeModulesRelPaths(
+    wtPath,
+    host.subdirPrefix,
+    host.caseInsensitive,
+  );
+  for (const relNm of wtCandidateNms) {
+    if (await pathExists(path.join(wtPath, relNm))) {
+      addedSynthetic.push(relNm);
+    }
+  }
+  host.recordSyntheticPaths(wtPath, addedSynthetic);
+  return { ok: true };
 }
 
 export async function provisionWorktreeDeps(
@@ -552,56 +668,17 @@ export async function provisionWorktreeDeps(
 
   const setupCmd = config.worktreeSetupCommand?.trim();
   if (setupCmd) {
-    const beforeStatus = parseStatusPorcelainZ(
-      (
-        await gitExec(wtPath, ["status", "--porcelain=v1", "-z", "-uall"], {
-          allowFailure: true,
-        })
-      ).stdout,
+    const execRes = await executeSetupCommandInWorktree(
+      host,
+      wtPath,
+      setupCmd,
+      opts?.signal,
     );
-    const beforeUntracked = new Set(
-      beforeStatus
-        .filter((e) => e.indexStatus === "?" && e.worktreeStatus === "?")
-        .map((e) => e.path),
-    );
-
-    const cmdRes = await runShellCommand(setupCmd, host.commandCwd(wtPath), {
-      signal: opts?.signal,
-    });
-    if (cmdRes.exitCode !== 0 || cmdRes.aborted) {
+    if (!execRes.ok) {
       throw new Error(
-        `worktreeSetupCommand failed (exit ${cmdRes.exitCode}): ${cmdRes.stderr.trim() || cmdRes.stdout.trim()}`,
+        `worktreeSetupCommand failed (exit ${execRes.exitCode}): ${execRes.output}`,
       );
     }
-
-    const afterStatus = parseStatusPorcelainZ(
-      (
-        await gitExec(wtPath, ["status", "--porcelain=v1", "-z", "-uall"], {
-          allowFailure: true,
-        })
-      ).stdout,
-    );
-    const addedSynthetic: string[] = [];
-    for (const entry of afterStatus) {
-      if (
-        entry.indexStatus === "?" &&
-        entry.worktreeStatus === "?" &&
-        !beforeUntracked.has(entry.path)
-      ) {
-        addedSynthetic.push(entry.path);
-      }
-    }
-    const wtCandidateNms = await discoverCandidateNodeModulesRelPaths(
-      wtPath,
-      host.subdirPrefix,
-      host.caseInsensitive,
-    );
-    for (const relNm of wtCandidateNms) {
-      if (await pathExists(path.join(wtPath, relNm))) {
-        addedSynthetic.push(relNm);
-      }
-    }
-    host.recordSyntheticPaths(wtPath, addedSynthetic);
     return {
       strategy: "setup_command",
       syntheticPaths: host.getSyntheticPaths(wtPath),
@@ -609,7 +686,63 @@ export async function provisionWorktreeDeps(
     };
   }
 
+  const tryAutoLockfileSetup = async (): Promise<
+    | { attempted: false }
+    | { attempted: true; ok: true; command: string }
+    | { attempted: true; ok: false; command: string; exitCode: number; output: string }
+  > => {
+    if (config.worktreeNodeModulesMode === "setup_command") {
+      return { attempted: false };
+    }
+    const detected = await detectOfflineLockfileSetupCommand(
+      host.commandCwd(wtPath),
+    );
+    if (!detected) {
+      return { attempted: false };
+    }
+    const execRes = await executeSetupCommandInWorktree(
+      host,
+      wtPath,
+      detected.command,
+      opts?.signal,
+    );
+    if (!execRes.ok) {
+      if (execRes.aborted) {
+        throw new Error(
+          `Auto-detected lockfile setup "${detected.command}" aborted`,
+        );
+      }
+      return {
+        attempted: true,
+        ok: false,
+        command: detected.command,
+        exitCode: execRes.exitCode,
+        output: execRes.output,
+      };
+    }
+    return { attempted: true, ok: true, command: detected.command };
+  };
+
   if (candidates.length === 0) {
+    const wtNodeModulesPath = path.join(host.commandCwd(wtPath), "node_modules");
+    if (!(await pathExists(wtNodeModulesPath))) {
+      const autoRes = await tryAutoLockfileSetup();
+      if (autoRes.attempted && autoRes.ok) {
+        return {
+          strategy: "setup_command",
+          syntheticPaths: host.getSyntheticPaths(wtPath),
+          traps,
+        };
+      }
+      if (autoRes.attempted && !autoRes.ok) {
+        return {
+          strategy: "none",
+          syntheticPaths: host.getSyntheticPaths(wtPath),
+          traps,
+          warning: `Auto-detected offline setup (${autoRes.command}) failed (exit ${autoRes.exitCode}): ${autoRes.output || "no output"}`,
+        };
+      }
+    }
     return {
       strategy: "none",
       syntheticPaths: host.getSyntheticPaths(wtPath),
@@ -623,11 +756,23 @@ export async function provisionWorktreeDeps(
     traps,
   );
   if (blockReason) {
+    const autoRes = await tryAutoLockfileSetup();
+    if (autoRes.attempted && autoRes.ok) {
+      return {
+        strategy: "setup_command",
+        syntheticPaths: host.getSyntheticPaths(wtPath),
+        traps,
+      };
+    }
+    const autoSuffix =
+      autoRes.attempted && !autoRes.ok
+        ? ` Auto-setup "${autoRes.command}" failed (exit ${autoRes.exitCode}): ${autoRes.output || "no output"}.`
+        : "";
     return {
       strategy: "blocked",
       syntheticPaths: host.getSyntheticPaths(wtPath),
       traps,
-      error: `${blockReason}. ${SETUP_RECOVERY_HINT}`,
+      error: `${blockReason}.${autoSuffix} ${SETUP_RECOVERY_HINT}`,
     };
   }
 
@@ -655,11 +800,23 @@ export async function provisionWorktreeDeps(
             force: true,
           });
         }
+        const autoRes = await tryAutoLockfileSetup();
+        if (autoRes.attempted && autoRes.ok) {
+          return {
+            strategy: "setup_command",
+            syntheticPaths: host.getSyntheticPaths(wtPath),
+            traps,
+          };
+        }
+        const autoSuffix =
+          autoRes.attempted && !autoRes.ok
+            ? ` Auto-setup "${autoRes.command}" failed (exit ${autoRes.exitCode}): ${autoRes.output || "no output"}.`
+            : "";
         return {
           strategy: "blocked",
           syntheticPaths: host.getSyntheticPaths(wtPath),
           traps,
-          error: `Copy-on-Write clone unavailable; ${SETUP_RECOVERY_HINT} Or opt into worktreeNodeModulesMode='symlink'.`,
+          error: `Copy-on-Write clone unavailable;${autoSuffix} ${SETUP_RECOVERY_HINT} Or opt into worktreeNodeModulesMode='symlink'.`,
         };
       }
       cloned.push(relNm);

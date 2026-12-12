@@ -1,4 +1,11 @@
+import {
+  replaceControlCharacters,
+  sliceByColumn,
+  stripTerminalSequences,
+  visibleWidth,
+} from "@earendil-works/pi-tui";
 import type { TroopStatusSnapshotLike } from "../cli-format.ts";
+import { formatDurationMs, formatUsd } from "../format-utils.ts";
 import type {
   ActiveWorkerActivity,
   PauseReason,
@@ -50,220 +57,31 @@ interface StyledSegment {
   separator?: boolean;
 }
 
-const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, {
-  granularity: "grapheme",
-});
-
-// East Asian Fullwidth + Wide codepoint range tables (matching get-east-asian-width / pi-tui).
-const FULLWIDTH_RANGES: readonly number[] = [
-  12288, 12288, 65281, 65376, 65504, 65510,
-];
-const WIDE_RANGES: readonly number[] = [
-  4352, 4447, 8986, 8987, 9001, 9002, 9193, 9196, 9200, 9200, 9203, 9203,
-  9725, 9726, 9748, 9749, 9776, 9783, 9800, 9811, 9855, 9855, 9866, 9871,
-  9875, 9875, 9889, 9889, 9898, 9899, 9917, 9918, 9924, 9925, 9934, 9934,
-  9940, 9940, 9962, 9962, 9970, 9971, 9973, 9973, 9978, 9978, 9981, 9981,
-  9989, 9989, 9994, 9995, 10024, 10024, 10060, 10060, 10062, 10062, 10067,
-  10069, 10071, 10071, 10133, 10135, 10160, 10160, 10175, 10175, 11035, 11036,
-  11088, 11088, 11093, 11093, 11904, 11929, 11931, 12019, 12032, 12245, 12272,
-  12287, 12289, 12350, 12353, 12438, 12441, 12543, 12549, 12591, 12593, 12686,
-  12688, 12773, 12783, 12830, 12832, 12871, 12880, 42124, 42128, 42182, 43360,
-  43388, 44032, 55203, 63744, 64255, 65040, 65049, 65072, 65106, 65108, 65126,
-  65128, 65131, 94176, 94180, 94192, 94198, 94208, 101589, 101631, 101662,
-  101760, 101874, 110576, 110579, 110581, 110587, 110589, 110590, 110592,
-  110882, 110898, 110898, 110928, 110930, 110933, 110933, 110948, 110951,
-  110960, 111355, 119552, 119638, 119648, 119670, 126980, 126980, 127183,
-  127183, 127374, 127374, 127377, 127386, 127488, 127490, 127504, 127547,
-  127552, 127560, 127568, 127569, 127584, 127589, 127744, 127776, 127789,
-  127797, 127799, 127868, 127870, 127891, 127904, 127946, 127951, 127955,
-  127968, 127984, 127988, 127988, 127992, 128062, 128064, 128064, 128066,
-  128252, 128255, 128317, 128331, 128334, 128336, 128359, 128378, 128378,
-  128405, 128406, 128420, 128420, 128507, 128591, 128640, 128709, 128716,
-  128716, 128720, 128722, 128725, 128728, 128732, 128735, 128747, 128748,
-  128756, 128764, 128992, 129003, 129008, 129008, 129292, 129338, 129340,
-  129349, 129351, 129535, 129648, 129660, 129664, 129674, 129678, 129734,
-  129736, 129736, 129741, 129756, 129759, 129770, 129775, 129784, 131072,
-  196605, 196608, 262141,
-];
-
-const ZERO_WIDTH_REGEX =
-  /^(?:\p{Default_Ignorable_Code_Point}|\p{Control}|\p{Mark}|\p{Surrogate})+$/v;
-const LEADING_NON_PRINTING_REGEX =
-  /^[\p{Default_Ignorable_Code_Point}\p{Control}\p{Format}\p{Mark}\p{Surrogate}]+/v;
-const NON_PRINTING_CHAR_REGEX =
-  /^(?:\p{Default_Ignorable_Code_Point}|\p{Control}|\p{Format}|\p{Mark}|\p{Surrogate})$/v;
-const MARK_CHAR_REGEX = /^\p{Mark}$/v;
-const TERMINAL_SPACING_MARK_REGEX =
-  /^(?:[\p{Spacing_Mark}--[\u1734\u302E\u302F]]|[\u065F\u0F7F\u102B\u102C\u1031\u1033-\u1035\u1038\u103A-\u103E])+$/v;
-const RGI_EMOJI_REGEX = /^\p{RGI_Emoji}$/v;
-
-// Strips OSC (BEL/ST/unterminated), DCS/SOS/PM/APC (ST/BEL/unterminated),
-// 7-bit & 8-bit CSI, 8-bit string sequences, and 2-byte/nF ESC sequences.
-const TERMINAL_ESCAPE_REGEX =
+const C1_ESCAPE_REGEX = /[\x90\x98\x9b\x9d-\x9f]/;
+// Non-SGR/cursor 7-bit CSI sequences (pi-tui's stripTerminalSequences only ends CSI on m/G/H/J/K).
+const NON_SGR_CURSOR_CSI_REGEX = /\x1b\[[0-?]*[ -/]*[@-FIL-ln-~]/g;
+// Residual sequences beyond pi-tui's stripTerminalSequences:
+// DCS/SOS/PM, unterminated OSC/APC, other 7-bit CSI, 2-byte/nF ESC, and 8-bit C1 sequences.
+const EXTRA_TERMINAL_ESCAPE_REGEX =
   /\x1b\][\s\S]*?(?:\x07|\x1b\\|$)|\x1b[PX^_][\s\S]*?(?:\x1b\\|\x07|$)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[ -/]*[@-~]|\x9b[0-?]*[ -/]*[@-~]|[\x90\x98\x9d-\x9f][\s\S]*?(?:\x9c|\x07|\x1b\\|$)/g;
-const CONTROL_CHARS_REGEX = /[\x00-\x1f\x7f-\x9f\u2028\u2029]+/g;
-
-const SINGLE_UNIT_WIDTH_CACHE = new Map<number, number>();
-
-function isInSortedRanges(ranges: readonly number[], cp: number): boolean {
-  let lo = 0;
-  let hi = (ranges.length >>> 1) - 1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >>> 1;
-    const start = ranges[mid * 2];
-    const end = ranges[mid * 2 + 1];
-    if (cp < start) {
-      hi = mid - 1;
-    } else if (cp > end) {
-      lo = mid + 1;
-    } else {
-      return true;
-    }
-  }
-  return false;
-}
-
-function eastAsianDisplayWidth(cp: number): 1 | 2 {
-  if (cp < 0x1100) return 1;
-  if (cp >= 0x4e00 && cp <= 0x9fff) return 2;
-  if (
-    (cp >= 0x3000 && cp <= 0xffe6 && isInSortedRanges(FULLWIDTH_RANGES, cp)) ||
-    isInSortedRanges(WIDE_RANGES, cp)
-  ) {
-    return 2;
-  }
-  return 1;
-}
-
-function couldBeEmoji(segment: string): boolean {
-  const cp = segment.codePointAt(0);
-  if (cp === undefined) return false;
-  return (
-    (cp >= 0x1f000 && cp <= 0x1fbff) ||
-    (cp >= 0x2300 && cp <= 0x23ff) ||
-    (cp >= 0x2600 && cp <= 0x27bf) ||
-    (cp >= 0x2b50 && cp <= 0x2b55) ||
-    segment.includes("\uFE0F") ||
-    segment.length > 2
-  );
-}
-
-function clusterDisplayWidth(segment: string): number {
-  if (TERMINAL_SPACING_MARK_REGEX.test(segment)) {
-    return [...segment].length;
-  }
-  if (ZERO_WIDTH_REGEX.test(segment)) {
-    return 0;
-  }
-  if (couldBeEmoji(segment) && RGI_EMOJI_REGEX.test(segment)) {
-    return 2;
-  }
-  const base = segment.replace(LEADING_NON_PRINTING_REGEX, "");
-  const cp = base.codePointAt(0);
-  if (cp === undefined) {
-    return 0;
-  }
-  if (cp >= 0x1f1e6 && cp <= 0x1f1ff) {
-    return 2;
-  }
-  let width = eastAsianDisplayWidth(cp);
-  let followsMark = false;
-  const chars = [...base];
-  for (let i = 1; i < chars.length; i++) {
-    const char = chars[i];
-    if (TERMINAL_SPACING_MARK_REGEX.test(char)) {
-      width += 1;
-      followsMark = false;
-    } else if (MARK_CHAR_REGEX.test(char)) {
-      followsMark = true;
-    } else if (!NON_PRINTING_CHAR_REGEX.test(char)) {
-      const c = char.codePointAt(0)!;
-      if (followsMark || (c >= 0xff00 && c <= 0xffef)) {
-        width += eastAsianDisplayWidth(c);
-      } else if (c === 0x0e33 || c === 0x0eb3) {
-        width += 1;
-      }
-      followsMark = false;
-    }
-  }
-  return width;
-}
-
-function graphemeDisplayWidth(segment: string): number {
-  if (segment.length !== 1) {
-    return clusterDisplayWidth(segment);
-  }
-  const code = segment.charCodeAt(0);
-  if (code >= 0x20 && code <= 0x7e) return 1;
-  if (code === 0x09) return 3;
-  let cached = SINGLE_UNIT_WIDTH_CACHE.get(code);
-  if (cached === undefined) {
-    cached = clusterDisplayWidth(segment);
-    SINGLE_UNIT_WIDTH_CACHE.set(code, cached);
-  }
-  return cached;
-}
-
-function isPrintableAscii(str: string): boolean {
-  for (let i = 0; i < str.length; i++) {
-    const code = str.charCodeAt(i);
-    if (code < 0x20 || code > 0x7e) return false;
-  }
-  return true;
-}
-
-function textDisplayWidth(plainText: string): number {
-  if (plainText.length === 0) return 0;
-  if (isPrintableAscii(plainText)) return plainText.length;
-  let width = 0;
-  for (const { segment } of GRAPHEME_SEGMENTER.segment(plainText)) {
-    width += graphemeDisplayWidth(segment);
-  }
-  return width;
-}
 
 export function stripTerminalEscapes(raw: string): string {
-  if (!raw.includes("\x1b") && !/[\x90\x98\x9b\x9d-\x9f]/.test(raw)) {
+  if (!raw.includes("\x1b") && !C1_ESCAPE_REGEX.test(raw)) {
     return raw;
   }
-  return raw.replace(TERMINAL_ESCAPE_REGEX, "");
+  const pre = raw.includes("\x1b[")
+    ? raw.replace(NON_SGR_CURSOR_CSI_REGEX, "")
+    : raw;
+  const stripped = stripTerminalSequences(pre);
+  if (!stripped.includes("\x1b") && !C1_ESCAPE_REGEX.test(stripped)) {
+    return stripped;
+  }
+  return stripped.replace(EXTRA_TERMINAL_ESCAPE_REGEX, "");
 }
 
 export function measureVisibleWidth(raw: string): number {
   if (raw.length === 0) return 0;
-  const plain = stripTerminalEscapes(raw);
-  return textDisplayWidth(plain);
-}
-
-function sliceToDisplayWidth(
-  plainText: string,
-  maxCols: number,
-): { text: string; width: number; truncated: boolean } {
-  const limit = Math.max(0, Math.floor(maxCols));
-  if (limit === 0 || plainText.length === 0) {
-    return { text: "", width: 0, truncated: plainText.length > 0 };
-  }
-  if (isPrintableAscii(plainText)) {
-    if (plainText.length <= limit) {
-      return { text: plainText, width: plainText.length, truncated: false };
-    }
-    return {
-      text: plainText.slice(0, limit),
-      width: limit,
-      truncated: true,
-    };
-  }
-  let out = "";
-  let width = 0;
-  for (const { segment } of GRAPHEME_SEGMENTER.segment(plainText)) {
-    const w = graphemeDisplayWidth(segment);
-    if (width + w > limit) {
-      return { text: out, width, truncated: true };
-    }
-    out += segment;
-    width += w;
-  }
-  return { text: out, width, truncated: false };
+  return visibleWidth(stripTerminalEscapes(raw));
 }
 
 function styleFg(
@@ -319,9 +137,8 @@ function renderSegment(
 }
 
 function sanitizeInline(raw: string): string {
-  // Strip CSI, OSC, DCS, APC, PM, SOS, 2-byte ESC, C0/C1 controls, and collapse whitespace.
-  return stripTerminalEscapes(raw)
-    .replace(CONTROL_CHARS_REGEX, " ")
+  // Strip CSI, OSC, DCS, APC, PM, SOS, 2-byte ESC, C0/C1 controls, and collapse whitespace (incl. \u2028/\u2029).
+  return replaceControlCharacters(stripTerminalEscapes(raw))
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -330,14 +147,14 @@ function clipText(raw: string, maxCols: number): string {
   const clean = sanitizeInline(raw);
   const limit = Math.max(0, Math.floor(maxCols));
   if (limit === 0) return "";
-  if (textDisplayWidth(clean) <= limit) return clean;
+  if (visibleWidth(clean) <= limit) return clean;
   if (limit === 1) return "…";
   const budget = limit - 1;
-  const { text: slice } = sliceToDisplayWidth(clean, budget);
+  const slice = sliceByColumn(clean, 0, budget, true);
   const lastSpace = slice.lastIndexOf(" ");
   if (lastSpace > 0) {
     const wordPrefix = slice.slice(0, lastSpace).trimEnd();
-    if (textDisplayWidth(wordPrefix) > Math.floor(budget * 0.65)) {
+    if (visibleWidth(wordPrefix) > Math.floor(budget * 0.65)) {
       return `${wordPrefix}…`;
     }
   }
@@ -376,7 +193,7 @@ function renderSegmentsClamped(
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i];
     if (!seg.text) continue;
-    const segWidth = textDisplayWidth(seg.text);
+    const segWidth = visibleWidth(seg.text);
     const remaining = limit - used;
 
     if (segWidth <= remaining) {
@@ -406,7 +223,7 @@ function renderSegmentsClamped(
       break;
     }
 
-    const prefix = sliceToDisplayWidth(seg.text, remaining - 1).text.trimEnd();
+    const prefix = sliceByColumn(seg.text, 0, remaining - 1, true).trimEnd();
     if (prefix.length === 0) {
       if (precededBySeparator) {
         dropTrailingSeparators();
@@ -418,7 +235,7 @@ function renderSegmentsClamped(
     }
 
     const clippedText = `${prefix}…`;
-    const clippedWidth = textDisplayWidth(clippedText);
+    const clippedWidth = visibleWidth(clippedText);
     accepted.push({ seg, text: clippedText, width: clippedWidth });
     used += clippedWidth;
     break;
@@ -434,7 +251,7 @@ function renderSegmentsClamped(
         dropTrailingSeparators();
       } else if (trimmed !== last.text) {
         last.text = trimmed;
-        last.width = textDisplayWidth(trimmed);
+        last.width = visibleWidth(trimmed);
       }
     }
     if (accepted.length === 0) {
@@ -459,23 +276,6 @@ function pluralize(
   plural = `${singular}s`,
 ): string {
   return `${count} ${count === 1 ? singular : plural}`;
-}
-
-function formatUsd(cost: number): string {
-  if (!Number.isFinite(cost) || cost <= 0) return "";
-  if (cost < 0.01) return `$${cost.toFixed(4)}`;
-  return `$${cost.toFixed(2)}`;
-}
-
-function formatDurationMs(ms: number): string {
-  const totalSec = Math.max(0, Math.floor(ms / 1000));
-  if (totalSec < 60) return `${totalSec}s`;
-  const mins = Math.floor(totalSec / 60);
-  const secs = totalSec % 60;
-  if (mins < 60) return `${mins}m${String(secs).padStart(2, "0")}s`;
-  const hours = Math.floor(mins / 60);
-  const remMins = mins % 60;
-  return `${hours}h${String(remMins).padStart(2, "0")}m`;
 }
 
 function formatElapsed(startedAt: string, nowMs: number): string | undefined {
@@ -542,6 +342,8 @@ function shortPauseLabel(reason: PauseReason | undefined): string {
       return "verifier escalation";
     case "final_verify_failed":
       return "final verify failed";
+    case "integrity_error":
+      return "integrity error";
     case "recovered":
       return "recovered";
     case "user":
@@ -564,9 +366,9 @@ function buildPauseAttentionText(
     case "setup_required":
       return 'worktree setup required — /troop resume --worktree-setup "<cmd>"';
     case "proposal_review":
-      return `${pluralize(Math.max(1, pendingProposals), "pending proposal")} — /troop proposals or ask in chat`;
+      return `${pluralize(Math.max(1, pendingProposals), "pending proposal")} — /troop or ask in chat`;
     case "contract_amendment":
-      return `${pluralize(Math.max(1, pendingBlockers), "contract blocker")} — /troop amend or ask in chat`;
+      return `${pluralize(Math.max(1, pendingBlockers), "contract blocker")} — /troop or ask in chat`;
     case "task_failed":
       return "task failed — /troop status or ask in chat to retry/skip";
     case "verifier_error":
@@ -574,6 +376,8 @@ function buildPauseAttentionText(
       return "verifier requires attention — /troop status or ask in chat";
     case "final_verify_failed":
       return "final verification failed — /troop status or ask in chat";
+    case "integrity_error":
+      return "integration branch diverged externally — /troop status or /troop diff to inspect";
     case "recovered":
       return "recovered after reload — /troop resume to continue";
     case "user":
@@ -609,16 +413,19 @@ function resolveDotTone(
     case "scouting":
     case "verifying_final":
       return "accent";
-    case "running":
+    case "running": {
+      const hasHumanGatedProposals =
+        pendingProposals > 0 && run.config.proposalPolicy !== "auto_admit";
       if (
         hasStalledWorker ||
         pendingBlockers > 0 ||
-        pendingProposals > 0 ||
+        hasHumanGatedProposals ||
         counts.failed > 0
       ) {
         return "warning";
       }
       return "accent";
+    }
     case "contract_review":
     case "paused":
       return "warning";
@@ -650,7 +457,9 @@ function buildSummarySegments(
   const counts = countTasks(tasks);
   const pendingProposals = snapshot.pendingProposalsCount ?? 0;
   const pendingBlockers = snapshot.pendingContractBlockersCount ?? 0;
-  const costText = formatUsd(run.budget.estimatedCostUsd);
+  const costText = formatUsd(run.budget.estimatedCostUsd, {
+    emptyWhenZero: true,
+  });
   const showBar = width >= 72 && counts.total > 0;
 
   switch (run.status) {
@@ -709,7 +518,7 @@ function buildSummarySegments(
           { text: pluralize(pendingBlockers, "blocker"), tone: "warning" },
         ]);
       }
-      if (pendingProposals > 0) {
+      if (pendingProposals > 0 && run.config.proposalPolicy !== "auto_admit") {
         groups.push([
           { text: pluralize(pendingProposals, "proposal"), tone: "warning" },
         ]);
@@ -1033,15 +842,15 @@ function buildTreeRows(
         kind: "attention",
         glyph: "⚠",
         tone: "warning",
-        text: `${pluralize(pendingBlockers, "contract blocker")} — /troop amend or ask in chat`,
+        text: `${pluralize(pendingBlockers, "contract blocker")} — /troop or ask in chat`,
       });
     }
-    if (pendingProposals > 0) {
+    if (pendingProposals > 0 && run.config.proposalPolicy !== "auto_admit") {
       attention.push({
         kind: "attention",
         glyph: "⚠",
         tone: "warning",
-        text: `${pluralize(pendingProposals, "pending proposal")} — /troop proposals or ask in chat`,
+        text: `${pluralize(pendingProposals, "pending proposal")} — /troop or ask in chat`,
       });
     }
 
@@ -1176,7 +985,7 @@ function renderActiveAgentTreeLine(
   let trailingWidth = 0;
   if (row.stalled) {
     trailingSegments.push({ text: "[stalled?]", tone: "warning" });
-    trailingWidth += textDisplayWidth("[stalled?]");
+    trailingWidth += visibleWidth("[stalled?]");
   }
   if (row.elapsed) {
     if (trailingSegments.length > 0) {
@@ -1184,11 +993,11 @@ function renderActiveAgentTreeLine(
       trailingWidth += 1;
     }
     trailingSegments.push({ text: row.elapsed, tone: "dim" });
-    trailingWidth += textDisplayWidth(row.elapsed);
+    trailingWidth += visibleWidth(row.elapsed);
   }
 
   const labelTotalWidth =
-    textDisplayWidth(labelPlain) + textDisplayWidth(attemptText);
+    visibleWidth(labelPlain) + visibleWidth(attemptText);
   const minActionGap = 2;
   const trailingGap = trailingWidth > 0 ? 2 : 0;
   const actionBudget =
@@ -1212,7 +1021,7 @@ function renderActiveAgentTreeLine(
     segments.push({ text: clippedAction, tone: "muted" });
     if (trailingWidth > 0) {
       const usedSoFar =
-        labelTotalWidth + minActionGap + textDisplayWidth(clippedAction);
+        labelTotalWidth + minActionGap + visibleWidth(clippedAction);
       const pad = Math.max(2, contentWidth - usedSoFar - trailingWidth);
       segments.push({ text: " ".repeat(pad), separator: true });
       segments.push(...trailingSegments);
@@ -1307,7 +1116,7 @@ export function renderTroopWidgetLines(
     verifyingCount,
   );
   const summaryWidth = summarySegments.reduce(
-    (acc, s) => acc + textDisplayWidth(s.text),
+    (acc, s) => acc + visibleWidth(s.text),
     0,
   );
 

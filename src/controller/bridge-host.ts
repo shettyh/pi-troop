@@ -113,7 +113,7 @@ export class WorkerBridgeHost {
           this.deps.onContractBlockerPosted();
           const summaryPreview = truncateAtWordBoundary(params.summary);
           this.deps.emitAlert(
-            `Task "${validated.taskId}" posted contract_blocker: ${summaryPreview} (use /troop inspect ${validated.taskId} for full details)`,
+            `Task "${validated.taskId}" posted contract_blocker: ${summaryPreview} (run /troop status ${validated.taskId} for full details)`,
             "warning",
           );
         }

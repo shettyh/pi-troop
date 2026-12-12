@@ -539,7 +539,12 @@ describe("TroopController end-to-end & fault-injection suite", () => {
         repoRoot,
         runner,
         worktreeManager: wm,
-        config: { maxConcurrency: 1, maxQueuedForMerge: 1, maxVerifierRetries: 1 },
+        config: {
+          maxConcurrency: 1,
+          maxQueuedForMerge: 1,
+          maxVerifierRetries: 1,
+          maxAutoRemediations: 0,
+        },
       },
     );
     controllersToClose.push(controller);
@@ -660,6 +665,7 @@ describe("TroopController end-to-end & fault-injection suite", () => {
         worktreeManager: wm,
         config: {
           maxRetriesPerTask: 0,
+          maxAutoRemediations: 0,
           onTaskFailure: "continue_independent",
           maxBudgetUsd: 0.10, // scout (0.02) + t1 (0.04) + t3 (0.04) = 0.10 -> hits ceiling on retry!
           maxTotalSpawns: 3,  // scout (1) + t1 (2) + t3 (3) -> also at spawn ceiling!
@@ -837,6 +843,7 @@ describe("TroopController end-to-end & fault-injection suite", () => {
       repoRoot,
       runner: runner2,
       worktreeManager: wm,
+      autoResumeOnRecover: false,
     });
     controllersToClose.push(c2);
 
@@ -953,7 +960,12 @@ describe("TroopController end-to-end & fault-injection suite", () => {
 
     const { controller, draft } = await TroopController.startScout(
       "Final verify diagnosis test",
-      { repoRoot, runner, worktreeManager: wm },
+      {
+        repoRoot,
+        runner,
+        worktreeManager: wm,
+        config: { maxAutoRemediations: 0 },
+      },
     );
     controllersToClose.push(controller);
     await controller.approveAndFreeze(draft);
@@ -1174,6 +1186,7 @@ describe("TroopController end-to-end & fault-injection suite", () => {
         repoRoot,
         runner,
         worktreeManager: wm,
+        config: { maxAutoRemediations: 0 },
       });
       controllersToClose.push(controller);
       await controller.approveAndFreeze(scouted);
@@ -1427,6 +1440,7 @@ describe("TroopController end-to-end & fault-injection suite", () => {
         repoRoot,
         runner: runner1,
         worktreeManager: wm,
+        config: { maxAutoRemediations: 0 },
       });
       controllersToClose.push(controller);
       await controller.approveAndFreeze(scouted);
@@ -2325,7 +2339,7 @@ describe("TroopController end-to-end & fault-injection suite", () => {
     // 1. Without worktreeSetupCommand, approveAndFreeze rejects BEFORE freezing
     await assert.rejects(
       () => controller.approveAndFreeze(scouted),
-      /Cannot freeze contract:.*worktreeSetupCommand.*sync-server\/package.*\/troop review.*\/troop abort.*\/troop plan/i,
+      /Cannot freeze contract:.*worktreeSetupCommand.*sync-server\/package.*bare \/troop.*\/troop stop.*\/troop --plan/i,
     );
     assert.equal(controller.getSnapshot().run.status, "contract_review");
     assert.equal(controller.store.listTasks().length, 0);
@@ -2622,6 +2636,7 @@ describe("TroopController end-to-end & fault-injection suite", () => {
         repoRoot,
         runner,
         worktreeManager: wm,
+        config: { maxAutoAmendments: 0 },
         onAlert: (message, level) => {
           alerts.push({ message, level });
         },
@@ -2642,11 +2657,11 @@ describe("TroopController end-to-end & fault-injection suite", () => {
     assert.equal(blockerAlerts.length, 1);
     const alertMsg = blockerAlerts[0]!.message;
     assert.equal(alertMsg.includes("\n"), false, "Alert should collapse newlines");
-    assert.match(alertMsg, /… \(use \/troop inspect t1 for full details\)$/);
+    assert.match(alertMsg, /… \(run \/troop status t1 for full details\)$/);
     assert.doesNotMatch(alertMsg, /reported contract_blocker/);
     // Verify the word before the ellipsis is a complete word from the original summary
     const previewMatch = alertMsg.match(
-      /posted contract_blocker: (.+)… \(use \/troop inspect t1 for full details\)$/,
+      /posted contract_blocker: (.+)… \(run \/troop status t1 for full details\)$/,
     );
     assert.ok(previewMatch, "Expected truncated preview with ellipsis");
     const previewText = previewMatch[1]!;
@@ -2900,13 +2915,47 @@ describe("TroopController end-to-end & fault-injection suite", () => {
     assert.equal(completed.budget.spawnsUsed, 3);
     assert.equal(controller.store.getTask("t2")!.status, "integrated");
 
-    // 4. checkCeilingsLocked never triggers spawn_ceiling or budget_exceeded when caps are unlimited
+    // 4. checkCeilingsLocked enforces dynamic maxTotalSpawns (Math.max(32, initialTaskCount * 5))
+    //    when config.maxTotalSpawns is unset, while leaving maxBudgetUsd unlimited when unset
     assert.equal(
-      checkCeilingsLocked({
-        ...completed,
-        budget: { ...completed.budget, spawnsUsed: 1000, estimatedCostUsd: 999 },
-      }),
+      checkCeilingsLocked(
+        {
+          ...completed,
+          budget: { ...completed.budget, spawnsUsed: 31, estimatedCostUsd: 999 },
+        },
+        2,
+      ),
       null,
+    );
+    assert.equal(
+      checkCeilingsLocked(
+        {
+          ...completed,
+          budget: { ...completed.budget, spawnsUsed: 32, estimatedCostUsd: 999 },
+        },
+        2,
+      ),
+      "spawn_ceiling",
+    );
+    assert.equal(
+      checkCeilingsLocked(
+        {
+          ...completed,
+          budget: { ...completed.budget, spawnsUsed: 49, estimatedCostUsd: 999 },
+        },
+        10,
+      ),
+      null,
+    );
+    assert.equal(
+      checkCeilingsLocked(
+        {
+          ...completed,
+          budget: { ...completed.budget, spawnsUsed: 50, estimatedCostUsd: 999 },
+        },
+        10,
+      ),
+      "spawn_ceiling",
     );
     assert.equal(
       checkCeilingsLocked({

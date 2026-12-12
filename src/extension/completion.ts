@@ -8,6 +8,11 @@ import {
   formatStatusReport,
   type TroopStatusSnapshotLike,
 } from "../cli-format.ts";
+import {
+  formatOptionalDurationMs,
+  formatUsd,
+  shortSha,
+} from "../format-utils.ts";
 import type { PauseReason, RunStatus, TaskStatus } from "../types.ts";
 import type { ApplyIntegrationStrategy } from "../worktree.ts";
 import {
@@ -23,26 +28,6 @@ import {
   type TroopLandingState,
   type UndoIntegrationResultLike,
 } from "./types.ts";
-
-function shortSha(sha: string | undefined): string {
-  if (!sha) return "unknown";
-  return sha.length > 8 ? sha.slice(0, 8) : sha;
-}
-
-function formatDurationMs(ms: number | undefined): string | undefined {
-  if (ms === undefined || !Number.isFinite(ms) || ms < 0) return undefined;
-  const totalSec = Math.floor(ms / 1000);
-  if (totalSec < 60) return `${totalSec}s`;
-  const mins = Math.floor(totalSec / 60);
-  const secs = totalSec % 60;
-  return `${mins}m${String(secs).padStart(2, "0")}s`;
-}
-
-function formatUsd(cost: number): string {
-  if (!Number.isFinite(cost) || cost <= 0) return "$0.00";
-  if (cost < 0.01) return `$${cost.toFixed(4)}`;
-  return `$${cost.toFixed(2)}`;
-}
 
 function countTasks(snapshot: TroopStatusSnapshotLike): {
   total: number;
@@ -181,7 +166,7 @@ export function buildWakeupContent(
     snapshot.run.status === "paused" && snapshot.run.pauseReason
       ? `paused (${snapshot.run.pauseReason})`
       : snapshot.run.status;
-  const dur = formatDurationMs(summary.durationMs);
+  const dur = formatOptionalDurationMs(summary.durationMs);
   const budget = summary.budget ?? snapshot.run.budget;
 
   const lines: string[] = [
@@ -571,14 +556,20 @@ export class TroopLifecycleCoordinator {
       }
     }
 
-    // 3. Pending task proposals
-    if (nextPending > prevPending) {
-      const msg = `${nextPending} pending task proposal${nextPending === 1 ? "" : "s"} — use /troop proposals to review.`;
+    // 3. Pending task proposals (only notify when human review is actually needed:
+    // human_gate policy or paused on proposal_review — never for transient
+    // auto_admit deferrals waiting on an in-flight sibling to settle)
+    const needsHumanProposalReview =
+      snapshot.run.config.proposalPolicy !== "auto_admit" ||
+      (snapshot.run.status === "paused" &&
+        snapshot.run.pauseReason === "proposal_review");
+    if (nextPending > prevPending && needsHumanProposalReview) {
+      const msg = `${nextPending} pending task proposal${nextPending === 1 ? "" : "s"} — run /troop or ask in chat to review.`;
       emitTroopMilestone(this.host.pi, {
         runId: snapshot.run.id,
         kind: "proposal_pending",
         title: `${nextPending} pending task proposal${nextPending === 1 ? "" : "s"}`,
-        detail: "Review in chat or run /troop proposals",
+        detail: "Review in chat or run /troop",
       });
       ctx?.ui.notify(msg, "info");
     }

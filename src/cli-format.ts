@@ -2,6 +2,8 @@ export {
   TROOP_ALL_SUBCOMMAND_SPECS,
   TROOP_LEGACY_SUBCOMMAND_SPECS,
   TROOP_SUBCOMMAND_SPECS,
+  REMOVED_SUBCOMMAND_HINTS,
+  RETIRED_FLAG_HINTS,
   formatHelpText,
   parseTroopCommand,
   tokenizeArgs,
@@ -10,9 +12,8 @@ export {
 } from "./cli/parse.ts";
 export {
   parseAmendmentFromEditor,
-  parseContractReviewFromEditor,
+  parseEditedContractsMarkdown,
   serializeAmendmentForEditor,
-  serializeContractReviewForEditor,
 } from "./cli/editor-codec.ts";
 export {
   extractTaskFailureReason,
@@ -20,6 +21,7 @@ export {
   formatAmendmentDraft,
   formatAuditLogs,
   formatContractReviewSummary,
+  formatContractsExcerpt,
   formatEffectiveConfig,
   formatFooterStatus,
   formatPauseReasonMessage,

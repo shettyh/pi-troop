@@ -5,10 +5,12 @@ import {
   DEFAULT_PROTECTED_PATHS,
   DEFAULT_RUN_CONFIG,
   MAX_SUBAGENT_TIMEOUT_MS,
+  PROFILE_PRESETS,
   VALID_NODE_MODULES_MODES,
+  VALID_PROFILES,
   VALID_PROPOSAL_POLICIES,
   VALID_ROLES,
-  VALID_WORKER_MODES,
+  isValidProfile,
   resolveRunConfig,
   sha256,
   validateToolBudget,
@@ -19,10 +21,12 @@ import type {
   RoleModelOverride,
   RunConfig,
   ToolBudget,
+  TroopProfile,
   TroopRole,
-  WorkerExecutionMode,
   WorktreeNodeModulesMode,
 } from "./types.ts";
+
+export const DEFAULT_PROFILE: TroopProfile = "balanced";
 
 export const VALID_THINKING_LEVELS = Object.freeze([
   "off",
@@ -99,10 +103,10 @@ export type ConfigFieldSpec =
 
 export const CONFIG_FIELD_SPECS: readonly ConfigFieldSpec[] = Object.freeze([
   {
-    key: "workerExecutionMode",
+    key: "profile",
     kind: "enum",
     section: "execution",
-    choices: VALID_WORKER_MODES,
+    choices: VALID_PROFILES,
   },
   {
     key: "proposalPolicy",
@@ -127,15 +131,10 @@ export const CONFIG_FIELD_SPECS: readonly ConfigFieldSpec[] = Object.freeze([
     kind: "toolBudget",
     section: "execution",
   },
-  {
-    key: "maxTotalSpawns",
-    kind: "int",
-    section: "execution",
-    min: 1,
-    clearableWithNone: true,
-  },
   { key: "requireFreshVerifier", kind: "boolean", section: "execution" },
   { key: "autoApply", kind: "boolean", section: "execution" },
+  { key: "maxAutoRemediations", kind: "int", section: "execution", min: 0 },
+  { key: "maxAutoAmendments", kind: "int", section: "execution", min: 0 },
   {
     key: "subagentTimeoutMs",
     kind: "int",
@@ -144,9 +143,6 @@ export const CONFIG_FIELD_SPECS: readonly ConfigFieldSpec[] = Object.freeze([
     max: MAX_SUBAGENT_TIMEOUT_MS,
     clearableWithNone: true,
   },
-  { key: "stallTimeoutMs", kind: "int", section: "execution", min: 1 },
-  { key: "maxProposedTasksPerRun", kind: "int", section: "execution", min: 0 },
-  { key: "maxProposalDepth", kind: "int", section: "execution", min: 0 },
   {
     key: "worktreeNodeModulesMode",
     kind: "enum",
@@ -203,25 +199,20 @@ const SHELL_COMMAND_KEYS = CONFIG_FIELD_SPECS.filter(
 ).map((s) => s.key);
 
 export const CONFIGURABLE_KEYS = Object.freeze([
+  "profile",
   "scout.model",
-  "scout.thinking",
   "worker.model",
-  "worker.thinking",
   "verifier.model",
-  "verifier.thinking",
-  "workerExecutionMode",
-  "proposalPolicy",
   "maxConcurrency",
   "maxBudgetUsd",
+  "autoApply",
+  "proposalPolicy",
+  "requireFreshVerifier",
+  "maxAutoRemediations",
+  "maxAutoAmendments",
   "scoutToolBudget",
   "verifierToolBudget",
-  "maxTotalSpawns",
-  "requireFreshVerifier",
-  "autoApply",
   "subagentTimeoutMs",
-  "stallTimeoutMs",
-  "maxProposedTasksPerRun",
-  "maxProposalDepth",
   "worktreeNodeModulesMode",
   "worktreeSetupCommand",
   "perMergeVerifyCommands",
@@ -234,6 +225,55 @@ export type ConfigurableKey = (typeof CONFIGURABLE_KEYS)[number];
 
 const CONFIGURABLE_KEY_SET = new Set<string>(CONFIGURABLE_KEYS);
 
+/**
+ * Keys that hold repository-level shell commands or security invariants. The
+ * Tier-1 configure wizard refuses to save these into the global config.
+ */
+export const PROJECT_ONLY_KEYS: readonly ConfigurableKey[] = Object.freeze([
+  "finalVerifyCommands",
+  "perMergeVerifyCommands",
+  "worktreeSetupCommand",
+  "protectedPaths",
+]);
+
+export function isProjectOnlyKey(key: string): boolean {
+  return (PROJECT_ONLY_KEYS as readonly string[]).includes(key);
+}
+
+/** Profile-derived run settings that `/troop configure show` attributes to the profile. */
+export const PROFILE_DERIVED_KEYS: readonly ConfigurableKey[] = Object.freeze([
+  "proposalPolicy",
+  "requireFreshVerifier",
+  "maxAutoRemediations",
+  "maxAutoAmendments",
+]);
+
+/**
+ * Retired persisted keys (RFC-0003 Phase B). Legacy config files containing
+ * them still load; the value is ignored and a deprecation warning is reported.
+ */
+export const DEPRECATED_PERSISTED_KEYS: Readonly<Record<string, string>> =
+  Object.freeze({
+    workerExecutionMode:
+      "the worker execution mode is auto-selected (rpc_detached when pi-subagents advertises suppressNotify, else delegation)",
+    maxTotalSpawns:
+      "the spawn ceiling is derived automatically (max(32, tasks x 5)); use maxBudgetUsd for cost control",
+    stallTimeoutMs: "stalls are handled by a fixed 2-stage watchdog",
+    maxProposedTasksPerRun: "it is a fixed internal safety bound (8)",
+    maxProposalDepth: "it is a fixed internal safety bound (2)",
+  });
+
+const RETIRED_CONFIGURABLE_KEY_HINTS: Readonly<Record<string, string>> =
+  Object.freeze({
+    ...DEPRECATED_PERSISTED_KEYS,
+    "scout.thinking":
+      'use inline thinking on the model instead, e.g. /troop configure set scout.model "provider/model:high" (or rely on the profile default)',
+    "worker.thinking":
+      'use inline thinking on the model instead, e.g. /troop configure set worker.model "provider/model:high" (or rely on the profile default)',
+    "verifier.thinking":
+      'use inline thinking on the model instead, e.g. /troop configure set verifier.model "provider/model:high" (or rely on the profile default)',
+  });
+
 const ROLE_KEY_MAP: Readonly<Record<"scout" | "worker" | "verifier", TroopRole>> =
   Object.freeze({
     scout: "troop-scout",
@@ -242,20 +282,18 @@ const ROLE_KEY_MAP: Readonly<Record<"scout" | "worker" | "verifier", TroopRole>>
   });
 
 export interface PersistedTroopConfig {
+  profile?: TroopProfile;
   roleModels?: Partial<Record<TroopRole, RoleModelOverride>>;
-  workerExecutionMode?: WorkerExecutionMode;
   proposalPolicy?: ProposalPolicy;
   maxConcurrency?: number;
   maxBudgetUsd?: number | null;
   scoutToolBudget?: ToolBudget | null;
   verifierToolBudget?: ToolBudget | null;
-  maxTotalSpawns?: number | null;
   requireFreshVerifier?: boolean;
   autoApply?: boolean;
+  maxAutoRemediations?: number;
+  maxAutoAmendments?: number;
   subagentTimeoutMs?: number | null;
-  stallTimeoutMs?: number;
-  maxProposedTasksPerRun?: number;
-  maxProposalDepth?: number;
   worktreeNodeModulesMode?: WorktreeNodeModulesMode;
   preserveVerifyCachePaths?: string[];
   protectedPaths?: string[];
@@ -278,7 +316,15 @@ export interface UserConfigOptions {
   env?: NodeJS.ProcessEnv;
 }
 
-export type ConfigSource = "default" | "global" | "project";
+export type ConfigSource = "default" | "profile" | "global" | "project";
+
+export interface LoadEffectiveConfigOptions {
+  /**
+   * Honor untrusted project shell commands for this load only (CLI
+   * `--trust-project-commands`). Trust is not persisted.
+   */
+  trustProjectCommands?: boolean;
+}
 
 export interface UntrustedProjectShellCommands {
   repoRoot: string;
@@ -299,7 +345,13 @@ export interface EffectiveConfigResult {
   globalConfig: PersistedTroopConfig;
   projectConfig: PersistedTroopConfig;
   sources: Record<ConfigurableKey, ConfigSource>;
+  /** Active intent profile (project > global > default `balanced`). */
+  profile: TroopProfile;
+  /** Non-fatal warnings for retired keys / legacy forms found in config files. */
+  deprecationWarnings: string[];
   untrustedProjectShellCommands?: UntrustedProjectShellCommands;
+  /** True when untrusted project shell commands were honored via `--trust-project-commands`. */
+  projectCommandsTrustedViaFlag?: boolean;
 }
 
 export interface ParsedModelThinkingSpec {
@@ -495,6 +547,7 @@ function validateFieldValue(
 function validateRoleModelsField(
   rawRoleModels: unknown,
   prefix: string,
+  warnings?: string[],
 ): Partial<Record<TroopRole, RoleModelOverride>> | undefined {
   if (!isPlainObject(rawRoleModels)) {
     throw new Error(`${prefix}Invalid "roleModels": expected an object`);
@@ -508,13 +561,13 @@ function validateRoleModelsField(
     }
     if (!isPlainObject(roleVal)) {
       throw new Error(
-        `${prefix}Invalid "roleModels.${roleKey}": expected an object with optional "model" and "thinking"`,
+        `${prefix}Invalid "roleModels.${roleKey}": expected an object with "model" (provider/model[:thinking])`,
       );
     }
     for (const field of Object.keys(roleVal)) {
       if (field !== "model" && field !== "thinking") {
         throw new Error(
-          `${prefix}Unknown field "${field}" in "roleModels.${roleKey}" (expected "model" or "thinking")`,
+          `${prefix}Unknown field "${field}" in "roleModels.${roleKey}" (expected "model")`,
         );
       }
     }
@@ -525,7 +578,18 @@ function validateRoleModelsField(
           `${prefix}Invalid "roleModels.${roleKey}.model": expected a non-empty string`,
         );
       }
-      entry.model = roleVal.model.trim();
+      let spec: ParsedModelThinkingSpec;
+      try {
+        spec = parseModelThinkingSpec(roleVal.model);
+      } catch (err) {
+        throw new Error(
+          `${prefix}Invalid "roleModels.${roleKey}.model": ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      if (!spec.clear) {
+        entry.model = spec.model;
+        if (spec.thinking !== undefined) entry.thinking = spec.thinking;
+      }
     }
     if (roleVal.thinking !== undefined) {
       if (typeof roleVal.thinking !== "string") {
@@ -539,7 +603,15 @@ function validateRoleModelsField(
           `${prefix}Invalid "roleModels.${roleKey}.thinking" "${roleVal.thinking}": expected one of ${VALID_THINKING_LEVELS.join(", ")}`,
         );
       }
-      entry.thinking = normThinking;
+      // Legacy form: inline ":thinking" on the model spec wins over the separate field.
+      if (entry.thinking === undefined) {
+        entry.thinking = normThinking;
+      }
+      warnings?.push(
+        entry.model !== undefined
+          ? `${prefix}"roleModels.${roleKey}.thinking" is deprecated; migrated onto the model spec as "${entry.model}:${entry.thinking}" (rewritten on next save)`
+          : `${prefix}"roleModels.${roleKey}.thinking" without a model is deprecated; still honored, but prefer "model": "provider/model:${normThinking}" or the profile default thinking`,
+      );
     }
     if (entry.model !== undefined || entry.thinking !== undefined) {
       rm[roleKey as TroopRole] = entry;
@@ -550,16 +622,28 @@ function validateRoleModelsField(
 
 export function validatePersistedConfig(
   raw: unknown,
-  opts?: { scope?: "global" | "project"; sourceLabel?: string },
+  opts?: {
+    scope?: "global" | "project";
+    sourceLabel?: string;
+    /** Collector for non-fatal deprecation warnings (retired keys, legacy forms). */
+    warnings?: string[];
+  },
 ): PersistedTroopConfig {
   const scope = opts?.scope ?? "global";
   const prefix = opts?.sourceLabel ? `${opts.sourceLabel}: ` : "";
+  const warnings = opts?.warnings;
 
   if (!isPlainObject(raw)) {
     throw new Error(`${prefix}Config must be a JSON object`);
   }
 
   for (const key of Object.keys(raw)) {
+    if (Object.hasOwn(DEPRECATED_PERSISTED_KEYS, key)) {
+      warnings?.push(
+        `${prefix}"${key}" is deprecated and ignored: ${DEPRECATED_PERSISTED_KEYS[key]}. Remove it from the file (it is dropped on next save).`,
+      );
+      continue;
+    }
     if (!KNOWN_PERSISTED_KEYS.has(key)) {
       throw new Error(
         `${prefix}Unknown config key "${key}". Allowed keys: ${Array.from(KNOWN_PERSISTED_KEYS)
@@ -572,7 +656,7 @@ export function validatePersistedConfig(
   const out: PersistedTroopConfig = {};
 
   if (raw.roleModels !== undefined) {
-    const rm = validateRoleModelsField(raw.roleModels, prefix);
+    const rm = validateRoleModelsField(raw.roleModels, prefix, warnings);
     if (rm) out.roleModels = rm;
   }
 
@@ -615,9 +699,9 @@ export function validatePersistedConfig(
 function readConfigFile(
   filePath: string,
   scope: "global" | "project",
-): { exists: boolean; config: PersistedTroopConfig } {
+): { exists: boolean; config: PersistedTroopConfig; warnings: string[] } {
   if (!fs.existsSync(filePath)) {
-    return { exists: false, config: {} };
+    return { exists: false, config: {}, warnings: [] };
   }
   let text: string;
   try {
@@ -635,11 +719,43 @@ function readConfigFile(
       `Malformed JSON in ${scope} config (${filePath}): ${err instanceof Error ? err.message : String(err)}`,
     );
   }
+  const warnings: string[] = [];
   const validated = validatePersistedConfig(parsed, {
     scope,
     sourceLabel: `${scope} config (${filePath})`,
+    warnings,
   });
-  return { exists: true, config: validated };
+  return { exists: true, config: validated, warnings };
+}
+
+/**
+ * Converts the in-memory persisted form into the on-disk JSON shape: role
+ * thinking is folded onto the model spec (`provider/model:thinking`).
+ */
+export function serializePersistedConfig(
+  cfg: PersistedTroopConfig,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...cfg };
+  if (cfg.roleModels) {
+    const rm: Record<string, { model?: string; thinking?: string }> = {};
+    for (const role of VALID_ROLES) {
+      const entry = cfg.roleModels[role];
+      if (!entry) continue;
+      if (entry.model !== undefined) {
+        rm[role] = {
+          model:
+            entry.thinking !== undefined
+              ? `${entry.model}:${entry.thinking}`
+              : entry.model,
+        };
+      } else if (entry.thinking !== undefined) {
+        rm[role] = { thinking: entry.thinking };
+      }
+    }
+    if (Object.keys(rm).length > 0) out.roleModels = rm;
+    else delete out.roleModels;
+  }
+  return out;
 }
 
 function writeConfigFileAtomic(
@@ -651,9 +767,13 @@ function writeConfigFileAtomic(
     scope,
     sourceLabel: `${scope} config (${filePath})`,
   });
-  writeFileAtomic(filePath, `${JSON.stringify(validated, null, 2)}\n`, {
-    mode: 0o600,
-  });
+  writeFileAtomic(
+    filePath,
+    `${JSON.stringify(serializePersistedConfig(validated), null, 2)}\n`,
+    {
+      mode: 0o600,
+    },
+  );
   return filePath;
 }
 
@@ -883,11 +1003,11 @@ function applyRoleModelsLayer(
   for (const [prefix, role] of Object.entries(ROLE_KEY_MAP) as Array<
     ["scout" | "worker" | "verifier", TroopRole]
   >) {
-    if (roleModels[role]?.model !== undefined) {
+    if (
+      roleModels[role]?.model !== undefined ||
+      roleModels[role]?.thinking !== undefined
+    ) {
       sources[`${prefix}.model`] = sourceLabel;
-    }
-    if (roleModels[role]?.thinking !== undefined) {
-      sources[`${prefix}.thinking`] = sourceLabel;
     }
   }
 }
@@ -895,6 +1015,7 @@ function applyRoleModelsLayer(
 export function loadEffectiveConfig(
   repoRoot?: string | null,
   opts?: UserConfigOptions,
+  loadOpts?: LoadEffectiveConfigOptions,
 ): EffectiveConfigResult {
   const globalConfigPath = resolveGlobalConfigPath(opts);
   const globalLoaded = readConfigFile(globalConfigPath, "global");
@@ -906,8 +1027,16 @@ export function loadEffectiveConfig(
     : undefined;
   const projectLoaded = projectConfigPath
     ? readConfigFile(projectConfigPath, "project")
-    : { exists: false, config: {} as PersistedTroopConfig };
+    : {
+        exists: false,
+        config: {} as PersistedTroopConfig,
+        warnings: [] as string[],
+      };
   const projectConfig = projectLoaded.config;
+  const deprecationWarnings = [
+    ...globalLoaded.warnings,
+    ...projectLoaded.warnings,
+  ];
 
   const sources = {} as Record<ConfigurableKey, ConfigSource>;
   for (const key of CONFIGURABLE_KEYS) {
@@ -956,6 +1085,7 @@ export function loadEffectiveConfig(
   applyRoleModelsLayer(overrides, sources, projectConfig.roleModels, "project");
 
   let untrustedProjectShellCommands: UntrustedProjectShellCommands | undefined;
+  let projectCommandsTrustedViaFlag = false;
   const projectFingerprint = computeProjectCommandsFingerprint(projectConfig);
   if (projectFingerprint && hasRepo && projectConfigPath) {
     const trusted = isProjectCommandsTrusted(
@@ -965,6 +1095,9 @@ export function loadEffectiveConfig(
     );
     if (trusted) {
       applyFieldKeys(SHELL_COMMAND_KEYS, projectConfig, "project");
+    } else if (loadOpts?.trustProjectCommands === true) {
+      applyFieldKeys(SHELL_COMMAND_KEYS, projectConfig, "project");
+      projectCommandsTrustedViaFlag = true;
     } else {
       const untrusted: UntrustedProjectShellCommands = {
         repoRoot,
@@ -994,8 +1127,17 @@ export function loadEffectiveConfig(
     }
   }
 
+  // 3. Intent profile (project > global > default). Profile-derived settings are
+  // expanded by resolveRunConfig only where no explicit key was set.
+  const profile: TroopProfile = overrides.profile ?? DEFAULT_PROFILE;
+  overrides.profile = profile;
+  const config = resolveRunConfig(overrides);
+  for (const key of PROFILE_DERIVED_KEYS) {
+    if (sources[key] === "default") sources[key] = "profile";
+  }
+
   const result: EffectiveConfigResult = {
-    config: resolveRunConfig(overrides),
+    config,
     overrides,
     globalConfigPath,
     globalConfigExists: globalLoaded.exists,
@@ -1003,6 +1145,8 @@ export function loadEffectiveConfig(
     globalConfig,
     projectConfig,
     sources,
+    profile,
+    deprecationWarnings,
   };
   if (projectConfigPath !== undefined) {
     result.projectConfigPath = projectConfigPath;
@@ -1010,7 +1154,129 @@ export function loadEffectiveConfig(
   if (untrustedProjectShellCommands !== undefined) {
     result.untrustedProjectShellCommands = untrustedProjectShellCommands;
   }
+  if (projectCommandsTrustedViaFlag) {
+    result.projectCommandsTrustedViaFlag = true;
+  }
   return result;
+}
+
+/**
+ * Fills profile-derived defaults into a merged override set without touching
+ * keys that were set explicitly (Tier-2 JSON or CLI flags always win):
+ * role thinking (when the model spec has no `:thinking`), requireFreshVerifier,
+ * proposalPolicy, maxAutoRemediations, and maxAutoAmendments.
+ */
+export function applyProfileDefaults(
+  partial: Partial<RunConfig>,
+): Partial<RunConfig> {
+  const profile: TroopProfile = isValidProfile(partial.profile)
+    ? partial.profile
+    : DEFAULT_PROFILE;
+  const preset = PROFILE_PRESETS[profile];
+  const out: Partial<RunConfig> = { ...partial, profile };
+  if (out.requireFreshVerifier === undefined) {
+    out.requireFreshVerifier = preset.requireFreshVerifier;
+  }
+  if (out.proposalPolicy === undefined) {
+    out.proposalPolicy = preset.proposalPolicy;
+  }
+  if (out.maxAutoRemediations === undefined) {
+    out.maxAutoRemediations = preset.maxAutoRemediations;
+  }
+  if (out.maxAutoAmendments === undefined) {
+    out.maxAutoAmendments = preset.maxAutoAmendments;
+  }
+  const roleModels: Partial<Record<TroopRole, RoleModelOverride>> = {};
+  for (const role of VALID_ROLES) {
+    const existing = partial.roleModels?.[role];
+    const next: RoleModelOverride = {};
+    if (existing?.model !== undefined) next.model = existing.model;
+    next.thinking = existing?.thinking ?? preset.defaultThinking;
+    roleModels[role] = next;
+  }
+  out.roleModels = roleModels;
+  return out;
+}
+
+/** Whether the given profile gates on contract review by default (interactive runs only). */
+export function profilePlansByDefault(profile: TroopProfile | undefined): boolean {
+  return PROFILE_PRESETS[isValidProfile(profile) ? profile : DEFAULT_PROFILE]
+    .planByDefault;
+}
+
+function readJsonFileSafe(filePath: string): unknown {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, "utf8"));
+  } catch {
+    return undefined;
+  }
+}
+
+function readTextFileSafe(filePath: string): string | undefined {
+  try {
+    return fs.readFileSync(filePath, "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Suggests project `finalVerifyCommands` from repository manifests
+ * (package.json scripts, Cargo.toml, pyproject.toml, Makefile targets).
+ * Returns an empty array when nothing recognizable is found.
+ */
+export function detectSuggestedFinalVerifyCommands(repoRoot: string): string[] {
+  const out: string[] = [];
+  const exists = (name: string) => fs.existsSync(path.join(repoRoot, name));
+
+  const pkg = readJsonFileSafe(path.join(repoRoot, "package.json"));
+  if (isPlainObject(pkg) && isPlainObject(pkg.scripts)) {
+    const scripts = pkg.scripts as Record<string, unknown>;
+    const pm = exists("pnpm-lock.yaml")
+      ? "pnpm"
+      : exists("yarn.lock")
+        ? "yarn"
+        : exists("bun.lockb") || exists("bun.lock")
+          ? "bun"
+          : "npm";
+    const runScript = (name: string) =>
+      pm === "npm" ? `npm run ${name}` : `${pm} run ${name}`;
+    for (const name of ["typecheck", "lint"]) {
+      if (typeof scripts[name] === "string") out.push(runScript(name));
+    }
+    const testScript = scripts.test;
+    if (
+      typeof testScript === "string" &&
+      !/no test specified/i.test(testScript)
+    ) {
+      out.push(pm === "npm" ? "npm test" : `${pm} test`);
+    }
+  }
+
+  if (exists("Cargo.toml")) {
+    out.push("cargo test");
+  }
+
+  const pyproject = readTextFileSafe(path.join(repoRoot, "pyproject.toml"));
+  if (pyproject !== undefined) {
+    out.push(
+      /pytest/i.test(pyproject) || exists("tests")
+        ? "python -m pytest"
+        : "python -m compileall -q .",
+    );
+  }
+
+  if (out.length === 0) {
+    const makefile =
+      readTextFileSafe(path.join(repoRoot, "Makefile")) ??
+      readTextFileSafe(path.join(repoRoot, "makefile"));
+    if (makefile !== undefined) {
+      if (/^check\s*:/m.test(makefile)) out.push("make check");
+      else if (/^test\s*:/m.test(makefile)) out.push("make test");
+    }
+  }
+
+  return dedupeStrings(out);
 }
 
 export function parseModelThinkingSpec(raw: string): ParsedModelThinkingSpec {
@@ -1053,6 +1319,11 @@ export function isConfigurableKey(key: string): key is ConfigurableKey {
 
 function assertConfigurableKey(key: string): ConfigurableKey {
   if (!isConfigurableKey(key)) {
+    if (Object.hasOwn(RETIRED_CONFIGURABLE_KEY_HINTS, key)) {
+      throw new Error(
+        `Config key "${key}" was retired: ${RETIRED_CONFIGURABLE_KEY_HINTS[key]}.`,
+      );
+    }
     throw new Error(
       `Unknown config key "${key}". Supported keys: ${CONFIGURABLE_KEYS.join(", ")}`,
     );
@@ -1185,16 +1456,30 @@ function parseStringListValue(
   return opts?.dedupe ? dedupeStrings(items) : items;
 }
 
-function parseRoleKey(
-  key: ConfigurableKey,
-): { role: TroopRole; field: "model" | "thinking" } | null {
+function parseRoleKey(key: ConfigurableKey): { role: TroopRole } | null {
   const dot = key.indexOf(".");
   if (dot === -1) return null;
   const prefix = key.slice(0, dot) as "scout" | "worker" | "verifier";
-  const field = key.slice(dot + 1) as "model" | "thinking";
+  const field = key.slice(dot + 1);
   const role = ROLE_KEY_MAP[prefix];
-  if (!role || (field !== "model" && field !== "thinking")) return null;
-  return { role, field };
+  if (!role || field !== "model") return null;
+  return { role };
+}
+
+/** Formats a role override as a `provider/model[:thinking]` spec for display. */
+export function formatRoleModelSpec(
+  entry: RoleModelOverride | undefined,
+): string | undefined {
+  if (!entry) return undefined;
+  if (entry.model !== undefined) {
+    return entry.thinking !== undefined
+      ? `${entry.model}:${entry.thinking}`
+      : entry.model;
+  }
+  if (entry.thinking !== undefined) {
+    return `(inherit):${entry.thinking}`;
+  }
+  return undefined;
 }
 
 function cleanEmptyRoleModels(cfg: PersistedTroopConfig): void {
@@ -1220,42 +1505,21 @@ export function setPersistedConfigKey(
 
   const roleRef = parseRoleKey(validKey);
   if (roleRef) {
-    const { role, field } = roleRef;
-    if (field === "model") {
-      const spec = parseModelThinkingSpec(rawValue);
-      if (spec.clear) {
-        if (next.roleModels?.[role]) {
-          delete next.roleModels[role]!.model;
-          cleanEmptyRoleModels(next);
-        }
-        return next;
-      }
-      next.roleModels = next.roleModels ?? {};
-      next.roleModels[role] = {
-        ...(next.roleModels[role] ?? {}),
-        model: spec.model,
-        ...(spec.thinking !== undefined ? { thinking: spec.thinking } : {}),
-      };
-      return next;
-    }
-
-    const trimmed = rawValue.trim().toLowerCase();
-    if (!trimmed || trimmed === "inherit" || trimmed === "none") {
+    const { role } = roleRef;
+    const spec = parseModelThinkingSpec(rawValue);
+    if (spec.clear) {
       if (next.roleModels?.[role]) {
-        delete next.roleModels[role]!.thinking;
+        delete next.roleModels[role];
         cleanEmptyRoleModels(next);
       }
       return next;
     }
-    if (!VALID_THINKING_SET.has(trimmed)) {
-      throw new Error(
-        `Invalid thinking level "${rawValue}" for "${validKey}". Expected one of: ${VALID_THINKING_LEVELS.join(", ")}, or inherit/none`,
-      );
-    }
+    // The model spec fully replaces the role override: without an inline
+    // ":thinking" suffix the profile default thinking applies.
     next.roleModels = next.roleModels ?? {};
     next.roleModels[role] = {
-      ...(next.roleModels[role] ?? {}),
-      thinking: trimmed,
+      model: spec.model,
+      ...(spec.thinking !== undefined ? { thinking: spec.thinking } : {}),
     };
     return next;
   }
@@ -1333,9 +1597,9 @@ export function unsetPersistedConfigKey(
 
   const roleRef = parseRoleKey(validKey);
   if (roleRef) {
-    const { role, field } = roleRef;
+    const { role } = roleRef;
     if (next.roleModels?.[role]) {
-      delete next.roleModels[role]![field];
+      delete next.roleModels[role];
       cleanEmptyRoleModels(next);
     }
     return next;
@@ -1351,7 +1615,7 @@ export function getEffectiveConfigValue(
 ): unknown {
   const roleRef = parseRoleKey(key);
   if (roleRef) {
-    return config.roleModels?.[roleRef.role]?.[roleRef.field];
+    return formatRoleModelSpec(config.roleModels?.[roleRef.role]);
   }
   return config[key as keyof RunConfig];
 }
@@ -1362,7 +1626,7 @@ export function getPersistedConfigValue(
 ): unknown {
   const roleRef = parseRoleKey(key);
   if (roleRef) {
-    return cfg.roleModels?.[roleRef.role]?.[roleRef.field];
+    return formatRoleModelSpec(cfg.roleModels?.[roleRef.role]);
   }
   return cfg[key as keyof PersistedTroopConfig];
 }

@@ -7,12 +7,16 @@ import {
   formatUntrustedProjectCommandsDetails,
   type TroopCommand,
 } from "../cli-format.ts";
-import { formatToolBudget } from "../config.ts";
-import type { RunConfig, ToolBudget } from "../types.ts";
+import { PROFILE_PRESETS, VALID_PROFILES } from "../config.ts";
+import { formatUsd } from "../format-utils.ts";
+import type { RunConfig, TroopProfile } from "../types.ts";
 import {
-  CONFIG_FIELD_SPECS,
-  VALID_THINKING_LEVELS,
+  DEFAULT_PROFILE,
+  PROJECT_ONLY_KEYS,
+  applyProfileDefaults,
+  detectSuggestedFinalVerifyCommands,
   getPersistedConfigValue,
+  isProjectOnlyKey,
   loadEffectiveConfig,
   loadGlobalConfig,
   loadProjectConfig,
@@ -21,14 +25,12 @@ import {
   resolveProjectConfigPath,
   saveGlobalConfig,
   saveProjectConfig,
+  serializePersistedConfig,
   setPersistedConfigKey,
   trustProjectCommands,
   unsetPersistedConfigKey,
   validatePersistedConfig,
-  type ConfigFieldSpec,
-  type ConfigSection,
   type ConfigurableKey,
-  type PersistedFieldKey,
   type PersistedTroopConfig,
   type UserConfigOptions,
 } from "../user-config.ts";
@@ -103,95 +105,115 @@ function getAvailableModelIds(ctx: ExtensionCommandContext): string[] {
   }
 }
 
-function formatScopeValueSummary(
-  cfg: PersistedTroopConfig,
-  key: ConfigurableKey,
-): string {
-  const val = getPersistedConfigValue(cfg, key);
-  if (val === undefined) return "unset";
-  if (val === null) return "unlimited";
-  if (Array.isArray(val)) {
-    return val.length > 0 ? val.join(", ") : "(empty)";
+/**
+ * Wizard scope guard: repository shell commands and protectedPaths are
+ * project-level invariants and may never be saved into the global config.
+ */
+export function assertWizardScopeAllowed(
+  scope: ConfigScope,
+  key: string,
+): void {
+  if (scope === "global" && isProjectOnlyKey(key)) {
+    throw new Error(
+      `"${key}" is project-only: repository shell commands and protectedPaths belong in .pi/troop.json, never in the global ~/.pi/agent/troop.json. Switch the wizard scope to project.`,
+    );
   }
-  if (
-    (key === "scoutToolBudget" || key === "verifierToolBudget") &&
-    typeof val === "object" &&
-    "hard" in val
-  ) {
-    return formatToolBudget(val as ToolBudget);
-  }
-  return String(val);
 }
 
-const FIELD_HINTS: Record<PersistedFieldKey, string> = {
-  workerExecutionMode: "worker execution backend",
-  proposalPolicy: "worker task proposal admission policy",
-  maxConcurrency: "positive integer max parallel workers",
-  maxBudgetUsd: "positive USD cap, or none/unlimited",
-  scoutToolBudget:
-    "scout read/search tool call cap: <soft>/<hard>, <hard>, or none/unlimited",
-  verifierToolBudget:
-    "verifier read/search tool call cap: <soft>/<hard>, <hard>, or none/unlimited",
-  maxTotalSpawns: "positive integer max total spawns per run, or none/unlimited",
-  requireFreshVerifier: "require fresh-context verifier before merge",
-  autoApply: "auto-apply completed swarm changes to current branch",
-  subagentTimeoutMs:
-    "hard per-subagent timeout in ms (1..2147483647), or none/unlimited",
-  stallTimeoutMs:
-    "positive integer milliseconds before advisory stall alert (never kills)",
-  maxProposedTasksPerRun: "non-negative integer max worker proposals per run",
-  maxProposalDepth: "non-negative integer max proposal nesting depth",
-  worktreeNodeModulesMode: "how worktrees provision node_modules",
-  worktreeSetupCommand: "shell command to run when initializing a worktree",
-  perMergeVerifyCommands: "semicolon-separated commands or JSON array",
-  finalVerifyCommands: "semicolon-separated commands or JSON array",
-  protectedPaths:
-    "comma-separated globs or JSON array (merged additively with defaults)",
-  preserveVerifyCachePaths: "comma-separated cache paths or JSON array",
-};
-
-function choicesForSpec(spec: ConfigFieldSpec): readonly string[] | undefined {
-  if (spec.kind === "enum") return spec.choices;
-  if (spec.kind === "boolean") return ["true", "false"];
-  return undefined;
+export interface ResolveRunEffectiveOverridesOptions {
+  /** CLI `--trust-project-commands`: honor untrusted project shell commands for this run. */
+  trustProjectCommands?: boolean;
 }
 
+/**
+ * Loads global + project config, enforces the untrusted project shell command
+ * gate, merges CLI overrides, and expands intent-profile defaults (explicit
+ * JSON / CLI keys always win over profile defaults).
+ *
+ * Headless sessions (`!ctx.hasUI`) fail loudly when `.pi/troop.json` contains
+ * untrusted shell commands unless `--trust-project-commands` is passed.
+ */
 export async function resolveRunEffectiveOverrides(
   ctx: ExtensionContext,
   repoRoot: string,
   cliOverrides: Partial<RunConfig>,
   userConfigOpts?: UserConfigOptions,
+  opts?: ResolveRunEffectiveOverridesOptions,
 ): Promise<Partial<RunConfig>> {
-  let effective = loadEffectiveConfig(repoRoot, userConfigOpts);
+  let effective = loadEffectiveConfig(repoRoot, userConfigOpts, {
+    trustProjectCommands: opts?.trustProjectCommands === true,
+  });
+  if (effective.deprecationWarnings.length > 0) {
+    ctx.ui.notify(
+      `pi-troop: ignored ${effective.deprecationWarnings.length} deprecated config setting(s); run /troop configure show for details.`,
+      "warning",
+    );
+  }
+  if (effective.projectCommandsTrustedViaFlag) {
+    ctx.ui.notify(
+      "Honoring project shell commands from .pi/troop.json for this run (--trust-project-commands; trust not persisted).",
+      "info",
+    );
+  }
   if (effective.untrustedProjectShellCommands) {
     const untrusted = effective.untrustedProjectShellCommands;
     const details = formatUntrustedProjectCommandsDetails(untrusted);
-    if (ctx.hasUI) {
-      const ok = await ctx.ui.confirm(
-        "Trust project shell commands?",
-        `Allow pi-troop to run project-configured shell commands from .pi/troop.json?\n\n${details}`,
+    if (!ctx.hasUI) {
+      throw new Error(
+        `Refusing to start: .pi/troop.json contains untrusted project shell commands and this session is non-interactive.\n${details}\nRe-run with --trust-project-commands to honor them for this run, trust them once interactively, or remove them from .pi/troop.json.`,
       );
-      if (ok) {
-        trustProjectCommands(repoRoot, untrusted.fingerprint, userConfigOpts);
-        effective = loadEffectiveConfig(repoRoot, userConfigOpts);
-        ctx.ui.notify(
-          `Trusted project shell commands for ${repoRoot} (${untrusted.fingerprint.slice(0, 12)}).`,
-          "info",
-        );
-      } else {
-        ctx.ui.notify(
-          "Ignored untrusted project shell commands in .pi/troop.json for this run.",
-          "warning",
-        );
-      }
+    }
+    const ok = await ctx.ui.confirm(
+      "Trust project shell commands?",
+      `Allow pi-troop to run project-configured shell commands from .pi/troop.json?\n\n${details}`,
+    );
+    if (ok) {
+      trustProjectCommands(repoRoot, untrusted.fingerprint, userConfigOpts);
+      effective = loadEffectiveConfig(repoRoot, userConfigOpts);
+      ctx.ui.notify(
+        `Trusted project shell commands for ${repoRoot} (${untrusted.fingerprint.slice(0, 12)}).`,
+        "info",
+      );
     } else {
       ctx.ui.notify(
-        `Ignoring untrusted project shell commands in non-interactive mode:\n${details}`,
+        "Ignored untrusted project shell commands in .pi/troop.json for this run.",
         "warning",
       );
     }
   }
-  return mergeConfigOverrides(effective.overrides, cliOverrides);
+  return applyProfileDefaults(
+    mergeConfigOverrides(effective.overrides, cliOverrides),
+  );
+}
+
+export function describeProfile(profile: TroopProfile): string {
+  const p = PROFILE_PRESETS[profile];
+  return `thinking ${p.defaultThinking} · fresh verifier ${p.requireFreshVerifier ? "on" : "off"} · proposals ${p.proposalPolicy} · plan gate ${p.planByDefault ? "on" : "off"} · auto-remediations ${p.maxAutoRemediations}`;
+}
+
+const ROLE_PREFIXES = ["scout", "worker", "verifier"] as const;
+type RolePrefix = (typeof ROLE_PREFIXES)[number];
+
+function roleModelKey(prefix: RolePrefix): ConfigurableKey {
+  return `${prefix}.model` as ConfigurableKey;
+}
+
+function summarizeModels(cfg: PersistedTroopConfig): string {
+  const specs = ROLE_PREFIXES.map(
+    (p) => getPersistedConfigValue(cfg, roleModelKey(p)) as string | undefined,
+  );
+  if (specs.every((s) => s === undefined)) return "inherit";
+  if (specs.every((s) => s === specs[0])) return specs[0] as string;
+  return ROLE_PREFIXES.map((p, i) => `${p}=${specs[i] ?? "inherit"}`).join(
+    ", ",
+  );
+}
+
+function formatScopedValue(value: unknown): string {
+  if (value === undefined) return "inherit";
+  if (value === null) return "unlimited";
+  if (Array.isArray(value)) return value.length > 0 ? value.join(" ; ") : "(none)";
+  return String(value);
 }
 
 async function runConfigureWizard(
@@ -202,224 +224,353 @@ async function runConfigureWizard(
   const access = createScopedConfigAccess(repoRoot, userConfigOpts);
   let scope: ConfigScope = "global";
 
-  const editModelsSubmenu = async (): Promise<void> => {
-    const roles: ReadonlyArray<{
-      prefix: "scout" | "worker" | "verifier";
-      label: string;
-    }> = [
-      { prefix: "scout", label: "Scout" },
-      { prefix: "worker", label: "Worker" },
-      { prefix: "verifier", label: "Verifier" },
-    ];
-
-    while (true) {
-      const cfg = access.load(scope);
-      const optionToPrefix = new Map<
-        string,
-        "scout" | "worker" | "verifier"
-      >();
-      const options: string[] = [];
-      for (const r of roles) {
-        const m = getPersistedConfigValue(
-          cfg,
-          `${r.prefix}.model` as ConfigurableKey,
-        );
-        const t = getPersistedConfigValue(
-          cfg,
-          `${r.prefix}.thinking` as ConfigurableKey,
-        );
-        const summary = `${typeof m === "string" ? m : "inherit"}${typeof t === "string" ? ` (thinking: ${t})` : ""}`;
-        const label = `${r.label}: ${summary}`;
-        optionToPrefix.set(label, r.prefix);
-        options.push(label);
-      }
-      options.push("Back");
-
-      const picked = await ctx.ui.select(
-        `Models & Thinking (${scope})`,
-        options,
-      );
-      if (!picked || picked === "Back") return;
-      const prefix = optionToPrefix.get(picked);
-      if (!prefix) return;
-
-      const modelKey = `${prefix}.model` as ConfigurableKey;
-      const thinkingKey = `${prefix}.thinking` as ConfigurableKey;
-      let updated = access.load(scope);
-      const curModel = getPersistedConfigValue(updated, modelKey) as
-        | string
-        | undefined;
-      const curThinking = getPersistedConfigValue(updated, thinkingKey) as
-        | string
-        | undefined;
-
-      const available = getAvailableModelIds(ctx);
-      const keepModelOpt = `Keep current (${curModel ?? "inherit"})`;
-      const inheritModelOpt = "Inherit (clear override)";
-      const customModelOpt = "Custom model string...";
-      const modelChoice = await ctx.ui.select(
-        `Select ${prefix} model (${scope})`,
-        [
-          keepModelOpt,
-          inheritModelOpt,
-          customModelOpt,
-          ...available,
-          "Cancel",
-        ],
-      );
-      if (!modelChoice || modelChoice === "Cancel") continue;
-
-      let modelChanged = false;
-      if (modelChoice === inheritModelOpt) {
-        updated = unsetPersistedConfigKey(updated, modelKey);
-        modelChanged = curModel !== undefined;
-      } else if (modelChoice === customModelOpt) {
-        const rawModel = await ctx.ui.input(
-          `Enter ${prefix} model (e.g. provider/model or provider/model:high; blank keeps ${curModel ?? "inherit"})`,
-          curModel ?? "",
-        );
-        if (rawModel === undefined) continue;
-        if (rawModel.trim().length > 0) {
-          try {
-            updated = setPersistedConfigKey(updated, modelKey, rawModel);
-            modelChanged = true;
-          } catch (err) {
-            ctx.ui.notify(formatError(err), "error");
-            continue;
-          }
-        }
-      } else if (modelChoice !== keepModelOpt) {
-        updated = setPersistedConfigKey(updated, modelKey, modelChoice);
-        modelChanged = true;
-      }
-
-      const nextThinking = getPersistedConfigValue(updated, thinkingKey) as
-        | string
-        | undefined;
-      const keepThinkingOpt = `Keep current (${nextThinking ?? curThinking ?? "inherit"})`;
-      const inheritThinkingOpt = "Inherit (clear override)";
-      const thinkingChoice = await ctx.ui.select(
-        `Select ${prefix} thinking level (${scope})`,
-        [
-          keepThinkingOpt,
-          inheritThinkingOpt,
-          ...VALID_THINKING_LEVELS,
-          "Cancel",
-        ],
-      );
-      if (!thinkingChoice || thinkingChoice === "Cancel") {
-        if (modelChanged) {
-          const saved = access.save(scope, updated);
-          ctx.ui.notify(
-            `Saved ${prefix} model settings to ${saved} (thinking level unchanged).`,
-            "info",
-          );
-        }
-        continue;
-      }
-
-      if (thinkingChoice === inheritThinkingOpt) {
-        updated = unsetPersistedConfigKey(updated, thinkingKey);
-      } else if (thinkingChoice !== keepThinkingOpt) {
-        updated = setPersistedConfigKey(updated, thinkingKey, thinkingChoice);
-      }
-
-      const saved = access.save(scope, updated);
-      ctx.ui.notify(`Saved ${prefix} model settings to ${saved}.`, "info");
+  const saveKey = (
+    key: ConfigurableKey,
+    mutate: (cfg: PersistedTroopConfig) => PersistedTroopConfig,
+    label: string,
+  ): void => {
+    try {
+      assertWizardScopeAllowed(scope, key);
+      const saved = access.save(scope, mutate(access.load(scope)));
+      ctx.ui.notify(`Updated ${label} in ${saved}.`, "info");
+    } catch (err) {
+      ctx.ui.notify(formatError(err), "error");
     }
   };
 
-  const editSectionMenu = async (
+  const editProfile = async (): Promise<void> => {
+    const cur = access.load(scope).profile;
+    const optToProfile = new Map<string, TroopProfile>();
+    const options: string[] = [];
+    for (const p of VALID_PROFILES) {
+      const label = `${p}${p === DEFAULT_PROFILE ? " (default)" : ""}${p === cur ? " [current]" : ""} — ${describeProfile(p)}`;
+      optToProfile.set(label, p);
+      options.push(label);
+    }
+    const unsetOpt = "Unset (inherit)";
+    options.push(unsetOpt, "Cancel");
+    const picked = await ctx.ui.select(`Profile (${scope})`, options);
+    if (!picked || picked === "Cancel") return;
+    if (picked === unsetOpt) {
+      saveKey("profile", (c) => unsetPersistedConfigKey(c, "profile"), "profile");
+      return;
+    }
+    const profile = optToProfile.get(picked);
+    if (!profile) return;
+    saveKey(
+      "profile",
+      (c) => setPersistedConfigKey(c, "profile", profile),
+      `profile = ${profile}`,
+    );
+  };
+
+  const promptModelSpec = async (
     title: string,
-    section: ConfigSection,
-  ): Promise<void> => {
-    const specs = CONFIG_FIELD_SPECS.filter((s) => s.section === section);
+    current: string | undefined,
+  ): Promise<string | undefined> => {
+    const raw = await ctx.ui.input(
+      `${title} (provider/model or provider/model:high; blank keeps ${current ?? "inherit"})`,
+      "provider/model[:thinking]",
+    );
+    if (raw === undefined) return undefined;
+    const trimmed = raw.trim();
+    // Empty Enter keeps the current value; use "Inherit" to clear.
+    return trimmed.length > 0 ? trimmed : undefined;
+  };
+
+  const editRoleModels = async (): Promise<void> => {
     while (true) {
       const cfg = access.load(scope);
-      const optionMap = new Map<string, ConfigFieldSpec>();
+      const optionToPrefix = new Map<string, RolePrefix>();
       const options: string[] = [];
-      for (const spec of specs) {
-        const label = `${spec.key} (${formatScopeValueSummary(cfg, spec.key)})`;
-        optionMap.set(label, spec);
+      for (const prefix of ROLE_PREFIXES) {
+        const spec = getPersistedConfigValue(cfg, roleModelKey(prefix));
+        const label = `${prefix}: ${typeof spec === "string" ? spec : "inherit"}`;
+        optionToPrefix.set(label, prefix);
         options.push(label);
       }
       options.push("Back");
-
-      const picked = await ctx.ui.select(`${title} (${scope})`, options);
+      const picked = await ctx.ui.select(`Role models (${scope})`, options);
       if (!picked || picked === "Back") return;
-      const spec = optionMap.get(picked);
-      if (!spec) return;
-
-      const hint = FIELD_HINTS[spec.key];
-      const choices = choicesForSpec(spec);
-      if (choices) {
-        const unsetOpt = "Unset (inherit default)";
-        const val = await ctx.ui.select(`${spec.key}: ${hint}`, [
-          ...choices,
-          unsetOpt,
-          "Cancel",
-        ]);
-        if (!val || val === "Cancel") continue;
-        const updated =
-          val === unsetOpt
-            ? unsetPersistedConfigKey(cfg, spec.key)
-            : setPersistedConfigKey(cfg, spec.key, val);
-        const saved = access.save(scope, updated);
-        ctx.ui.notify(`Updated ${spec.key} in ${saved}.`, "info");
+      const prefix = optionToPrefix.get(picked);
+      if (!prefix) return;
+      const key = roleModelKey(prefix);
+      const current = getPersistedConfigValue(cfg, key) as string | undefined;
+      const keepOpt = `Keep current (${current ?? "inherit"})`;
+      const inheritOpt = "Inherit (clear override)";
+      const customOpt = "Custom model string...";
+      const choice = await ctx.ui.select(`Select ${prefix} model (${scope})`, [
+        keepOpt,
+        inheritOpt,
+        customOpt,
+        ...getAvailableModelIds(ctx),
+        "Cancel",
+      ]);
+      if (!choice || choice === "Cancel" || choice === keepOpt) continue;
+      if (choice === inheritOpt) {
+        saveKey(key, (c) => unsetPersistedConfigKey(c, key), `${prefix} model`);
         continue;
       }
-
-      const curVal = getPersistedConfigValue(cfg, spec.key);
-      const prefill = Array.isArray(curVal)
-        ? curVal.join(spec.kind === "stringList" ? `${spec.delimiter} ` : ", ")
-        : curVal === null
-          ? "unlimited"
-          : spec.kind === "toolBudget" &&
-              curVal &&
-              typeof curVal === "object" &&
-              "hard" in curVal
-            ? formatToolBudget(curVal as ToolBudget)
-            : curVal !== undefined
-              ? String(curVal)
-              : "";
-      const raw = await ctx.ui.input(
-        `${spec.key} (${hint}; leave blank to unset)`,
-        prefill,
+      const spec =
+        choice === customOpt
+          ? await promptModelSpec(`Enter ${prefix} model`, current)
+          : choice;
+      if (spec === undefined) continue;
+      saveKey(
+        key,
+        (c) => setPersistedConfigKey(c, key, spec),
+        `${prefix} model = ${spec}`,
       );
-      if (raw === undefined) continue;
-      try {
-        const updated =
-          raw.trim().length === 0
-            ? unsetPersistedConfigKey(cfg, spec.key)
-            : setPersistedConfigKey(cfg, spec.key, raw);
-        const saved = access.save(scope, updated);
-        ctx.ui.notify(`Updated ${spec.key} in ${saved}.`, "info");
-      } catch (err) {
-        ctx.ui.notify(formatError(err), "error");
-      }
     }
+  };
+
+  const editModel = async (): Promise<void> => {
+    const cfg = access.load(scope);
+    const summary = summarizeModels(cfg);
+    const keepOpt = `Keep current (${summary})`;
+    const customOpt = "Custom model string...";
+    const rolesOpt = "[Customize scout / worker / verifier roles]";
+    const inheritOpt = "Inherit (clear all role overrides)";
+    const choice = await ctx.ui.select(
+      `Model for all roles (${scope}; thinking follows the profile unless you add :thinking)`,
+      [
+        keepOpt,
+        ...getAvailableModelIds(ctx),
+        customOpt,
+        rolesOpt,
+        inheritOpt,
+        "Cancel",
+      ],
+    );
+    if (!choice || choice === "Cancel" || choice === keepOpt) return;
+    if (choice === rolesOpt) {
+      await editRoleModels();
+      return;
+    }
+    if (choice === inheritOpt) {
+      saveKey(
+        "scout.model",
+        (c) =>
+          ROLE_PREFIXES.reduce(
+            (acc, p) => unsetPersistedConfigKey(acc, roleModelKey(p)),
+            c,
+          ),
+        "model (all roles)",
+      );
+      return;
+    }
+    const spec =
+      choice === customOpt
+        ? await promptModelSpec("Enter model for all roles", summary)
+        : choice;
+    if (spec === undefined) return;
+    saveKey(
+      "scout.model",
+      (c) =>
+        ROLE_PREFIXES.reduce(
+          (acc, p) => setPersistedConfigKey(acc, roleModelKey(p), spec),
+          c,
+        ),
+      `model (all roles) = ${spec}`,
+    );
+  };
+
+  const editBudget = async (): Promise<void> => {
+    const cur = access.load(scope).maxBudgetUsd;
+    const customOpt = "Custom...";
+    const unlimitedOpt = "Unlimited";
+    const unsetOpt = "Unset (inherit)";
+    const choice = await ctx.ui.select(
+      `Max budget per run (${scope}; current: ${typeof cur === "number" ? formatUsd(cur) : formatScopedValue(cur)})`,
+      ["$5", "$10", "$25", customOpt, unlimitedOpt, unsetOpt, "Cancel"],
+    );
+    if (!choice || choice === "Cancel") return;
+    if (choice === unsetOpt) {
+      saveKey(
+        "maxBudgetUsd",
+        (c) => unsetPersistedConfigKey(c, "maxBudgetUsd"),
+        "maxBudgetUsd",
+      );
+      return;
+    }
+    let raw: string | undefined;
+    if (choice === unlimitedOpt) raw = "unlimited";
+    else if (choice === customOpt) {
+      const entered = await ctx.ui.input(
+        "Max budget in USD (blank keeps current)",
+        "e.g. 15",
+      );
+      if (entered === undefined || entered.trim().length === 0) return;
+      raw = entered.trim().replace(/^\$/, "");
+    } else raw = choice.replace(/^\$/, "");
+    const value = raw;
+    saveKey(
+      "maxBudgetUsd",
+      (c) => setPersistedConfigKey(c, "maxBudgetUsd", value),
+      `maxBudgetUsd = ${value}`,
+    );
+  };
+
+  const editConcurrency = async (): Promise<void> => {
+    const cur = access.load(scope).maxConcurrency;
+    const customOpt = "Custom...";
+    const unsetOpt = "Unset (inherit)";
+    const choice = await ctx.ui.select(
+      `Max parallel workers (${scope}; current: ${formatScopedValue(cur)})`,
+      ["2", "3", "4", "6", "8", customOpt, unsetOpt, "Cancel"],
+    );
+    if (!choice || choice === "Cancel") return;
+    if (choice === unsetOpt) {
+      saveKey(
+        "maxConcurrency",
+        (c) => unsetPersistedConfigKey(c, "maxConcurrency"),
+        "maxConcurrency",
+      );
+      return;
+    }
+    let value = choice;
+    if (choice === customOpt) {
+      const entered = await ctx.ui.input(
+        "Max parallel workers (positive integer; blank keeps current)",
+        "e.g. 5",
+      );
+      if (entered === undefined || entered.trim().length === 0) return;
+      value = entered.trim();
+    }
+    saveKey(
+      "maxConcurrency",
+      (c) => setPersistedConfigKey(c, "maxConcurrency", value),
+      `maxConcurrency = ${value}`,
+    );
+  };
+
+  const editAutoApply = async (): Promise<void> => {
+    const applyOpt = "Auto-apply clean waves";
+    const keepOpt = "Keep on review branch";
+    const unsetOpt = "Unset (inherit default: auto-apply)";
+    const choice = await ctx.ui.select(`Landing (${scope})`, [
+      applyOpt,
+      keepOpt,
+      unsetOpt,
+      "Cancel",
+    ]);
+    if (!choice || choice === "Cancel") return;
+    if (choice === unsetOpt) {
+      saveKey(
+        "autoApply",
+        (c) => unsetPersistedConfigKey(c, "autoApply"),
+        "autoApply",
+      );
+      return;
+    }
+    const value = choice === applyOpt ? "true" : "false";
+    saveKey(
+      "autoApply",
+      (c) => setPersistedConfigKey(c, "autoApply", value),
+      `autoApply = ${value}`,
+    );
+  };
+
+  const editFinalVerify = async (): Promise<void> => {
+    if (!repoRoot) {
+      ctx.ui.notify(
+        "finalVerifyCommands is project-only and requires a Git repository.",
+        "error",
+      );
+      return;
+    }
+    if (scope !== "project") {
+      ctx.ui.notify(
+        "finalVerifyCommands is project-only: repository shell commands are never saved to the global ~/.pi/agent/troop.json. Switch scope to project first.",
+        "warning",
+      );
+      return;
+    }
+    const cur = access.load("project").finalVerifyCommands;
+    const detected = detectSuggestedFinalVerifyCommands(repoRoot);
+    const detectedOpt =
+      detected.length > 0 && detected.join(" ; ") !== (cur ?? []).join(" ; ")
+        ? `Use detected: ${detected.join(" ; ")}`
+        : undefined;
+    const customOpt = "Custom (semicolon-separated)...";
+    const clearOpt = "Clear (inherit)";
+    const choice = await ctx.ui.select(
+      `Final verify commands (project; current: ${formatScopedValue(cur)})`,
+      [...(detectedOpt ? [detectedOpt] : []), customOpt, clearOpt, "Cancel"],
+    );
+    if (!choice || choice === "Cancel") return;
+    if (choice === clearOpt) {
+      saveKey(
+        "finalVerifyCommands",
+        (c) => unsetPersistedConfigKey(c, "finalVerifyCommands"),
+        "finalVerifyCommands",
+      );
+      return;
+    }
+    let value: string;
+    if (choice === detectedOpt) {
+      value = JSON.stringify(detected);
+    } else {
+      const entered = await ctx.ui.input(
+        "Final verify commands (semicolon-separated; blank keeps current)",
+        detected.length > 0 ? detected.join("; ") : "npm test",
+      );
+      if (entered === undefined || entered.trim().length === 0) return;
+      value = entered;
+    }
+    saveKey(
+      "finalVerifyCommands",
+      (c) => setPersistedConfigKey(c, "finalVerifyCommands", value),
+      "finalVerifyCommands",
+    );
+    ctx.ui.notify(
+      "New project shell commands require a one-time trust confirmation on the next run.",
+      "info",
+    );
   };
 
   while (true) {
     const targetPath = access.path(scope);
+    const cfg = access.load(scope);
     const switchLabel = repoRoot
       ? `Switch scope -> ${scope === "global" ? "project (.pi/troop.json)" : "global (~/.pi/agent/troop.json)"}`
       : null;
+    const actions = new Map<string, () => Promise<void>>();
+    const options: string[] = [];
+    const add = (label: string, fn: () => Promise<void>) => {
+      actions.set(label, fn);
+      options.push(label);
+    };
+    add(`Profile: ${formatScopedValue(cfg.profile)}`, editProfile);
+    add(`Model: ${summarizeModels(cfg)}`, editModel);
+    add(
+      `Budget: ${typeof cfg.maxBudgetUsd === "number" ? formatUsd(cfg.maxBudgetUsd) : formatScopedValue(cfg.maxBudgetUsd)}`,
+      editBudget,
+    );
+    add(`Concurrency: ${formatScopedValue(cfg.maxConcurrency)}`, editConcurrency);
+    add(
+      `Auto-apply: ${cfg.autoApply === undefined ? "inherit" : cfg.autoApply ? "on" : "off (keep on review branch)"}`,
+      editAutoApply,
+    );
+    add(
+      `Final verify commands (project only): ${scope === "project" ? formatScopedValue(cfg.finalVerifyCommands) : "n/a in global scope"}`,
+      editFinalVerify,
+    );
+    const showLabel = "Show effective config";
+    const jsonLabel = "Open JSON in editor (advanced Tier-2 keys)";
     const resetLabel = `Reset ${scope} config`;
-    const options = [
+    const menu = [
       ...(switchLabel ? [switchLabel] : []),
-      "Models & Thinking",
-      "Execution & Guardrails",
-      "Project Worktree & Verify",
-      "Show effective config",
-      "Open JSON in editor",
+      ...options,
+      showLabel,
+      jsonLabel,
       resetLabel,
       "Done",
     ];
 
     const choice = await ctx.ui.select(
       `pi-troop configure [${scope}: ${targetPath}]`,
-      options,
+      menu,
     );
     if (!choice || choice === "Done") {
       return;
@@ -430,32 +581,22 @@ async function runConfigureWizard(
       continue;
     }
 
-    if (choice === "Models & Thinking") {
-      await editModelsSubmenu();
+    const action = actions.get(choice);
+    if (action) {
+      await action();
       continue;
     }
 
-    if (choice === "Execution & Guardrails") {
-      await editSectionMenu("Execution & Guardrails", "execution");
-      continue;
-    }
-
-    if (choice === "Project Worktree & Verify") {
-      await editSectionMenu("Worktree & Verify", "worktree");
-      continue;
-    }
-
-    if (choice === "Show effective config") {
+    if (choice === showLabel) {
       const effective = loadEffectiveConfig(repoRoot, userConfigOpts);
       ctx.ui.notify(formatEffectiveConfig(effective), "info");
       continue;
     }
 
-    if (choice === "Open JSON in editor") {
-      const curCfg = access.load(scope);
+    if (choice === jsonLabel) {
       const edited = await ctx.ui.editor(
         `Edit ${scope} config (${targetPath})`,
-        `${JSON.stringify(curCfg, null, 2)}\n`,
+        `${JSON.stringify(serializePersistedConfig(cfg), null, 2)}\n`,
       );
       if (edited === undefined) continue;
       try {
@@ -464,6 +605,16 @@ async function runConfigureWizard(
           scope,
           sourceLabel: `${scope} config`,
         });
+        if (scope === "global") {
+          const blocked = PROJECT_ONLY_KEYS.filter(
+            (k) => (validated as Record<string, unknown>)[k] !== undefined,
+          );
+          if (blocked.length > 0) {
+            throw new Error(
+              `${blocked.join(", ")} ${blocked.length === 1 ? "is" : "are"} project-only and cannot be saved to the global config; put ${blocked.length === 1 ? "it" : "them"} in .pi/troop.json`,
+            );
+          }
+        }
         const saved = access.save(scope, validated);
         ctx.ui.notify(`Saved validated ${scope} config to ${saved}.`, "info");
       } catch (err) {
@@ -524,6 +675,7 @@ export async function handleConfigureCommand(
   const access = createScopedConfigAccess(repoRoot, userConfigOpts);
 
   if (cmd.action === "set") {
+    assertWizardScopeAllowed(cmd.scope, cmd.key);
     const updated = setPersistedConfigKey(
       access.load(cmd.scope),
       cmd.key,

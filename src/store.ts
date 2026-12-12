@@ -73,6 +73,9 @@ export interface CreateRunInput {
   targetBranch?: string;
   preApplyHeadSha?: string;
   appliedHeadSha?: string;
+  autoRemediationsUsed?: number;
+  autoAmendmentsUsed?: number;
+  lastFailureSignature?: string;
   contractVersion?: number;
   contractSha256?: string;
   expectedIntegrationSha?: string;
@@ -89,6 +92,9 @@ export interface UpdateRunPatch {
   targetBranch?: string | null;
   preApplyHeadSha?: string | null;
   appliedHeadSha?: string | null;
+  autoRemediationsUsed?: number;
+  autoAmendmentsUsed?: number;
+  lastFailureSignature?: string | null;
   config?: RunConfig;
   budget?: BudgetState;
 }
@@ -393,6 +399,8 @@ export class TroopStore {
       contractVersion: input.contractVersion ?? 0,
       contractSha256: input.contractSha256 ?? "",
       status,
+      autoRemediationsUsed: input.autoRemediationsUsed ?? 0,
+      autoAmendmentsUsed: input.autoAmendmentsUsed ?? 0,
       createdAt: now,
       updatedAt: now,
       config,
@@ -410,6 +418,12 @@ export class TroopStore {
     if (input.appliedHeadSha !== undefined && input.appliedHeadSha.length > 0) {
       run.appliedHeadSha = input.appliedHeadSha;
     }
+    if (
+      input.lastFailureSignature !== undefined &&
+      input.lastFailureSignature.length > 0
+    ) {
+      run.lastFailureSignature = input.lastFailureSignature;
+    }
 
     this.transaction(() => {
       const existing = this.db
@@ -425,8 +439,9 @@ export class TroopStore {
             id, schema_version, goal, base_commit, integration_branch,
             expected_integration_sha, contract_version, contract_sha256,
             status, pause_reason, target_branch, pre_apply_head_sha,
-            applied_head_sha, config_json, budget_json, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            applied_head_sha, auto_remediations_used, auto_amendments_used,
+            last_failure_signature, config_json, budget_json, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           run.id,
@@ -442,6 +457,9 @@ export class TroopStore {
           run.targetBranch ?? null,
           run.preApplyHeadSha ?? null,
           run.appliedHeadSha ?? null,
+          run.autoRemediationsUsed ?? 0,
+          run.autoAmendmentsUsed ?? 0,
+          run.lastFailureSignature ?? null,
           JSON.stringify(run.config),
           JSON.stringify(run.budget),
           run.createdAt,
@@ -475,6 +493,10 @@ export class TroopStore {
         contractVersion: patch.contractVersion ?? current.contractVersion,
         contractSha256: patch.contractSha256 ?? current.contractSha256,
         status: patch.status ?? current.status,
+        autoRemediationsUsed:
+          patch.autoRemediationsUsed ?? current.autoRemediationsUsed ?? 0,
+        autoAmendmentsUsed:
+          patch.autoAmendmentsUsed ?? current.autoAmendmentsUsed ?? 0,
         config: patch.config ?? current.config,
         budget: patch.budget ?? current.budget,
         updatedAt,
@@ -520,6 +542,17 @@ export class TroopStore {
           next.appliedHeadSha = patch.appliedHeadSha;
         }
       }
+      if ("lastFailureSignature" in patch) {
+        if (
+          patch.lastFailureSignature === null ||
+          patch.lastFailureSignature === undefined ||
+          patch.lastFailureSignature.length === 0
+        ) {
+          delete next.lastFailureSignature;
+        } else {
+          next.lastFailureSignature = patch.lastFailureSignature;
+        }
+      }
 
       this.db
         .prepare(
@@ -533,6 +566,9 @@ export class TroopStore {
             target_branch = ?,
             pre_apply_head_sha = ?,
             applied_head_sha = ?,
+            auto_remediations_used = ?,
+            auto_amendments_used = ?,
+            last_failure_signature = ?,
             config_json = ?,
             budget_json = ?,
             updated_at = ?
@@ -548,6 +584,9 @@ export class TroopStore {
           next.targetBranch ?? null,
           next.preApplyHeadSha ?? null,
           next.appliedHeadSha ?? null,
+          next.autoRemediationsUsed ?? 0,
+          next.autoAmendmentsUsed ?? 0,
+          next.lastFailureSignature ?? null,
           JSON.stringify(next.config),
           JSON.stringify(next.budget),
           next.updatedAt,
