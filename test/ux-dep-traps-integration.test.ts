@@ -316,6 +316,7 @@ describe("Cross-feature integration: dep-traps + observability", () => {
         repoRoot,
         runner,
         worktreeManager: wm,
+        config: { maxAutoAmendments: 0 },
         onAlert: (message, level) => alerts.push({ message, level }),
       },
     );

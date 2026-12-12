@@ -94,7 +94,7 @@ export function buildScoutPrompt(input: ScoutPromptInput): string {
 
   if (mode === "diagnose") {
     sections.push(
-      `# Mode: Diagnose & Draft Remediation Tasks\nYou are inspecting the current integration branch to diagnose a verification failure or escalation and draft minimal remediation TaskNode(s) for human approval.`,
+      `# Mode: Diagnose & Draft Remediation Tasks\nYou are inspecting the current integration branch to diagnose a task failure, verification failure, or escalation and draft minimal remediation TaskNode(s). Remediation tasks MUST respect protectedPaths and MUST NOT set skipVerifier or skipPerMergeVerify.`,
     );
   } else {
     sections.push(

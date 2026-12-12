@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { DEFAULT_PROTECTED_PATHS, resolveRunConfig } from "../config.ts";
+import {
+  DEFAULT_PROTECTED_PATHS,
+  resolveRunConfig,
+  sha256,
+} from "../config.ts";
 import { computeTopologicalDepths, isMergeEligible } from "../dag.ts";
 import { writeFileAtomic } from "../io.ts";
 import {
@@ -35,6 +39,37 @@ import {
 } from "./worker-lifecycle.ts";
 
 const SCOUT_DRAFT_FILENAME = "scout-draft.json";
+
+/**
+ * Computes a deterministic failure signature used by the stagnation breaker
+ * to halt autonomous remediation when the same normalized failure repeats.
+ */
+export function computeFailureSignature(
+  kind: string,
+  failingTarget: string,
+  errorText: string,
+): string {
+  const normalizedTarget = failingTarget.trim().replace(/\s+/g, " ");
+  const normalizedError = errorText
+    // Strip ANSI escape codes
+    .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "")
+    // Normalize absolute worktree / temp paths
+    .replace(/\/[^\s:'"]+\/\.pi\/troop\/[^\s:'"]+/g, "<worktree>")
+    .replace(/\/(?:tmp|var\/folders|private\/var\/folders)\/[^\s:'"]+/g, "<tmp>")
+    // Normalize ISO timestamps
+    .replace(
+      /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g,
+      "<ts>",
+    )
+    // Normalize git SHAs (7-40 hex chars)
+    .replace(/\b[0-9a-f]{7,40}\b/gi, "<sha>")
+    // Normalize durations (e.g. 123ms, 1.45s)
+    .replace(/\b\d+(?:\.\d+)?(?:ms|s)\b/gi, "<dur>")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 1000);
+  return sha256(`${kind.trim().toLowerCase()}|${normalizedTarget}|${normalizedError}`);
+}
 
 export function persistDraft(host: ControllerHost, draft: ScoutDraft): void {
   host.setCurrentDraft(draft);
@@ -443,16 +478,37 @@ export async function approveAndFreezeContract(
   return frozenRun;
 }
 
+function buildFallbackDiagnoseOutput(host: ControllerHost): string {
+  const diag = host.getLastDiagnostic();
+  if (diag) return diag;
+  const run = host.requireRun();
+  if (run.pauseReason === "task_failed") {
+    const failedTasks = host.store
+      .listTasks()
+      .filter((t) => t.status === "failed");
+    if (failedTasks.length > 0) {
+      return failedTasks
+        .map((t) => {
+          const last = t.attempts[t.attempts.length - 1];
+          return `Task "${t.id}" ("${t.title}", ownedPaths: ${t.ownedPaths.join(", ")}) failed (${last?.outcome ?? "unknown"}): ${last?.summary ?? "no summary"}`;
+        })
+        .join("\n\n");
+    }
+  }
+  return "Task failure, final verification, or verifier escalation failed.";
+}
+
 export async function diagnoseRun(host: ControllerHost): Promise<ScoutDraft> {
   return host.withLock(async () => {
     const run = host.requireRun();
     if (
       run.status !== "paused" ||
       (run.pauseReason !== "final_verify_failed" &&
-        run.pauseReason !== "verifier_escalation")
+        run.pauseReason !== "verifier_escalation" &&
+        run.pauseReason !== "task_failed")
     ) {
       throw new Error(
-        `diagnose() is only available when paused on final_verify_failed or verifier_escalation (current: ${run.status}/${run.pauseReason ?? "none"})`,
+        `diagnose() is only available when paused on final_verify_failed, verifier_escalation, or task_failed (current: ${run.status}/${run.pauseReason ?? "none"})`,
       );
     }
 
@@ -462,11 +518,32 @@ export async function diagnoseRun(host: ControllerHost): Promise<ScoutDraft> {
       commitSha: integrationSha,
       goal: run.goal,
       mode: "diagnose",
-      diagnosticOutput:
-        host.getLastDiagnostic() ??
-        "Final verification or verifier escalation failed.",
+      diagnosticOutput: buildFallbackDiagnoseOutput(host),
       existingTasks: host.store.listTasks(),
     });
+  });
+}
+
+export async function diagnoseRunAutonomous(
+  host: ControllerHost,
+  diagnosticOutput: string,
+): Promise<ScoutDraft> {
+  const snap = await host.withLock(async () => {
+    const run = host.requireRun();
+    const integrationSha =
+      host.getPinned()?.expectedIntegrationSha ?? run.expectedIntegrationSha;
+    return {
+      integrationSha,
+      goal: run.goal,
+      existingTasks: host.store.listTasks(),
+    };
+  });
+  return runScoutSession(host, {
+    commitSha: snap.integrationSha,
+    goal: snap.goal,
+    mode: "diagnose",
+    diagnosticOutput,
+    existingTasks: snap.existingTasks,
   });
 }
 
@@ -495,6 +572,23 @@ export async function applyDiagnosisDraft(
       throw new Error("Diagnosis draft contains no remediation tasks");
     }
 
+    // Fail-closed security invariant for autonomous remediation:
+    // never weaken verification or bypass per-merge/fresh verifier checks.
+    if (opts?.isAutoRemediation) {
+      for (const t of validation.value.tasks) {
+        if (t.skipVerifier) {
+          throw new Error(
+            `Auto-remediation task "${t.id}" is forbidden from setting skipVerifier`,
+          );
+        }
+        if (t.skipPerMergeVerify) {
+          throw new Error(
+            `Auto-remediation task "${t.id}" is forbidden from setting skipPerMergeVerify`,
+          );
+        }
+      }
+    }
+
     const dependedOnWithinDraft = new Set<string>();
     for (const t of validation.value.tasks) {
       for (const dep of t.dependsOn) dependedOnWithinDraft.add(dep);
@@ -511,21 +605,51 @@ export async function applyDiagnosisDraft(
       .map((id) => taskById.get(id)!)
       .filter(Boolean);
 
+    const resetFailedTask = opts?.resetFailedTaskId
+      ? existingTasks.find(
+          (t) => t.id === opts.resetFailedTaskId && t.status === "failed",
+        )
+      : undefined;
+    if (resetFailedTask) {
+      const dependsOnFailed = orderedTasks.some((t) =>
+        t.dependsOn.includes(resetFailedTask.id),
+      );
+      if (dependsOnFailed) {
+        throw new Error(
+          `Auto-remediation tasks cannot depend on failed task "${resetFailedTask.id}" while splicing before its recovery pass`,
+        );
+      }
+      const integrationSha =
+        host.getPinned()?.expectedIntegrationSha ?? run.expectedIntegrationSha;
+      await host.worktree.rollbackWorkerWorktree(
+        host.runId,
+        resetFailedTask.id,
+        integrationSha,
+      );
+    }
+
     let effectiveBeforeTaskId = opts?.beforeTaskId;
     const persistedEscalatedTaskId = host.store.getLastEscalatedTaskId();
-    if (!effectiveBeforeTaskId && run.pauseReason === "verifier_escalation") {
+    if (
+      !effectiveBeforeTaskId &&
+      !resetFailedTask &&
+      (run.pauseReason === "verifier_escalation" || persistedEscalatedTaskId)
+    ) {
       const existingMap = new Map(existingTasks.map((t) => [t.id, t]));
       if (
         persistedEscalatedTaskId &&
         existingMap.get(persistedEscalatedTaskId)?.status === "queued_for_merge"
       ) {
         effectiveBeforeTaskId = persistedEscalatedTaskId;
-      } else {
+      } else if (run.pauseReason === "verifier_escalation") {
         effectiveBeforeTaskId = existingTasks.find((t) =>
           isMergeEligible(t, existingMap),
         )?.id;
       }
     }
+
+    const integrationSha =
+      host.getPinned()?.expectedIntegrationSha ?? run.expectedIntegrationSha;
 
     const inserted = host.store.transaction(() => {
       const createdIds: string[] = [];
@@ -541,8 +665,10 @@ export async function applyDiagnosisDraft(
             verifyCommands: t.verifyCommands
               ? [...t.verifyCommands]
               : undefined,
-            skipPerMergeVerify: t.skipPerMergeVerify,
-            skipVerifier: t.skipVerifier,
+            skipPerMergeVerify: opts?.isAutoRemediation
+              ? false
+              : t.skipPerMergeVerify,
+            skipVerifier: opts?.isAutoRemediation ? false : t.skipVerifier,
             status: "pending",
             leaseHeld: false,
             worktreeBranch: taskBranch(host.runId, t.id),
@@ -558,6 +684,35 @@ export async function applyDiagnosisDraft(
         );
         createdIds.push(created.id);
       }
+
+      if (resetFailedTask) {
+        const latestAttemptNum =
+          resetFailedTask.attempts.length > 0
+            ? resetFailedTask.attempts[resetFailedTask.attempts.length - 1]
+                .attempt
+            : 0;
+        const nextDeps = [...resetFailedTask.dependsOn];
+        for (const leafId of leafIds) {
+          if (!nextDeps.includes(leafId)) {
+            nextDeps.push(leafId);
+          }
+        }
+        host.store.appendTaskSteeringNote(
+          resetFailedTask.id,
+          `Auto-remediation prerequisite task(s) (${[...leafIds].join(", ")}) were added before this recovery attempt.`,
+        );
+        host.store.updateTask(resetFailedTask.id, {
+          status: "pending",
+          dependsOn: nextDeps,
+          retryResetAttempt: latestAttemptNum,
+          attemptBaseSha: integrationSha,
+          leaseHeld: false,
+          activeRunId: null,
+          pendingSpawnRequestId: null,
+          candidateCommitSha: null,
+        });
+      }
+
       host.applyRecomputedStates();
       return createdIds.map((id) => host.store.getTask(id)!);
     });
@@ -576,9 +731,18 @@ export async function applyDiagnosisDraft(
         taskId: task.id,
         title: task.title,
         beforeTaskId:
-          effectiveBeforeTaskId && leafIds.has(task.id)
-            ? effectiveBeforeTaskId
+          (effectiveBeforeTaskId ?? resetFailedTask?.id) && leafIds.has(task.id)
+            ? (effectiveBeforeTaskId ?? resetFailedTask?.id)
             : undefined,
+      });
+    }
+    if (resetFailedTask) {
+      host.appendAudit({
+        type: "task_status_changed",
+        taskId: resetFailedTask.id,
+        from: "failed",
+        to: "pending",
+        reason: `Auto-remediation spliced prerequisite(s) before retry (${[...leafIds].join(", ")})`,
       });
     }
 
@@ -600,12 +764,34 @@ export function listStaleTasksForAmendment(host: ControllerHost): TaskNode[] {
     );
 }
 
+/**
+ * Returns already-`integrated` tasks built under an older contractVersion.
+ * Used deterministically to gate additive-only autonomous contract amendments:
+ * auto-amendment is permitted ONLY when zero already-integrated tasks are stale.
+ */
+export function listStaleIntegratedTasksForAmendment(
+  host: ControllerHost,
+): TaskNode[] {
+  const run = host.requireRun();
+  const nextVersion = run.contractVersion + 1;
+  return host.store
+    .listTasks()
+    .filter(
+      (t) =>
+        t.status === "integrated" &&
+        (t.integratedContractVersion ?? 0) < nextVersion,
+    );
+}
+
 function assertAmendmentPreconditions(
   host: ControllerHost,
   actionName: "draftAmendment" | "applyAmendment",
+  allowRunning = false,
 ): { run: SwarmRun; tasks: TaskNode[] } {
   const run = host.requireRun();
-  if (run.status !== "paused") {
+  const allowedStatus =
+    run.status === "paused" || (allowRunning && run.status === "running");
+  if (!allowedStatus) {
     throw new Error(
       `${actionName}() requires a paused run (current status: "${run.status}"). Run /troop pause first.`,
     );
@@ -629,13 +815,17 @@ function assertAmendmentPreconditions(
   return { run, tasks };
 }
 
-export async function draftContractAmendment(
+async function draftContractAmendmentCore(
   host: ControllerHost,
-  feedback?: string,
+  feedback: string | undefined,
+  allowRunning: boolean,
 ): Promise<ContractAmendmentDraft> {
-  return host.withLock(async () => {
-    const { run, tasks } = assertAmendmentPreconditions(host, "draftAmendment");
-
+  const prep = await host.withLock(async () => {
+    const { run, tasks } = assertAmendmentPreconditions(
+      host,
+      "draftAmendment",
+      allowRunning,
+    );
     const currentContracts = verifyPinnedContractsLocked(host);
     const staleTaskIds = listStaleTasksForAmendment(host).map((t) => t.id);
     const contractBlockers = host.store.listPendingContractBlockers();
@@ -669,40 +859,68 @@ export async function draftContractAmendment(
       protectedPaths,
     });
 
-    const structuredOutput = await runScoutDelegation(host, {
-      commitSha: integrationSha,
-      nodePrefix: "amend",
-      label: "troop amend scout",
+    return {
+      integrationSha,
       prompt,
-      outputSchema: CONTRACT_AMENDMENT_DRAFT_JSON_SCHEMA,
-      errorPrefix: "troop-scout (amend)",
-    });
-
-    const validated = parseAndValidateContractAmendmentDraft(
-      structuredOutput,
       currentContracts,
-      tasks.map((t) => t.id),
+      existingTaskIds: tasks.map((t) => t.id),
       staleTaskIds,
-      { protectedPaths, caseInsensitive: host.worktree.caseInsensitive },
-    );
-    if (!validated.ok) {
-      throw new Error(
-        `troop-scout returned invalid ContractAmendmentDraft: ${validated.errors.join("; ")}`,
-      );
-    }
-    return validated.value;
+      protectedPaths,
+    };
   });
+
+  const structuredOutput = await runScoutDelegation(host, {
+    commitSha: prep.integrationSha,
+    nodePrefix: "amend",
+    label: "troop amend scout",
+    prompt: prep.prompt,
+    outputSchema: CONTRACT_AMENDMENT_DRAFT_JSON_SCHEMA,
+    errorPrefix: "troop-scout (amend)",
+  });
+
+  const validated = parseAndValidateContractAmendmentDraft(
+    structuredOutput,
+    prep.currentContracts,
+    prep.existingTaskIds,
+    prep.staleTaskIds,
+    {
+      protectedPaths: prep.protectedPaths,
+      caseInsensitive: host.worktree.caseInsensitive,
+    },
+  );
+  if (!validated.ok) {
+    throw new Error(
+      `troop-scout returned invalid ContractAmendmentDraft: ${validated.errors.join("; ")}`,
+    );
+  }
+  return validated.value;
 }
 
-export async function applyContractAmendment(
+export async function draftContractAmendment(
+  host: ControllerHost,
+  feedback?: string,
+): Promise<ContractAmendmentDraft> {
+  return draftContractAmendmentCore(host, feedback, false);
+}
+
+export async function draftContractAmendmentAutonomous(
+  host: ControllerHost,
+  feedback?: string,
+): Promise<ContractAmendmentDraft> {
+  return draftContractAmendmentCore(host, feedback, true);
+}
+
+async function applyContractAmendmentCore(
   host: ControllerHost,
   draft: ContractAmendmentDraft,
-  opts?: ApplyAmendmentOptions,
+  opts: ApplyAmendmentOptions | undefined,
+  allowRunning: boolean,
 ): Promise<ApplyAmendmentResult> {
   return host.withLock(async () => {
     const { run, tasks: existingTasks } = assertAmendmentPreconditions(
       host,
       "applyAmendment",
+      allowRunning,
     );
 
     const currentContracts = verifyPinnedContractsLocked(host);
@@ -908,4 +1126,20 @@ export async function applyContractAmendment(
       resolvedBlockersCount: txResult.resolvedBlockersCount,
     };
   });
+}
+
+export async function applyContractAmendment(
+  host: ControllerHost,
+  draft: ContractAmendmentDraft,
+  opts?: ApplyAmendmentOptions,
+): Promise<ApplyAmendmentResult> {
+  return applyContractAmendmentCore(host, draft, opts, false);
+}
+
+export async function applyContractAmendmentAutonomous(
+  host: ControllerHost,
+  draft: ContractAmendmentDraft,
+  opts?: ApplyAmendmentOptions,
+): Promise<ApplyAmendmentResult> {
+  return applyContractAmendmentCore(host, draft, opts, true);
 }

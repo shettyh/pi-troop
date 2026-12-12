@@ -12,6 +12,7 @@ import type {
   PauseReason,
   SwarmRun,
   TaskNode,
+  VerifierEscalation,
   VerifierVerdict,
 } from "../types.ts";
 import type { RunVerifyCommandsResult } from "../worktree.ts";
@@ -25,11 +26,32 @@ import {
 } from "./types.ts";
 import {
   checkCeilingsLocked,
+  getEffectiveMaxTotalSpawns,
   recordWorkerBounceLocked,
   resetStaleContractTaskInTx,
   verifyPinnedContractsLocked,
   type WorkerBounceOptions,
 } from "./worker-lifecycle.ts";
+
+const MAX_VERIFIER_BACKOFF_MS = 2_000;
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (ms <= 0 || signal.aborted) {
+    return Promise.resolve(!signal.aborted);
+  }
+  return new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    timer.unref?.();
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 /**
  * Shared post-CAS SQLite commit & pruning routine for both Step 5 integration
@@ -527,7 +549,36 @@ export async function runMergeLane(
 
     if (execRes.kind === "blocked") {
       await resetVerifyClean();
-      throw new Error(execRes.error);
+      await host.withLock(async () => {
+        if (host.isClosed()) return;
+        const live = host.store.getTask(task.id);
+        if (live && live.status === "verifying") {
+          host.store.updateTask(task.id, {
+            status: "queued_for_merge",
+            candidateCommitSha: null,
+          });
+          host.appendAudit({
+            type: "task_status_changed",
+            taskId: task.id,
+            from: "verifying",
+            to: "queued_for_merge",
+            reason: "Step 3 dependency provisioning blocked",
+          });
+        }
+        const msg = execRes.error.includes("/troop resume --worktree-setup")
+          ? `Task "${task.id}" (Step 3 verify): ${execRes.error}`
+          : `Task "${task.id}" (Step 3 verify): ${execRes.error}. Run /troop resume --worktree-setup "<cmd>" or configure worktreeSetupCommand to continue.`;
+        host.setLastDiagnostic(msg);
+        host.appendAudit({
+          type: "error",
+          scope: "worktree_setup",
+          taskId: task.id,
+          message: msg,
+        });
+        host.initiateDrainPauseLocked("setup_required", msg);
+        host.emitStateChange();
+      });
+      return;
     }
     if (execRes.kind === "aborted") {
       await resetVerifyClean();
@@ -618,6 +669,13 @@ export async function runMergeLane(
         });
         if (reviewOutcome.pauseReason === "verifier_escalation") {
           host.store.setLastEscalatedTaskId(task.id);
+          if (reviewOutcome.escalation) {
+            host.recordLastEscalation({
+              taskId: task.id,
+              upstreamTaskId: reviewOutcome.escalation.upstreamTaskId,
+              summary: reviewOutcome.escalation.summary,
+            });
+          }
         }
         if (reviewOutcome.diagnostic) {
           host.setLastDiagnostic(reviewOutcome.diagnostic);
@@ -717,16 +775,16 @@ export async function runMergeLane(
           candidateCommitSha: null,
         });
       }
+      const errMsg =
+        cas.error ?? "Integration ref diverged unexpectedly during CAS";
+      host.setLastDiagnostic(errMsg);
       host.appendAudit({
         type: "error",
         scope: "cas_integration",
         taskId: task.id,
-        message: cas.error ?? "CAS integration ref update failed",
+        message: errMsg,
       });
-      host.initiateDrainPauseLocked(
-        "recovered",
-        cas.error ?? "Integration ref diverged unexpectedly during CAS",
-      );
+      host.initiateDrainPauseLocked("integrity_error", errMsg);
       host.emitStateChange();
     });
     return;
@@ -765,6 +823,7 @@ async function runFreshVerifierStep(
       kind: "return_to_queue_and_pause";
       pauseReason: PauseReason;
       diagnostic: string;
+      escalation?: VerifierEscalation;
     }
 > {
   const { task, attemptNum, verifyWt, diffText, stepAbortSignal } = args;
@@ -772,8 +831,14 @@ async function runFreshVerifierStep(
     .reverse()
     .find((a) => a.outcome === "verifier_rejected" && a.verdict)?.verdict;
 
-  const maxRetries = host.requireRun().config.maxVerifierRetries;
+  // Hard cap: at most 2 retries (3 total attempts on one task), strictly fail-closed.
+  const maxRetries = Math.min(
+    2,
+    Math.max(0, host.requireRun().config.maxVerifierRetries),
+  );
+  const baseBackoffMs = host.getVerifierRetryBackoffMs();
   let schemaFeedback: string | undefined;
+  let forceStructuredOutputOnlyTurn = false;
 
   const isInterrupted = () =>
     host.isClosed() ||
@@ -792,8 +857,17 @@ async function runFreshVerifierStep(
 
     const preCheck = await host.withLock(async () => {
       const currentRun = host.requireRun();
-      const ceiling = checkCeilingsLocked(currentRun);
-      if (ceiling) return { blocked: ceiling as PauseReason };
+      const initialTaskCount = host.getInitialTaskCount();
+      const ceiling = checkCeilingsLocked(currentRun, initialTaskCount);
+      if (ceiling) {
+        return {
+          blocked: ceiling as PauseReason,
+          effectiveMaxSpawns: getEffectiveMaxTotalSpawns(
+            currentRun,
+            initialTaskCount,
+          ),
+        };
+      }
 
       const contractsMarkdown = verifyPinnedContractsLocked(host);
       const allTasks = host.store.listTasks();
@@ -824,7 +898,7 @@ async function runFreshVerifierStep(
         diagnostic:
           preCheck.blocked === "budget_exceeded"
             ? "Budget ceiling reached before spawning troop-verifier"
-            : "Spawn ceiling reached before spawning troop-verifier",
+            : `Spawn ceiling reached before spawning troop-verifier (cap: ${preCheck.effectiveMaxSpawns})`,
       };
     }
 
@@ -842,9 +916,9 @@ async function runFreshVerifierStep(
     });
 
     const roleModel = preCheck.run!.config.roleModels?.["troop-verifier"];
-    const verifierToolBudget = toDelegationToolBudget(
-      preCheck.run!.config.verifierToolBudget,
-    );
+    const verifierToolBudget = forceStructuredOutputOnlyTurn
+      ? { hard: 1, block: "*" as const }
+      : toDelegationToolBudget(preCheck.run!.config.verifierToolBudget);
     const event = await host.sessions.runDelegation({
       ownerRunId: host.runId,
       nodeId: `${task.id}:verify:${attemptNum}:${retry}`,
@@ -886,12 +960,39 @@ async function runFreshVerifierStep(
           diagnostic: `troop-verifier stopped for task "${task.id}": ${event.error ?? event.type}`,
         };
       }
-      schemaFeedback = `Verifier run ended with "${event.type}": ${event.error ?? "unknown error"}`;
-      if (retry < maxRetries) continue;
+      const errText = event.error ?? "unknown error";
+      const distinctErrTasks = host.recordVerifierErrorTask(task.id);
+      if (distinctErrTasks >= 2) {
+        return {
+          kind: "return_to_queue_and_pause",
+          pauseReason: "verifier_error",
+          diagnostic: `troop-verifier failed consecutively across ${distinctErrTasks} distinct tasks (latest "${task.id}"): ${errText}`,
+        };
+      }
+      const hitToolBudget = /tool\s*budget|max\s*tool/i.test(errText);
+      forceStructuredOutputOnlyTurn = hitToolBudget;
+      schemaFeedback = hitToolBudget
+        ? `Previous verifier attempt exhausted tool budget (${errText}). Do NOT call tools; emit ONLY the final VerifierVerdict JSON structured_output immediately.`
+        : `Verifier run ended with "${event.type}": ${errText}`;
+      if (retry < maxRetries) {
+        const backoffMs = Math.min(
+          MAX_VERIFIER_BACKOFF_MS,
+          baseBackoffMs * 2 ** retry,
+        );
+        const okToContinue = await sleepAbortable(backoffMs, stepAbortSignal);
+        if (!okToContinue || isInterrupted()) {
+          return {
+            kind: "return_to_queue_and_pause",
+            pauseReason: host.getPendingDrainPauseReason() ?? "user",
+            diagnostic: `troop-verifier interrupted during retry backoff for task "${task.id}"`,
+          };
+        }
+        continue;
+      }
       return {
         kind: "return_to_queue_and_pause",
         pauseReason: "verifier_error",
-        diagnostic: `troop-verifier failed for task "${task.id}": ${schemaFeedback}`,
+        diagnostic: `troop-verifier failed for task "${task.id}" after ${retry + 1} attempt(s): ${schemaFeedback}`,
       };
     }
 
@@ -901,13 +1002,39 @@ async function runFreshVerifierStep(
       { caseInsensitive: host.worktree.caseInsensitive },
     );
     if (!validated.ok) {
+      const distinctErrTasks = host.recordVerifierErrorTask(task.id);
       schemaFeedback = validated.errors.join("\n");
-      if (retry < maxRetries) continue;
+      if (distinctErrTasks >= 2) {
+        return {
+          kind: "return_to_queue_and_pause",
+          pauseReason: "verifier_error",
+          diagnostic: `troop-verifier returned invalid VerifierVerdict consecutively across ${distinctErrTasks} distinct tasks (latest "${task.id}"):\n${schemaFeedback}`,
+        };
+      }
+      if (retry < maxRetries) {
+        const backoffMs = Math.min(
+          MAX_VERIFIER_BACKOFF_MS,
+          baseBackoffMs * 2 ** retry,
+        );
+        const okToContinue = await sleepAbortable(backoffMs, stepAbortSignal);
+        if (!okToContinue || isInterrupted()) {
+          return {
+            kind: "return_to_queue_and_pause",
+            pauseReason: host.getPendingDrainPauseReason() ?? "user",
+            diagnostic: `troop-verifier interrupted during retry backoff for task "${task.id}"`,
+          };
+        }
+        continue;
+      }
       return {
         kind: "return_to_queue_and_pause",
         pauseReason: "verifier_error",
         diagnostic: `troop-verifier returned invalid VerifierVerdict for task "${task.id}" after ${retry + 1} attempt(s):\n${schemaFeedback}`,
       };
+    }
+
+    if (retry === 0) {
+      host.clearVerifierErrorTasks();
     }
 
     const verdict = validated.value;
@@ -948,7 +1075,12 @@ async function runFreshVerifierStep(
         });
       });
 
-      return { kind: "return_to_queue_and_pause", pauseReason, diagnostic: detail };
+      return {
+        kind: "return_to_queue_and_pause",
+        pauseReason,
+        diagnostic: detail,
+        escalation: esc,
+      };
     }
 
     return { kind: "rejected", verdict };
@@ -1022,9 +1154,22 @@ export async function runFinalVerification(
     });
 
     if (execRes.kind === "blocked") {
+      await resetVerifyClean();
       await host.withLock(async () => {
-        host.setLastDiagnostic(execRes.error);
-        host.transitionToPausedLocked("final_verify_failed");
+        if (host.isClosed()) return;
+        const msg = execRes.error.includes("/troop resume --worktree-setup")
+          ? `Final verification: ${execRes.error}`
+          : `Final verification: ${execRes.error}. Run /troop resume --worktree-setup "<cmd>" or configure worktreeSetupCommand to continue.`;
+        host.setLastDiagnostic(msg);
+        host.appendAudit({
+          type: "error",
+          scope: "worktree_setup",
+          message: msg,
+        });
+        host.emitAlert(msg, "warning");
+        if (host.requireRun().status === "verifying_final") {
+          host.transitionToPausedLocked("setup_required");
+        }
       });
       return;
     }
@@ -1036,12 +1181,19 @@ export async function runFinalVerification(
     const verifyRes = execRes.result;
     if (!verifyRes.ok) {
       const failed = verifyRes.failedCommand;
+      const errorText = failed
+        ? [failed.stdout.trim(), failed.stderr.trim()].filter(Boolean).join("\n")
+        : `dirty paths: ${verifyRes.dirtyPaths.join(", ")}`;
       const diag = failed
-        ? `Final verification command "${failed.command}" failed (exit ${failed.exitCode}):\n${[failed.stdout.trim(), failed.stderr.trim()].filter(Boolean).join("\n")}`
+        ? `Final verification command "${failed.command}" failed (exit ${failed.exitCode}):\n${errorText}`
         : `Final verification left unexpected dirty paths: ${verifyRes.dirtyPaths.join(", ")}`;
       await host.withLock(async () => {
-        host.setLastDiagnostic(diag);
-        host.transitionToPausedLocked("final_verify_failed");
+        if (host.isClosed()) return;
+        host.handleFinalVerifyFailedLocked(
+          diag,
+          failed?.command ?? "dirty_worktree",
+          errorText,
+        );
       });
       return;
     }

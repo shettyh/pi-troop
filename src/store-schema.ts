@@ -34,6 +34,9 @@ CREATE TABLE IF NOT EXISTS runs (
   target_branch TEXT,
   pre_apply_head_sha TEXT,
   applied_head_sha TEXT,
+  auto_remediations_used INTEGER NOT NULL DEFAULT 0,
+  auto_amendments_used INTEGER NOT NULL DEFAULT 0,
+  last_failure_signature TEXT,
   config_json TEXT NOT NULL,
   budget_json TEXT NOT NULL,
   created_at TEXT NOT NULL,
@@ -162,6 +165,9 @@ export interface RunRow {
   target_branch?: string | null;
   pre_apply_head_sha?: string | null;
   applied_head_sha?: string | null;
+  auto_remediations_used?: number | null;
+  auto_amendments_used?: number | null;
+  last_failure_signature?: string | null;
   config_json: string;
   budget_json: string;
   created_at: string;
@@ -255,6 +261,9 @@ export function ensureAdditiveColumns(db: DatabaseSync): void {
   ensureColumn("runs", "target_branch", "TEXT");
   ensureColumn("runs", "pre_apply_head_sha", "TEXT");
   ensureColumn("runs", "applied_head_sha", "TEXT");
+  ensureColumn("runs", "auto_remediations_used", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumn("runs", "auto_amendments_used", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumn("runs", "last_failure_signature", "TEXT");
   ensureColumn("tasks", "retry_context_json", "TEXT");
   ensureColumn("tasks", "steering_notes_json", "TEXT");
 }
@@ -297,6 +306,22 @@ export function rowToSwarmRun(row: RunRow): SwarmRun {
     row.applied_head_sha.length > 0
   ) {
     run.appliedHeadSha = row.applied_head_sha;
+  }
+  run.autoRemediationsUsed =
+    typeof row.auto_remediations_used === "number" &&
+    Number.isFinite(row.auto_remediations_used)
+      ? row.auto_remediations_used
+      : 0;
+  run.autoAmendmentsUsed =
+    typeof row.auto_amendments_used === "number" &&
+    Number.isFinite(row.auto_amendments_used)
+      ? row.auto_amendments_used
+      : 0;
+  if (
+    typeof row.last_failure_signature === "string" &&
+    row.last_failure_signature.length > 0
+  ) {
+    run.lastFailureSignature = row.last_failure_signature;
   }
   return run;
 }

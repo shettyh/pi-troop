@@ -38,8 +38,21 @@ interface ChildWatchdogEntry {
   lastActivityAt: number;
   currentAction?: string;
   toolName?: string;
-  stallAlerted: boolean;
+  stallStage: 0 | 1 | 2;
   timer?: NodeJS.Timeout;
+}
+
+export interface ChildStallInfo {
+  role: TroopRole;
+  taskId?: string;
+  requestId: string;
+  runnerRunId?: string;
+  label: string;
+  idleMs: number;
+  elapsedMs: number;
+  currentAction?: string;
+  toolName?: string;
+  isRpcDetached: boolean;
 }
 
 interface ReattachedWorkerPollerEntry {
@@ -57,18 +70,8 @@ export interface RunnerSessionTrackerDeps {
   getStallConfig: () => { stallTimeoutMs: number; isRpcDetached: boolean };
   onWorkerTerminal: (event: RunnerEvent) => void;
   onActivityChange?: () => void;
-  onStallDetected: (info: {
-    role: TroopRole;
-    taskId?: string;
-    requestId: string;
-    runnerRunId?: string;
-    label: string;
-    idleMs: number;
-    elapsedMs: number;
-    currentAction?: string;
-    toolName?: string;
-    isRpcDetached: boolean;
-  }) => void;
+  onStallDetected: (info: ChildStallInfo) => void;
+  onStallRecycle?: (info: ChildStallInfo) => void;
 }
 
 /**
@@ -87,6 +90,7 @@ export class RunnerSessionTracker {
   private readonly onWorkerTerminal: (event: RunnerEvent) => void;
   private readonly onActivityChange?: () => void;
   private readonly onStallDetected: RunnerSessionTrackerDeps["onStallDetected"];
+  private readonly onStallRecycle?: RunnerSessionTrackerDeps["onStallRecycle"];
 
   private unsubscribeRunner?: () => void;
   private lastActivityEmitAt = 0;
@@ -128,6 +132,7 @@ export class RunnerSessionTracker {
     this.onWorkerTerminal = deps.onWorkerTerminal;
     this.onActivityChange = deps.onActivityChange;
     this.onStallDetected = deps.onStallDetected;
+    this.onStallRecycle = deps.onStallRecycle;
 
     this.unsubscribeRunner = this.runner.onEvent((event) => {
       this.handleRunnerEvent(event);
@@ -718,7 +723,7 @@ export class RunnerSessionTracker {
       label: entry.label,
       startedAt: entry.startedAt ?? now,
       lastActivityAt: now,
-      stallAlerted: false,
+      stallStage: 0,
     };
     this.watchdogsByRequest.set(entry.requestId, record);
     if (entry.runnerRunId) {
@@ -752,6 +757,33 @@ export class RunnerSessionTracker {
     record.timer = timer;
   }
 
+  private scheduleStage2StallTimer(record: ChildWatchdogEntry): void {
+    if (record.timer) {
+      clearTimeout(record.timer);
+      record.timer = undefined;
+    }
+    if (this.isClosed() || !this.onStallRecycle) return;
+    const { stallTimeoutMs } = this.getStallConfig();
+    if (!Number.isFinite(stallTimeoutMs) || stallTimeoutMs <= 0) return;
+
+    const multiplier =
+      record.toolName?.toLowerCase() === "bash"
+        ? BASH_STALL_GRACE_MULTIPLIER
+        : 1;
+    // Stage 2 triggers at 2 * stallTimeoutMs (another full window after Stage 1)
+    // when zero progress occurs after the Stage 1 warning / soft nudge.
+    const effectiveTimeoutMs = Math.min(
+      stallTimeoutMs * multiplier,
+      MAX_SET_TIMEOUT_MS,
+    );
+
+    const timer = setTimeout(() => {
+      void this.handleChildStallStage2(record.requestId);
+    }, effectiveTimeoutMs);
+    timer.unref();
+    record.timer = timer;
+  }
+
   private attachWatchdogRunId(requestId: string, runnerRunId: string): void {
     const record = this.watchdogsByRequest.get(requestId);
     if (!record) return;
@@ -778,7 +810,7 @@ export class RunnerSessionTracker {
     const record = this.watchdogsByRequest.get(reqId);
     if (!record) return;
     record.lastActivityAt = Date.now();
-    record.stallAlerted = false;
+    record.stallStage = 0;
     if (activity?.toolName !== undefined) {
       record.toolName = activity.toolName;
     } else if (activity?.currentAction !== undefined) {
@@ -818,7 +850,7 @@ export class RunnerSessionTracker {
     const parsedMs = Date.parse(lastActivityAtIso);
     if (Number.isFinite(parsedMs) && parsedMs > record.lastActivityAt) {
       record.lastActivityAt = parsedMs;
-      record.stallAlerted = false;
+      record.stallStage = 0;
       const act = this.workerActivitiesByRequest.get(reqId);
       if (act) {
         act.lastActivityAt = new Date(parsedMs).toISOString();
@@ -831,10 +863,31 @@ export class RunnerSessionTracker {
     return false;
   }
 
+  private buildStallInfo(
+    record: ChildWatchdogEntry,
+    isRpcDetached: boolean,
+  ): ChildStallInfo {
+    const now = Date.now();
+    return {
+      role: record.role,
+      taskId: record.taskId,
+      requestId: record.requestId,
+      runnerRunId: record.runnerRunId,
+      label: record.label,
+      idleMs: Math.max(0, now - record.lastActivityAt),
+      elapsedMs: Math.max(0, now - record.startedAt),
+      ...(record.currentAction !== undefined
+        ? { currentAction: record.currentAction }
+        : {}),
+      ...(record.toolName !== undefined ? { toolName: record.toolName } : {}),
+      isRpcDetached,
+    };
+  }
+
   private async handleChildStall(requestId: string): Promise<void> {
     if (this.isClosed()) return;
     const record = this.watchdogsByRequest.get(requestId);
-    if (!record || record.stallAlerted) return;
+    if (!record || record.stallStage >= 1) return;
 
     const { isRpcDetached } = this.getStallConfig();
 
@@ -843,7 +896,7 @@ export class RunnerSessionTracker {
         const snap = await this.runner.status(record.runnerRunId);
         if (this.isClosed()) return;
         const liveRecord = this.watchdogsByRequest.get(requestId);
-        if (!liveRecord || liveRecord.stallAlerted) return;
+        if (!liveRecord || liveRecord.stallStage >= 1) return;
         if (isTerminalRunnerState(snap.state)) {
           this.synthesizeTerminalEventFromStatus(liveRecord, snap);
           return;
@@ -865,31 +918,74 @@ export class RunnerSessionTracker {
     }
 
     const currentRecord = this.watchdogsByRequest.get(requestId);
-    if (this.isClosed() || !currentRecord || currentRecord.stallAlerted) return;
+    if (this.isClosed() || !currentRecord || currentRecord.stallStage >= 1) {
+      return;
+    }
 
-    currentRecord.stallAlerted = true;
+    currentRecord.stallStage = 1;
     currentRecord.timer = undefined;
     const act = this.workerActivitiesByRequest.get(requestId);
     if (act) {
       act.stalled = true;
       this.scheduleActivityChange(true);
     }
-    const now = Date.now();
-    this.onStallDetected({
-      role: currentRecord.role,
-      taskId: currentRecord.taskId,
-      requestId: currentRecord.requestId,
-      runnerRunId: currentRecord.runnerRunId,
-      label: currentRecord.label,
-      idleMs: Math.max(0, now - currentRecord.lastActivityAt),
-      elapsedMs: Math.max(0, now - currentRecord.startedAt),
-      ...(currentRecord.currentAction !== undefined
-        ? { currentAction: currentRecord.currentAction }
-        : {}),
-      ...(currentRecord.toolName !== undefined
-        ? { toolName: currentRecord.toolName }
-        : {}),
-      isRpcDetached,
-    });
+    this.onStallDetected(this.buildStallInfo(currentRecord, isRpcDetached));
+
+    // Arm Stage 2 hard-recycle timer for wedged workers (healthy siblings stay untouched).
+    if (
+      currentRecord.role === "troop-worker" &&
+      this.watchdogsByRequest.get(requestId)?.stallStage === 1
+    ) {
+      this.scheduleStage2StallTimer(currentRecord);
+    }
+  }
+
+  private async handleChildStallStage2(requestId: string): Promise<void> {
+    if (this.isClosed() || !this.onStallRecycle) return;
+    const record = this.watchdogsByRequest.get(requestId);
+    if (!record || record.stallStage !== 1 || record.role !== "troop-worker") {
+      return;
+    }
+
+    const { isRpcDetached } = this.getStallConfig();
+
+    if (record.runnerRunId && isRpcDetached) {
+      try {
+        const snap = await this.runner.status(record.runnerRunId);
+        if (this.isClosed()) return;
+        const liveRecord = this.watchdogsByRequest.get(requestId);
+        if (!liveRecord || liveRecord.stallStage !== 1) return;
+        if (isTerminalRunnerState(snap.state)) {
+          this.synthesizeTerminalEventFromStatus(liveRecord, snap);
+          return;
+        }
+        if (
+          (snap.state === "running" || snap.state === "queued") &&
+          snap.lastActivityAt &&
+          this.refreshWatchdogActivityFromStatus(
+            liveRecord.requestId,
+            liveRecord.runnerRunId ?? record.runnerRunId,
+            snap.lastActivityAt,
+          )
+        ) {
+          return;
+        }
+      } catch {
+        // Proceed with Stage 2 recycle if status probe fails.
+      }
+    }
+
+    const currentRecord = this.watchdogsByRequest.get(requestId);
+    if (
+      this.isClosed() ||
+      !currentRecord ||
+      currentRecord.stallStage !== 1
+    ) {
+      return;
+    }
+
+    currentRecord.stallStage = 2;
+    currentRecord.timer = undefined;
+    this.onStallRecycle(this.buildStallInfo(currentRecord, isRpcDetached));
   }
 }

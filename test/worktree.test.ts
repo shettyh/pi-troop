@@ -8,6 +8,10 @@ import { promisify } from "node:util";
 import { DEFAULT_PROTECTED_PATHS, resolveRunConfig } from "../src/config.ts";
 import { buildCleanGitEnv } from "../src/io.ts";
 import {
+  LOCKFILE_OFFLINE_SETUP_TABLE,
+  detectOfflineLockfileSetupCommand,
+} from "../src/worktree/deps.ts";
+import {
   WorktreeManager,
   applyIntegration,
   attemptRef,
@@ -1634,6 +1638,138 @@ describe("Dependency provisioning, traps & applyIntegration", () => {
       await wm.cleanupRunWorktrees("r-adv", true);
     } finally {
       await repo.cleanup();
+    }
+  });
+
+  it("detects deterministic offline lockfile setup commands with --ignore-scripts and falls back cleanly on failure", async () => {
+    // 1. Every entry in LOCKFILE_OFFLINE_SETUP_TABLE enforces --ignore-scripts
+    assert.ok(LOCKFILE_OFFLINE_SETUP_TABLE.length >= 5);
+    for (const entry of LOCKFILE_OFFLINE_SETUP_TABLE) {
+      assert.match(
+        entry.command,
+        /--ignore-scripts/,
+        `${entry.lockfile} command must pass --ignore-scripts`,
+      );
+    }
+
+    // 2. Deterministic mapping per lockfile
+    const cases: Array<[string, string]> = [
+      ["pnpm-lock.yaml", "pnpm install --offline --frozen-lockfile --ignore-scripts"],
+      ["package-lock.json", "npm ci --offline --ignore-scripts"],
+      ["yarn.lock", "yarn install --frozen-lockfile --ignore-scripts"],
+      ["bun.lock", "bun install --frozen-lockfile --ignore-scripts"],
+      ["bun.lockb", "bun install --frozen-lockfile --ignore-scripts"],
+    ];
+    for (const [lockfile, expectedCmd] of cases) {
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-troop-lock-"));
+      try {
+        assert.equal(await detectOfflineLockfileSetupCommand(dir), undefined);
+        await fs.writeFile(path.join(dir, lockfile), "# lock\n");
+        const detected = await detectOfflineLockfileSetupCommand(dir);
+        assert.deepEqual(detected, { lockfile, command: expectedCmd });
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    }
+
+    // 3. Auto-detected offline setup succeeds with --ignore-scripts (postinstall must NOT execute)
+    //    and falls back cleanly to strategy="blocked" (never throws unhandled error) when offline install fails.
+    const okRepo = await createTempRepo({
+      ".gitignore": "node_modules/\npostinstall-ran.txt\n",
+      "package.json": JSON.stringify({
+        name: "lock-ok-test",
+        version: "1.0.0",
+        scripts: {
+          postinstall: "node -e \"require('fs').writeFileSync('postinstall-ran.txt', 'ran')\"",
+        },
+      }),
+      "package-lock.json": JSON.stringify({
+        name: "lock-ok-test",
+        version: "1.0.0",
+        lockfileVersion: 3,
+        requires: true,
+        packages: { "": { name: "lock-ok-test", version: "1.0.0" } },
+      }),
+    });
+    try {
+      await fs.mkdir(path.join(okRepo.root, "node_modules/fake"), { recursive: true });
+      await fs.writeFile(path.join(okRepo.root, "node_modules/fake/index.js"), "module.exports = 1;\n");
+      const wmOk = await WorktreeManager.create(okRepo.root, { cacheRoot: okRepo.cacheRoot });
+      const wtOk = await wmOk.ensureWorkerWorktree("r-lock-ok", "t1", okRepo.baseCommit);
+
+      // Pre-flight allows root lockfile in auto mode so runtime offline auto-setup can attempt first
+      const preFlightAuto = await wmOk.checkDependencyProvisioningPreFlight(
+        { worktreeNodeModulesMode: "auto" },
+        { taskOwnedPaths: ["package.json"] },
+      );
+      assert.equal(preFlightAuto.blocked, false);
+
+      // Explicit setup_command mode still blocks pre-flight without worktreeSetupCommand
+      const preFlightStrict = await wmOk.checkDependencyProvisioningPreFlight(
+        { worktreeNodeModulesMode: "setup_command" },
+        { taskOwnedPaths: ["package.json"] },
+      );
+      assert.equal(preFlightStrict.blocked, true);
+
+      const okRes = await wmOk.provisionWorktreeDeps(
+        wtOk,
+        { worktreeNodeModulesMode: "auto" },
+        { taskOwnedPaths: ["package.json"] },
+      );
+      assert.equal(okRes.strategy, "setup_command");
+      // --ignore-scripts MUST prevent repo postinstall hook from running
+      await assert.rejects(fs.stat(path.join(wtOk, "postinstall-ran.txt")));
+
+      await wmOk.cleanupRunWorktrees("r-lock-ok", true);
+    } finally {
+      await okRepo.cleanup();
+    }
+
+    // 4. When offline install fails (missing uncached package), falls back cleanly to strategy="blocked"
+    const failRepo = await createTempRepo({
+      ".gitignore": "node_modules/\n",
+      "package.json": JSON.stringify({
+        name: "lock-fail-test",
+        version: "1.0.0",
+        dependencies: { "nonexistent-pkg-xyz-99999": "1.0.0" },
+      }),
+      "package-lock.json": JSON.stringify({
+        name: "lock-fail-test",
+        version: "1.0.0",
+        lockfileVersion: 3,
+        requires: true,
+        packages: {
+          "": {
+            name: "lock-fail-test",
+            version: "1.0.0",
+            dependencies: { "nonexistent-pkg-xyz-99999": "1.0.0" },
+          },
+          "node_modules/nonexistent-pkg-xyz-99999": {
+            version: "1.0.0",
+            resolved: "https://registry.invalid/nonexistent-pkg-xyz-99999-1.0.0.tgz",
+            integrity: "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+          },
+        },
+      }),
+    });
+    try {
+      await fs.mkdir(path.join(failRepo.root, "node_modules/fake"), { recursive: true });
+      await fs.writeFile(path.join(failRepo.root, "node_modules/fake/index.js"), "module.exports = 1;\n");
+      const wmFail = await WorktreeManager.create(failRepo.root, { cacheRoot: failRepo.cacheRoot });
+      const wtFail = await wmFail.ensureWorkerWorktree("r-lock-fail", "t1", failRepo.baseCommit);
+
+      const res = await wmFail.provisionWorktreeDeps(
+        wtFail,
+        { worktreeNodeModulesMode: "auto" },
+        { taskOwnedPaths: ["package.json"] },
+      );
+      assert.equal(res.strategy, "blocked");
+      assert.match(res.error ?? "", /npm ci --offline --ignore-scripts/);
+      assert.match(res.error ?? "", /\/troop resume --worktree-setup/);
+
+      await wmFail.cleanupRunWorktrees("r-lock-fail", true);
+    } finally {
+      await failRepo.cleanup();
     }
   });
 });
