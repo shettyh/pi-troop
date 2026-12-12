@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.9.0](https://github.com/shettyh/pi-troop/compare/v0.8.0...v0.9.0) (2026-12-12)
+
+
+### Features
+
+* implement RFC-0003 Phase B bounded engine autonomy and guardrails ([32e7979](https://github.com/shettyh/pi-troop/commit/32e7979a6a3e23c27bc71a2dcc0ee9abe0ec9b20))
+* RFC-0003 Phase B bounded autonomy, Option A CLI/config cleanup, and pi-tui widget delegation ([5356d0f](https://github.com/shettyh/pi-troop/commit/5356d0f49c9cad409e8929e52a9d1da4e36af45b))
+* RFC-0003 Phase B Option A CLI/config cleanup, profiles, and readable contract review ([5901dae](https://github.com/shettyh/pi-troop/commit/5901daeea2e833811e602a5ff551011873599a3f))
+
+
+### Bug Fixes
+
+* address adversarial review findings (P0 amend gate, pause/auto-heal race, global scope guard, integrity_error resume) ([4794326](https://github.com/shettyh/pi-troop/commit/479432644010116d529f96bdce787e47345af634))
+* **extension:** remove stale deleted-command hints and add amend_contract/diagnose to troop_control ([4e597dd](https://github.com/shettyh/pi-troop/commit/4e597dd6358bf6d8dbab449fc9af9c0412d3670f))
+* **extension:** suppress spurious pending-proposal alerts during auto_admit deferrals ([536f7f5](https://github.com/shettyh/pi-troop/commit/536f7f5668f2fc4552914f4a63fc32aa5a8ef6a7))
+
 ## [0.8.0](https://github.com/shettyh/pi-troop/compare/v0.7.0...v0.8.0) (2026-12-12)
 
 
