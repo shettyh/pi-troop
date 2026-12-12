@@ -2408,7 +2408,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       notifications.some(
         (n) =>
           n.type === "info" &&
-          /1 pending task proposal.*\/troop proposals/.test(n.message),
+          /1 pending task proposal.*\/troop or ask in chat/.test(n.message),
       ),
     );
     const lastWidgetAfterCreate = renderWidgetEntry(widgets[widgets.length - 1]);
