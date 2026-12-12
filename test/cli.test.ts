@@ -28,6 +28,7 @@ import {
 } from "../src/cli-format.ts";
 import { resolveRunConfig } from "../src/config.ts";
 import { computeUnifiedDiff } from "../src/diff-util.ts";
+import { TroopLifecycleCoordinator } from "../src/extension/completion.ts";
 import { FakeRunnerAdapter } from "../src/runner/fake.ts";
 import {
   FleetRunsPublisher,
@@ -1162,6 +1163,20 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
         handler: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
       }
     >();
+    const tools = new Map<
+      string,
+      {
+        name: string;
+        execute: (
+          toolCallId: string,
+          params: Record<string, unknown>,
+          signal: AbortSignal | undefined,
+          onUpdate: unknown,
+          ctx: ExtensionContext,
+        ) => Promise<{ content: Array<{ type: string; text: string }>; details?: unknown }>;
+      }
+    >();
+    const sentMessages: Array<{ message: unknown; options?: unknown }> = [];
     const pi = {
       on(name: string, handler: (ev: unknown, ctx: ExtensionContext) => unknown) {
         events.set(name, handler);
@@ -1176,6 +1191,21 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
         },
       ) {
         commands.set(name, opts);
+      },
+      registerTool(def: {
+        name: string;
+        execute: (
+          toolCallId: string,
+          params: Record<string, unknown>,
+          signal: AbortSignal | undefined,
+          onUpdate: unknown,
+          ctx: ExtensionContext,
+        ) => Promise<{ content: Array<{ type: string; text: string }>; details?: unknown }>;
+      }) {
+        tools.set(def.name, def);
+      },
+      sendMessage(message: unknown, options?: unknown) {
+        sentMessages.push({ message, options });
       },
       events: {
         emit(channel: string, data?: unknown) {
@@ -1198,7 +1228,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
         },
       },
     } as unknown as ExtensionAPI;
-    return { pi, events, commands, busListeners };
+    return { pi, events, commands, tools, sentMessages, busListeners };
   }
 
   function makeFakeCtx(opts?: {
@@ -1210,7 +1240,11 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     availableModels?: Array<{ provider?: string; id: string } | string>;
   }) {
     const notifications: Array<{ message: string; type?: string }> = [];
-    const widgets: Array<{ key: string; content: unknown }> = [];
+    const widgets: Array<{
+      key: string;
+      content: unknown;
+      options?: { placement?: string };
+    }> = [];
     const statuses: Array<{ key: string; text: string | undefined }> = [];
     const selectCalls: Array<{ title: string; options: string[] }> = [];
     const inputCalls: Array<{ title: string; prefill?: string }> = [];
@@ -1239,8 +1273,12 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
         notify(message: string, type?: string) {
           notifications.push({ message, type });
         },
-        setWidget(key: string, content: unknown) {
-          widgets.push({ key, content });
+        setWidget(
+          key: string,
+          content: unknown,
+          options?: { placement?: string },
+        ) {
+          widgets.push({ key, content, options });
         },
         setStatus(key: string, text: string | undefined) {
           statuses.push({ key, text });
@@ -1264,6 +1302,25 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       },
     } as unknown as ExtensionCommandContext;
 
+    function renderWidgetEntry(
+      entry: { content: unknown } | undefined,
+      width = 120,
+      theme?: unknown,
+    ): string[] {
+      if (!entry?.content) return [];
+      if (Array.isArray(entry.content)) return entry.content as string[];
+      if (typeof entry.content === "function") {
+        const comp = (
+          entry.content as (
+            tui: unknown,
+            theme: unknown,
+          ) => { render(w: number): string[] }
+        )(undefined, theme);
+        return comp.render(width);
+      }
+      return [];
+    }
+
     return {
       ctx,
       notifications,
@@ -1273,6 +1330,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       inputCalls,
       editorCalls,
       confirmCalls,
+      renderWidgetEntry,
     };
   }
 
@@ -1639,7 +1697,14 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       confirms: [true, true],
     });
     await events.get("session_start")?.({ type: "session_start", reason: "startup" }, ctx);
-    assert.ok(widgets.some((w) => w.key === "pi-troop" && Array.isArray(w.content)));
+    assert.ok(
+      widgets.some(
+        (w) =>
+          w.key === "pi-troop" &&
+          typeof w.content === "function" &&
+          w.options?.placement === "belowEditor",
+      ),
+    );
     assert.ok(notifications.some((n) => /Recovered pi-troop run/.test(n.message)));
 
     // Commands
@@ -2520,7 +2585,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       },
     })(pi);
 
-    const { ctx, notifications, widgets } = makeFakeCtx();
+    const { ctx, notifications, widgets, renderWidgetEntry } = makeFakeCtx();
     await events.get("session_start")?.({ type: "session_start", reason: "startup" }, ctx);
     assert.ok(onStateChangeCb);
     assert.ok(onAlertCb);
@@ -2539,7 +2604,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
           /1 pending task proposal.*\/troop proposals/.test(n.message),
       ),
     );
-    const lastWidgetAfterCreate = widgets[widgets.length - 1].content as string[];
+    const lastWidgetAfterCreate = renderWidgetEntry(widgets[widgets.length - 1]);
     assert.ok(lastWidgetAfterCreate.some((line) => /1 proposal/.test(line)));
 
     // 2. Quiescence pause for proposal_review notifies once (deduped on repeat)
@@ -2561,7 +2626,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
         pendingProposalsCount: 0,
       }),
     );
-    const widgetAfterResolve = widgets[widgets.length - 1].content as string[];
+    const widgetAfterResolve = renderWidgetEntry(widgets[widgets.length - 1]);
     assert.ok(!widgetAfterResolve.some((line) => /proposal/.test(line)));
 
     // 4. contract_amendment pause + contract_amended version bump -> widget reflects v2
@@ -2589,7 +2654,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
         pendingContractBlockersCount: 0,
       }),
     );
-    const widgetAfterAmend = widgets[widgets.length - 1].content as string[];
+    const widgetAfterAmend = renderWidgetEntry(widgets[widgets.length - 1]);
     assert.ok(widgetAfterAmend.some((line) => /v2/.test(line)));
 
     // 5. Controller onAlert forwards alerts cleanly
@@ -2993,7 +3058,12 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       c1.notifications.some((n) => /Recovered pi-troop run/.test(n.message)),
     );
     assert.ok(
-      c1.widgets.some((w) => w.key === "pi-troop" && Array.isArray(w.content)),
+      c1.widgets.some(
+        (w) =>
+          w.key === "pi-troop" &&
+          typeof w.content === "function" &&
+          w.options?.placement === "belowEditor",
+      ),
     );
     await ev1.get("session_shutdown")?.(
       { type: "session_shutdown", reason: "quit" },
@@ -3360,11 +3430,19 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     assert.equal(calls.some((c) => c.method === "abort"), false);
     assert.ok(ctxEsc2.notifications.some((n) => /Left run in contract_review/.test(n.message)));
 
-    // 4. Successful auto-apply + clean clears the stale completed widget
+    // 4. Successful auto-apply + clean transitions to the calm 1-line warm/ready widget
     const ctxApply = makeFakeCtx({ selects: ["Approve & start swarm"] });
     await troopCmd.handler("run Auto-apply widget clear", ctxApply.ctx);
     await new Promise((r) => setImmediate(r));
-    assert.equal(ctxApply.widgets[ctxApply.widgets.length - 1]?.content, undefined);
+    const landedWidgetLines = ctxApply.renderWidgetEntry(
+      ctxApply.widgets[ctxApply.widgets.length - 1],
+    );
+    assert.equal(landedWidgetLines.length, 2); // 1 warm line + divider
+    assert.match(landedWidgetLines[0], /landed.*ready for follow-ups/);
+    assert.equal(
+      ctxApply.statuses[ctxApply.statuses.length - 1]?.text,
+      undefined,
+    );
 
     // 5. Pressing Escape (undefined) on proposal rejection reason cancels rejection
     const { pi: piProp, commands: cmdsProp } = makeFakePi();
@@ -3491,20 +3569,19 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     const insComp = troopCmd.getArgumentCompletions?.("in") as Array<{ value: string }>;
     assert.deepEqual(insComp.map((c) => c.value), []);
 
-    // 1. session_start sets footer status pill and does NOT emit spurious milestone toasts
+    // 1. session_start mounts belowEditor widget without duplicate footer status or spurious milestone toasts
     const c1 = makeFakeCtx();
     await events.get("session_start")?.({ type: "session_start", reason: "startup" }, c1.ctx);
     assert.ok(onStateChangeCb);
-    assert.equal(
-      c1.statuses[c1.statuses.length - 1]?.text,
-      "troop: running 1/3 (1 active)",
-    );
+    assert.equal(c1.statuses[c1.statuses.length - 1]?.text, undefined);
+    const startLines = c1.renderWidgetEntry(c1.widgets[c1.widgets.length - 1]);
+    assert.match(startLines[0], /1\/3.*1 active/);
     assert.equal(
       c1.notifications.some((n) => /Integrated task|Verifying task/.test(n.message)),
       false,
     );
 
-    // 2. Verifying and integrated transitions update footer status without redundant toast spam
+    // 2. Verifying and integrated transitions update belowEditor widget without duplicate footer status or toast spam
     const verifyingSnap = makeSnapshot({
       run: makeRun({ status: "running" }),
       tasks: [
@@ -3521,10 +3598,12 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       c1.notifications.some((n) => /Verifying task "t2"/.test(n.message)),
       false,
     );
-    assert.equal(
-      c1.statuses[c1.statuses.length - 1]?.text,
-      "troop: running 1/3 (1 active, verifying t2)",
+    assert.equal(c1.statuses[c1.statuses.length - 1]?.text, undefined);
+    const verifyingLines = c1.renderWidgetEntry(
+      c1.widgets[c1.widgets.length - 1],
     );
+    assert.match(verifyingLines[0], /1\/3.*1 active.*1 verifying/);
+    assert.ok(verifyingLines.some((l) => /◆ t2.*verifying…/.test(l)));
 
     const integratedSnap = makeSnapshot({
       run: makeRun({ status: "running" }),
@@ -3540,10 +3619,11 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       c1.notifications.some((n) => /Integrated task "t2"/.test(n.message)),
       false,
     );
-    assert.equal(
-      c1.statuses[c1.statuses.length - 1]?.text,
-      "troop: running 2/3 (1 active)",
+    assert.equal(c1.statuses[c1.statuses.length - 1]?.text, undefined);
+    const integratedLines = c1.renderWidgetEntry(
+      c1.widgets[c1.widgets.length - 1],
     );
+    assert.match(integratedLines[0], /2\/3.*1 active/);
 
     // 3. /troop inspect & /troop logs commands
     await troopCmd.handler("inspect t1", c1.ctx);
@@ -3632,12 +3712,270 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
           /paused \(setup_required\).*--worktree-setup/.test(n.message),
       ),
     );
-    assert.equal(
-      cSetup.statuses[cSetup.statuses.length - 1]?.text,
-      "troop: paused (setup_required)",
+    assert.equal(cSetup.statuses[cSetup.statuses.length - 1]?.text, undefined);
+    const setupLines = cSetup.renderWidgetEntry(
+      cSetup.widgets[cSetup.widgets.length - 1],
     );
+    assert.match(setupLines[0], /paused: setup required/);
+    assert.ok(setupLines.some((l) => /--worktree-setup/.test(l)));
 
     await events.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, c1.ctx);
     assert.equal(c1.statuses[c1.statuses.length - 1]?.text, undefined);
+    const shutdownWidget = c1.widgets[c1.widgets.length - 1];
+    assert.equal(shutdownWidget?.content, undefined);
+    assert.deepEqual(shutdownWidget?.options, { placement: "belowEditor" });
+  });
+
+  it("lifecycle & widget regressions: cherry-pick/branch/failed apply, undo warm bar, stop clearing, scouting clear, failed widget, and in-flight terminal cancellation", async () => {
+    delete process.env.PI_SUBAGENT_CHILD;
+    const mockTheme = {
+      fg(token: string, text: string) {
+        return `<${token}>${text}</${token}>`;
+      },
+      bold(text: string) {
+        return `<b>${text}</b>`;
+      },
+    };
+
+    // 1. /troop apply cherry-pick, branch, failed (preserving already-applied vs updating), /troop undo warm bar, /troop stop clear
+    const { pi, commands, tools } = makeFakePi();
+    let currentSnap = makeSnapshot({
+      run: makeRun({
+        id: "run-1",
+        status: "completed",
+        goal: "Ship widget fixes",
+        integrationBranch: "troop/run-1",
+      }),
+      tasks: [
+        makeTask({ id: "t0", status: "integrated" }),
+        makeTask({ id: "t1", status: "integrated" }),
+      ],
+      activeWorkers: 0,
+    });
+    const { ctrl } = makeFakeController(currentSnap);
+    ctrl.getSnapshot = () => currentSnap;
+    let nextApplyMode: "fail" | "branch" | "cherry-pick" = "fail";
+    ctrl.apply = async (mode, branchName) => {
+      if (nextApplyMode === "fail") {
+        return { ok: false, mode, error: "working tree dirty" };
+      }
+      if (nextApplyMode === "branch") {
+        return {
+          ok: true,
+          mode: "branch",
+          strategyUsed: "branch",
+          branchName: branchName ?? "review/pr-16",
+          headSha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        };
+      }
+      currentSnap = {
+        ...currentSnap,
+        run: {
+          ...currentSnap.run,
+          targetBranch: "main",
+          appliedHeadSha: "cccccccccccccccccccccccccccccccccccccccc",
+          preApplyHeadSha: "1111111111111111111111111111111111111111",
+        },
+      };
+      return {
+        ok: true,
+        mode: "cherry-pick",
+        strategyUsed: "cherry-pick",
+        targetBranch: "main",
+        appliedHeadSha: "cccccccccccccccccccccccccccccccccccccccc",
+        preApplyHeadSha: "1111111111111111111111111111111111111111",
+      };
+    };
+    ctrl.undo = async () => {
+      currentSnap = {
+        ...currentSnap,
+        run: {
+          ...currentSnap.run,
+          appliedHeadSha: undefined,
+        },
+      };
+      return {
+        ok: true,
+        branchName: "main",
+        revertedFromSha: "cccccccccccccccccccccccccccccccccccccccc",
+        restoredHeadSha: "1111111111111111111111111111111111111111",
+      };
+    };
+
+    let scoutResolve:
+      | ((val: { controller: TroopControllerLike; draft: ScoutDraft }) => void)
+      | undefined;
+    let scoutReject: ((err: Error) => void) | undefined;
+
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => null,
+      openLatestRun: async () => ctrl,
+      startScout: () =>
+        new Promise((resolve, reject) => {
+          scoutResolve = resolve;
+          scoutReject = reject;
+        }),
+    })(pi);
+
+    const troopCmd = commands.get("troop")!;
+    const troopControl = tools.get("troop_control")!;
+    const c = makeFakeCtx();
+
+    // Failed /troop apply updates warm bar to auto-apply failed
+    nextApplyMode = "fail";
+    await troopCmd.handler("apply ff", c.ctx);
+    assert.match(
+      c.renderWidgetEntry(c.widgets[c.widgets.length - 1])[0],
+      /2\/2 auto-apply failed/,
+    );
+
+    // /troop apply branch updates warm bar to fallback branch
+    nextApplyMode = "branch";
+    await troopCmd.handler("apply branch review/pr-16", c.ctx);
+    assert.match(
+      c.renderWidgetEntry(c.widgets[c.widgets.length - 1])[0],
+      /2\/2 on review\/pr-16/,
+    );
+
+    // /troop apply cherry-pick transitions warm bar to landed using fresh snapshot
+    nextApplyMode = "cherry-pick";
+    await troopCmd.handler("apply cherry-pick", c.ctx);
+    const landedLines = c.renderWidgetEntry(
+      c.widgets[c.widgets.length - 1],
+      120,
+      mockTheme,
+    );
+    assert.match(landedLines[0], /<success>2\/2 landed<\/success>/);
+
+    // Subsequent failed /troop apply must NOT clobber already-applied warm bar
+    nextApplyMode = "fail";
+    await troopCmd.handler("apply ff", c.ctx);
+    assert.match(
+      c.renderWidgetEntry(c.widgets[c.widgets.length - 1])[0],
+      /2\/2 landed/,
+    );
+
+    // /troop undo retains calm reverted warm bar
+    await troopCmd.handler("undo", c.ctx);
+    const revertedLines = c.renderWidgetEntry(
+      c.widgets[c.widgets.length - 1],
+      120,
+      mockTheme,
+    );
+    assert.match(revertedLines[0], /<muted>reverted<\/muted>/);
+    assert.match(revertedLines[0], /ready for follow-ups \(\/troop stop\)/);
+
+    // troop_control(action="apply") handles cherry-pick and troop_control(action="undo") updates warm bar
+    nextApplyMode = "cherry-pick";
+    await troopControl.execute("tc-1", { action: "apply" }, undefined, undefined, c.ctx);
+    assert.match(
+      c.renderWidgetEntry(c.widgets[c.widgets.length - 1])[0],
+      /2\/2 landed/,
+    );
+    await troopControl.execute("tc-2", { action: "undo" }, undefined, undefined, c.ctx);
+    assert.match(
+      c.renderWidgetEntry(c.widgets[c.widgets.length - 1])[0],
+      /reverted · ready for follow-ups/,
+    );
+
+    // Starting a new /troop run clears previous warm bar BEFORE startScout resolves (and stays cleared on scout failure)
+    const runPromise = troopCmd.handler("run Next goal", c.ctx);
+    await new Promise((r) => setImmediate(r));
+    const clearedDuringScout = c.widgets[c.widgets.length - 1];
+    assert.equal(clearedDuringScout?.content, undefined);
+    assert.deepEqual(clearedDuringScout?.options, { placement: "belowEditor" });
+    scoutReject!(new Error("scout failed"));
+    await runPromise;
+    assert.equal(c.widgets[c.widgets.length - 1]?.content, undefined);
+
+    // Re-attach completed run, then /troop stop clears widget with belowEditor placement
+    await troopCmd.handler("status", c.ctx);
+    assert.ok(c.widgets[c.widgets.length - 1]?.content);
+    await troopCmd.handler("stop", c.ctx);
+    const stopWidget = c.widgets[c.widgets.length - 1];
+    assert.equal(stopWidget?.content, undefined);
+    assert.deepEqual(stopWidget?.options, { placement: "belowEditor" });
+
+    // Unused variable guard
+    void scoutResolve;
+
+    // 2. Failed run mounts below-editor widget with diagnostic
+    const { pi: piFail, events: evFail } = makeFakePi();
+    const failedSnap = makeSnapshot({
+      run: makeRun({ id: "run-fail", status: "failed", goal: "Broken migration" }),
+      tasks: [makeTask({ id: "t2", title: "Migrate", status: "failed" })],
+      activeWorkers: 0,
+      lastDiagnostic: "SQLite constraint failed",
+    });
+    const { ctrl: failCtrl } = makeFakeController(failedSnap);
+    let failStateCb: ((s: TroopStatusSnapshotLike) => void) | undefined;
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async (opts) => {
+        failStateCb = opts.onStateChange;
+        return failCtrl;
+      },
+    })(piFail);
+    const cFail = makeFakeCtx();
+    await evFail.get("session_start")?.({ type: "session_start" }, cFail.ctx);
+    failStateCb?.(failedSnap);
+    const failLines = cFail.renderWidgetEntry(cFail.widgets[cFail.widgets.length - 1]);
+    assert.match(failLines[0], /failed · 0\/1 · 1 failed/);
+    assert.ok(failLines.some((l) => /t2 · Migrate — SQLite constraint failed/.test(l)));
+
+    // 3. TroopLifecycleCoordinator: beginNewRun clears prior run's lastLanding & in-flight terminal flow respects generation guard
+    const { pi: piLife, sentMessages } = makeFakePi();
+    const refreshCalls: Array<TroopStatusSnapshotLike | null> = [];
+    const coord = new TroopLifecycleCoordinator({
+      pi: piLife,
+      refreshWidget: (_ctx, snap) => refreshCalls.push(snap),
+    });
+
+    coord.setLandingState({
+      runId: "old-run",
+      status: "applied",
+      strategyUsed: "ff",
+    });
+    coord.beginNewRun("new-run");
+    assert.equal(coord.getLandingState(), null);
+
+    // Start handleTerminal with a deferred apply() and cancel via clearWarmState() mid-flight
+    let resolveApply!: (res: { ok: boolean; mode: "ff"; strategyUsed: "ff" }) => void;
+    const deferredSnap = makeSnapshot({
+      run: makeRun({ id: "run-inflight", status: "completed" }),
+      tasks: [makeTask({ id: "t0", status: "integrated" })],
+      activeWorkers: 0,
+    });
+    const { ctrl: deferredCtrl } = makeFakeController(deferredSnap);
+    deferredCtrl.apply = () =>
+      new Promise((resolve) => {
+        resolveApply = resolve;
+      });
+
+    const cLife = makeFakeCtx();
+    const terminalPromise = coord.handleTerminal(
+      deferredCtrl,
+      deferredSnap,
+      cLife.ctx,
+    );
+    const refreshCountBeforeStop = refreshCalls.length;
+    const msgCountBeforeStop = sentMessages.length;
+
+    // Simulate /troop stop while auto-apply is in flight
+    coord.clearWarmState();
+    resolveApply({ ok: true, mode: "ff", strategyUsed: "ff" });
+    const landingRes = await terminalPromise;
+
+    assert.equal(landingRes, undefined);
+    assert.equal(coord.getLandingState(), null);
+    assert.equal(refreshCalls.length, refreshCountBeforeStop);
+    assert.equal(sentMessages.length, msgCountBeforeStop);
   });
 });

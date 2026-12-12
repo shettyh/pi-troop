@@ -634,43 +634,58 @@ export function registerTroopOrchestratorHooksAndTools(
         }
 
         case "apply": {
-          const snap = ctrl.getSnapshot();
           const res: ApplyIntegrationResultLike =
             await applyAutoWithFallback(ctrl);
+          const freshSnap = ctrl.getSnapshot();
           if (!res.ok) {
             const err = res.error ?? "Failed to apply integration branch.";
-            host.recordLandingState({
-              runId: snap.run.id,
-              status: "failed",
-              error: err,
-              branchName: snap.run.integrationBranch,
-            });
+            const prevLanding = host.getLandingState();
+            const alreadyApplied =
+              prevLanding?.runId === freshSnap.run.id &&
+              prevLanding.status === "applied";
+            if (!alreadyApplied) {
+              host.recordLandingState({
+                runId: freshSnap.run.id,
+                status: "failed",
+                error: err,
+                branchName: freshSnap.run.integrationBranch,
+              });
+            }
+            host.refreshWidget(ctx, freshSnap);
             return textResult(err, { ok: false, action: "apply", result: res });
           }
 
           const strategy = resolveAppliedStrategy(res);
-          if (strategy === "ff" || strategy === "merge") {
-            let cleaned = false;
+          if (
+            strategy === "ff" ||
+            strategy === "merge" ||
+            strategy === "cherry-pick"
+          ) {
             try {
               await ctrl.clean({ deleteBranches: true });
-              cleaned = true;
             } catch {
               // Best-effort cleanup.
             }
-            if (cleaned) {
-              host.refreshWidget(ctx, null);
-            }
-            const preSha = res.preApplyHeadSha ?? snap.run.baseCommit;
+            const postSnap = ctrl.getSnapshot();
+            const preSha =
+              res.preApplyHeadSha ??
+              postSnap.run.preApplyHeadSha ??
+              postSnap.run.baseCommit;
             const headSha =
-              res.appliedHeadSha ?? res.headSha ?? snap.run.expectedIntegrationSha;
+              res.appliedHeadSha ??
+              res.headSha ??
+              postSnap.run.appliedHeadSha ??
+              postSnap.run.expectedIntegrationSha;
             host.recordLandingState({
-              runId: snap.run.id,
+              runId: postSnap.run.id,
               status: "applied",
               strategyUsed: strategy,
-              targetBranch: res.targetBranch ?? res.branchName,
+              targetBranch:
+                res.targetBranch ?? res.branchName ?? postSnap.run.targetBranch,
               preApplyHeadSha: preSha,
               appliedHeadSha: headSha,
             });
+            host.refreshWidget(ctx, postSnap);
             return textResult(
               `Applied swarm changes via ${strategy} (${shortSha(preSha)}..${shortSha(headSha)}). Use /troop undo to revert.`,
               { ok: true, action: "apply", strategy, result: res },
@@ -678,15 +693,16 @@ export function registerTroopOrchestratorHooksAndTools(
           }
 
           host.recordLandingState({
-            runId: snap.run.id,
+            runId: freshSnap.run.id,
             status: "fallback_branch",
             strategyUsed: strategy,
-            branchName: res.branchName ?? snap.run.integrationBranch,
+            branchName: res.branchName ?? freshSnap.run.integrationBranch,
             fallbackReason: res.fallbackReason,
             appliedHeadSha: res.appliedHeadSha ?? res.headSha,
           });
+          host.refreshWidget(ctx, freshSnap);
           return textResult(
-            `Saved swarm changes to branch ${res.branchName ?? snap.run.integrationBranch}${res.fallbackReason ? ` (${res.fallbackReason})` : ""}.`,
+            `Saved swarm changes to branch ${res.branchName ?? freshSnap.run.integrationBranch}${res.fallbackReason ? ` (${res.fallbackReason})` : ""}.`,
             { ok: true, action: "apply", strategy, result: res },
           );
         }
@@ -709,10 +725,11 @@ export function registerTroopOrchestratorHooksAndTools(
               { ok: false, action: "undo", result: res },
             );
           }
-          host.emitUndoMilestone(snap.run.id, res);
-          host.refreshWidget(ctx, null);
+          const freshSnap = ctrl.getSnapshot();
+          host.emitUndoMilestone(freshSnap.run.id, res);
+          host.refreshWidget(ctx, freshSnap);
           return textResult(
-            `Reverted swarm wave ${snap.run.id}${res.branchName ? ` on ${res.branchName}` : ""} (${shortSha(res.revertedFromSha)} -> ${shortSha(res.restoredHeadSha)}).`,
+            `Reverted swarm wave ${freshSnap.run.id}${res.branchName ? ` on ${res.branchName}` : ""} (${shortSha(res.revertedFromSha)} -> ${shortSha(res.restoredHeadSha)}).`,
             { ok: true, action: "undo", result: res },
           );
         }

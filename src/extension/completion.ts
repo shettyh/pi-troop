@@ -320,12 +320,14 @@ export class TroopLifecycleCoordinator {
   private handledPauseKey: string | null = null;
   private lastLanding: TroopLandingState | null = null;
   private warmSnapshot: TroopStatusSnapshotLike | null = null;
+  private generation = 0;
 
   constructor(host: LifecycleCoordinatorHost) {
     this.host = host;
   }
 
   reset(): void {
+    this.generation++;
     this.observedRunId = null;
     this.observedRunStatus = null;
     this.observedPendingProposals = 0;
@@ -340,6 +342,7 @@ export class TroopLifecycleCoordinator {
   }
 
   clearWarmState(): void {
+    this.generation++;
     this.observedRunId = null;
     this.observedRunStatus = null;
     this.observedPendingProposals = 0;
@@ -350,14 +353,13 @@ export class TroopLifecycleCoordinator {
   }
 
   beginNewRun(runId: string): void {
+    this.generation++;
     this.planEmittedRunIds.delete(runId);
     this.finalVerifyEmittedRunIds.delete(runId);
     this.handledTerminal.delete(`${runId}:completed`);
     this.handledTerminal.delete(`${runId}:failed`);
     this.handledPauseKey = null;
-    if (this.lastLanding?.runId === runId) {
-      this.lastLanding = null;
-    }
+    this.lastLanding = null;
   }
 
   getWarmSnapshot(): TroopStatusSnapshotLike | null {
@@ -668,8 +670,10 @@ export class TroopLifecycleCoordinator {
     ctx: ExtensionContext | null,
   ): Promise<void> {
     if (!ctx || !ctx.hasUI) return;
+    const gen = this.generation;
     try {
       const summary = await safeGetCompletionSummary(ctrl, snapshot);
+      if (this.generation !== gen) return;
       const counts = countTasks(snapshot);
       const details: TroopWakeupDetails = {
         runId: snapshot.run.id,
@@ -684,6 +688,7 @@ export class TroopLifecycleCoordinator {
       const content = buildWakeupContent(snapshot, summary);
       emitTroopWakeup(this.host.pi, ctx, content, details);
     } catch (err) {
+      if (this.generation !== gen) return;
       ctx.ui.notify(
         `pi-troop pause wakeup failed: ${formatError(err)}`,
         "warning",
@@ -722,10 +727,17 @@ export class TroopLifecycleCoordinator {
       );
     }
 
-    const work = this.runTerminalFlow(ctrl, snapshot, ctx, opts).finally(() => {
-      this.inFlightTerminal.delete(terminalKey);
-      this.handledTerminal.add(terminalKey);
-    });
+    const gen = this.generation;
+    const work = this.runTerminalFlow(ctrl, snapshot, ctx, gen, opts).finally(
+      () => {
+        if (this.inFlightTerminal.get(terminalKey) === work) {
+          this.inFlightTerminal.delete(terminalKey);
+        }
+        if (this.generation === gen) {
+          this.handledTerminal.add(terminalKey);
+        }
+      },
+    );
     this.inFlightTerminal.set(terminalKey, work);
     return work;
   }
@@ -734,11 +746,15 @@ export class TroopLifecycleCoordinator {
     ctrl: TroopControllerLike,
     snapshot: TroopStatusSnapshotLike,
     ctx: ExtensionContext | null,
+    gen: number,
     opts?: { autoApplyOverride?: boolean },
   ): Promise<TroopLandingState | undefined> {
     try {
-      return await this.runTerminalFlowInner(ctrl, snapshot, ctx, opts);
+      return await this.runTerminalFlowInner(ctrl, snapshot, ctx, gen, opts);
     } catch (err) {
+      if (this.generation !== gen) {
+        return undefined;
+      }
       ctx?.ui.notify(
         `pi-troop completion handling failed: ${formatError(err)}`,
         "warning",
@@ -751,8 +767,12 @@ export class TroopLifecycleCoordinator {
     ctrl: TroopControllerLike,
     snapshot: TroopStatusSnapshotLike,
     ctx: ExtensionContext | null,
+    gen: number,
     opts?: { autoApplyOverride?: boolean },
   ): Promise<TroopLandingState | undefined> {
+    if (this.generation !== gen) {
+      return undefined;
+    }
     this.warmSnapshot = snapshot;
     this.host.refreshWidget(ctx, snapshot);
     const counts = countTasks(snapshot);
@@ -771,6 +791,9 @@ export class TroopLifecycleCoordinator {
 
       if (ctx?.hasUI) {
         const summary = await safeGetCompletionSummary(ctrl, snapshot);
+        if (this.generation !== gen) {
+          return undefined;
+        }
         const details: TroopWakeupDetails = {
           runId: snapshot.run.id,
           goal: snapshot.run.goal,
@@ -799,21 +822,25 @@ export class TroopLifecycleCoordinator {
     let landing: TroopLandingState;
     if (shouldAutoApply) {
       const applyRes = await applyAutoWithFallback(ctrl);
+      if (this.generation !== gen) {
+        return undefined;
+      }
       const strategy = resolveAppliedStrategy(applyRes);
       const landedOnBranch =
-        applyRes.ok && (strategy === "ff" || strategy === "merge");
+        applyRes.ok &&
+        (strategy === "ff" ||
+          strategy === "merge" ||
+          strategy === "cherry-pick");
       const landedOnFallbackBranch = applyRes.ok && strategy === "branch";
 
       if (landedOnBranch) {
-        let cleaned = false;
         try {
           await ctrl.clean({ deleteBranches: true });
-          cleaned = true;
         } catch {
           // Best-effort cleanup after a clean landing.
         }
-        if (cleaned) {
-          this.host.refreshWidget(ctx, null);
+        if (this.generation !== gen) {
+          return undefined;
         }
 
         const preSha = applyRes.preApplyHeadSha ?? snapshot.run.baseCommit;
@@ -915,10 +942,18 @@ export class TroopLifecycleCoordinator {
       ctx?.ui.notify(formatStatusReport(snapshot), "info");
     }
 
+    if (this.generation !== gen) {
+      return undefined;
+    }
+
     this.lastLanding = landing;
+    this.host.refreshWidget(ctx, snapshot);
 
     if (ctx?.hasUI) {
       const summary = await safeGetCompletionSummary(ctrl, snapshot, landing);
+      if (this.generation !== gen) {
+        return undefined;
+      }
       const details: TroopWakeupDetails = {
         runId: snapshot.run.id,
         goal: snapshot.run.goal,
