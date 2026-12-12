@@ -1,4 +1,3 @@
-import { isPlainObject } from "../io.ts";
 import type {
   ContractAmendmentDraft,
   ScoutDraft,
@@ -117,209 +116,26 @@ function parseJsonSection(
   }
 }
 
-const REVIEW_SECTIONS: readonly MarkedSectionSpec<
-  "contracts" | "tasks" | "config"
->[] = [
-  {
-    key: "contracts",
-    startMarker: "<!-- pi-troop:contracts:start -->",
-    endMarker: "<!-- pi-troop:contracts:end -->",
-  },
-  {
-    key: "tasks",
-    startMarker: "<!-- pi-troop:tasks:json:start -->",
-    endMarker: "<!-- pi-troop:tasks:json:end -->",
-  },
-  {
-    key: "config",
-    startMarker: "<!-- pi-troop:config:json:start -->",
-    endMarker: "<!-- pi-troop:config:json:end -->",
-    optional: true,
-  },
-];
-
-const ALLOWED_EDITOR_CONFIG_KEYS = new Set([
-  "suggestedPerMergeVerifyCommands",
-  "suggestedFinalVerifyCommands",
-  "suggestedWorktreeSetupCommand",
-  "suggestedPreserveVerifyCachePaths",
-]);
-
-function parseStringArrayConfigField(
-  raw: unknown,
-  fieldName: string,
-): { ok: true; value: string[] } | { ok: false; error: string } {
-  if (!Array.isArray(raw)) {
-    return {
-      ok: false,
-      error: `Config field "${fieldName}" must be an array of non-empty strings`,
-    };
-  }
-  const out: string[] = [];
-  for (let i = 0; i < raw.length; i++) {
-    const item = raw[i];
-    if (typeof item !== "string" || item.trim().length === 0) {
-      return {
-        ok: false,
-        error: `Config field "${fieldName}[${i}]" must be a non-empty string`,
-      };
-    }
-    out.push(item.trim());
-  }
-  return { ok: true, value: out };
-}
-
-export function serializeContractReviewForEditor(draft: ScoutDraft): string {
-  const editableConfig = {
-    suggestedPerMergeVerifyCommands: draft.suggestedPerMergeVerifyCommands,
-    suggestedFinalVerifyCommands: draft.suggestedFinalVerifyCommands,
-    suggestedWorktreeSetupCommand: draft.suggestedWorktreeSetupCommand ?? null,
-    suggestedPreserveVerifyCachePaths:
-      draft.suggestedPreserveVerifyCachePaths ?? [],
-  };
-  return serializeMarkedSections([
-    {
-      startMarker: REVIEW_SECTIONS[0].startMarker,
-      endMarker: REVIEW_SECTIONS[0].endMarker,
-      body: draft.contractsMarkdown,
-    },
-    {
-      startMarker: REVIEW_SECTIONS[1].startMarker,
-      endMarker: REVIEW_SECTIONS[1].endMarker,
-      body: JSON.stringify(draft.tasks, null, 2),
-    },
-    {
-      startMarker: REVIEW_SECTIONS[2].startMarker,
-      endMarker: REVIEW_SECTIONS[2].endMarker,
-      body: JSON.stringify(editableConfig, null, 2),
-    },
-  ]);
-}
-
-export function parseContractReviewFromEditor(
+/**
+ * Applies a raw `contracts.md` edit (pure markdown from `$EDITOR`) to a scout
+ * draft. Task and verification changes go through conversational feedback
+ * (`[Revise with feedback]`) instead of a fragile composite JSON codec.
+ */
+export function parseEditedContractsMarkdown(
   text: string,
   baseDraft: ScoutDraft,
-): { ok: true; draft: ScoutDraft } | { ok: false; error: string } {
-  const extracted = extractMarkedSections(text, REVIEW_SECTIONS);
-  if (extracted.kind === "none") {
-    // If markers were removed or user edited raw contracts.md, update contractsMarkdown only
-    const trimmed = text.trim();
-    if (!trimmed) {
-      return { ok: false, error: "Edited contracts.md cannot be empty" };
-    }
-    return {
-      ok: true,
-      draft: {
-        ...baseDraft,
-        contractsMarkdown: trimmed,
-      },
-    };
+): { ok: true; draft: ScoutDraft; changed: boolean } | { ok: false; error: string } {
+  const normalized = text.replace(/\r\n/g, "\n").trim();
+  if (!normalized) {
+    return { ok: false, error: "Edited contracts.md cannot be empty" };
   }
-  if (extracted.kind === "error") {
-    return { ok: false, error: extracted.error };
-  }
-
-  const contractsMarkdown = extracted.sections.contracts ?? "";
-  if (!contractsMarkdown) {
-    return { ok: false, error: "contractsMarkdown section cannot be empty" };
-  }
-
-  const tasksParsed = parseJsonSection(extracted.sections.tasks ?? "", "tasks");
-  if (!tasksParsed.ok) return tasksParsed;
-  if (!Array.isArray(tasksParsed.value)) {
-    return { ok: false, error: "Tasks section must be a JSON array" };
-  }
-
-  let suggestedPerMergeVerifyCommands =
-    baseDraft.suggestedPerMergeVerifyCommands;
-  let suggestedFinalVerifyCommands = baseDraft.suggestedFinalVerifyCommands;
-  let suggestedWorktreeSetupCommand = baseDraft.suggestedWorktreeSetupCommand;
-  let suggestedPreserveVerifyCachePaths =
-    baseDraft.suggestedPreserveVerifyCachePaths;
-
-  if (extracted.sections.config !== undefined) {
-    const configParsed = parseJsonSection(extracted.sections.config, "config");
-    if (!configParsed.ok) return configParsed;
-    if (!isPlainObject(configParsed.value)) {
-      return { ok: false, error: "Config section must be a JSON object" };
-    }
-
-    const cfgObj = configParsed.value;
-    for (const key of Object.keys(cfgObj)) {
-      if (!ALLOWED_EDITOR_CONFIG_KEYS.has(key)) {
-        return {
-          ok: false,
-          error: `Unknown config field "${key}". Allowed fields: ${[...ALLOWED_EDITOR_CONFIG_KEYS].join(", ")}`,
-        };
-      }
-    }
-
-    if (
-      "suggestedPerMergeVerifyCommands" in cfgObj &&
-      cfgObj.suggestedPerMergeVerifyCommands !== undefined
-    ) {
-      const res = parseStringArrayConfigField(
-        cfgObj.suggestedPerMergeVerifyCommands,
-        "suggestedPerMergeVerifyCommands",
-      );
-      if (!res.ok) return res;
-      suggestedPerMergeVerifyCommands = res.value;
-    }
-
-    if (
-      "suggestedFinalVerifyCommands" in cfgObj &&
-      cfgObj.suggestedFinalVerifyCommands !== undefined
-    ) {
-      const res = parseStringArrayConfigField(
-        cfgObj.suggestedFinalVerifyCommands,
-        "suggestedFinalVerifyCommands",
-      );
-      if (!res.ok) return res;
-      suggestedFinalVerifyCommands = res.value;
-    }
-
-    if ("suggestedWorktreeSetupCommand" in cfgObj) {
-      const raw = cfgObj.suggestedWorktreeSetupCommand;
-      if (raw === null || raw === undefined) {
-        suggestedWorktreeSetupCommand = undefined;
-      } else if (typeof raw === "string") {
-        const trimmed = raw.trim();
-        suggestedWorktreeSetupCommand = trimmed.length > 0 ? trimmed : undefined;
-      } else {
-        return {
-          ok: false,
-          error:
-            'Config field "suggestedWorktreeSetupCommand" must be a string or null',
-        };
-      }
-    }
-
-    if ("suggestedPreserveVerifyCachePaths" in cfgObj) {
-      const raw = cfgObj.suggestedPreserveVerifyCachePaths;
-      if (raw === null || raw === undefined) {
-        suggestedPreserveVerifyCachePaths = undefined;
-      } else {
-        const res = parseStringArrayConfigField(
-          raw,
-          "suggestedPreserveVerifyCachePaths",
-        );
-        if (!res.ok) return res;
-        suggestedPreserveVerifyCachePaths = res.value;
-      }
-    }
-  }
-
+  const changed = normalized !== baseDraft.contractsMarkdown.trim();
   return {
     ok: true,
-    draft: {
-      ...baseDraft,
-      contractsMarkdown,
-      tasks: tasksParsed.value as ScoutTaskDraft[],
-      suggestedPerMergeVerifyCommands,
-      suggestedFinalVerifyCommands,
-      suggestedWorktreeSetupCommand,
-      suggestedPreserveVerifyCachePaths,
-    },
+    changed,
+    draft: changed
+      ? { ...baseDraft, contractsMarkdown: normalized }
+      : baseDraft,
   };
 }
 

@@ -8,9 +8,14 @@ import {
   DEFAULT_RUN_CONFIG,
   MAX_SUBAGENT_TIMEOUT_MS,
 } from "../src/config.ts";
+import type { RunConfig } from "../src/types.ts";
 import {
   CONFIGURABLE_KEYS,
+  applyProfileDefaults,
   computeProjectCommandsFingerprint,
+  detectSuggestedFinalVerifyCommands,
+  isProjectOnlyKey,
+  profilePlansByDefault,
   isProjectCommandsTrusted,
   loadEffectiveConfig,
   loadGlobalConfig,
@@ -87,7 +92,6 @@ describe("user-config paths & atomic load/save", () => {
     const savedGlobalPath = saveGlobalConfig(
       {
         maxConcurrency: 6,
-        workerExecutionMode: "rpc_detached",
         roleModels: {
           "troop-worker": { model: "anthropic/claude-sonnet-4", thinking: "medium" },
         },
@@ -98,9 +102,13 @@ describe("user-config paths & atomic load/save", () => {
       savedGlobalPath,
       path.join(homeDir, ".pi", "agent", "troop.json"),
     );
+    // Role thinking is persisted inline on the model spec (provider/model:thinking).
+    const rawGlobal = JSON.parse(fs.readFileSync(savedGlobalPath, "utf8"));
+    assert.deepEqual(rawGlobal.roleModels, {
+      "troop-worker": { model: "anthropic/claude-sonnet-4:medium" },
+    });
     assert.deepEqual(loadGlobalConfig(opts), {
       maxConcurrency: 6,
-      workerExecutionMode: "rpc_detached",
       roleModels: {
         "troop-worker": { model: "anthropic/claude-sonnet-4", thinking: "medium" },
       },
@@ -175,7 +183,6 @@ describe("loadEffectiveConfig precedence, deep-merge, additive protectedPaths, a
       {
         maxConcurrency: 6,
         maxBudgetUsd: 12.5,
-        workerExecutionMode: "rpc_detached",
         roleModels: {
           "troop-scout": { model: "anthropic/claude-opus-4", thinking: "high" },
           "troop-worker": { model: "anthropic/claude-sonnet-4", thinking: "medium" },
@@ -198,9 +205,11 @@ describe("loadEffectiveConfig precedence, deep-merge, additive protectedPaths, a
 
     assert.equal(effective.config.maxConcurrency, 2);
     assert.equal(effective.config.maxBudgetUsd, 12.5);
-    assert.equal(effective.config.workerExecutionMode, "rpc_detached");
+    assert.equal(effective.config.workerExecutionMode, "delegation");
     assert.equal(effective.config.proposalPolicy, "auto_admit");
     assert.equal(effective.config.maxTotalSpawns, DEFAULT_RUN_CONFIG.maxTotalSpawns);
+    assert.equal(effective.profile, "balanced");
+    assert.equal(effective.config.profile, "balanced");
 
     assert.deepEqual(effective.config.roleModels, {
       "troop-scout": { model: "anthropic/claude-opus-4", thinking: "high" },
@@ -210,15 +219,15 @@ describe("loadEffectiveConfig precedence, deep-merge, additive protectedPaths, a
 
     assert.equal(effective.sources.maxConcurrency, "project");
     assert.equal(effective.sources.maxBudgetUsd, "global");
-    assert.equal(effective.sources.workerExecutionMode, "global");
     assert.equal(effective.sources.proposalPolicy, "project");
-    assert.equal(effective.sources.maxTotalSpawns, "default");
+    assert.equal(effective.sources.requireFreshVerifier, "profile");
+    assert.equal(effective.sources.profile, "default");
     assert.equal(effective.sources["scout.model"], "global");
-    assert.equal(effective.sources["scout.thinking"], "global");
-    assert.equal(effective.sources["worker.model"], "global");
-    assert.equal(effective.sources["worker.thinking"], "project");
+    assert.equal(effective.sources["worker.model"], "project");
     assert.equal(effective.sources["verifier.model"], "project");
-    assert.equal(effective.sources["verifier.thinking"], "default");
+    assert.deepEqual(effective.deprecationWarnings, [
+      `project config (${resolveProjectConfigPath(repoRoot)}): "roleModels.troop-worker.thinking" without a model is deprecated; still honored, but prefer "model": "provider/model:high" or the profile default thinking`,
+    ]);
   });
 
   it("merges protectedPaths additively with DEFAULT_PROTECTED_PATHS so .git/** and .pi/** can never be unprotected", () => {
@@ -438,27 +447,23 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
   });
 
   it("sets and unsets all supported CONFIGURABLE_KEYS with validation", () => {
-    assert.equal(CONFIGURABLE_KEYS.length, 25);
+    assert.equal(CONFIGURABLE_KEYS.length, 20);
 
     let cfg: PersistedTroopConfig = {};
+    cfg = setPersistedConfigKey(cfg, "profile", "thorough");
     cfg = setPersistedConfigKey(cfg, "scout.model", "anthropic/claude-opus-4:high");
-    cfg = setPersistedConfigKey(cfg, "worker.model", "anthropic/claude-sonnet-4");
-    cfg = setPersistedConfigKey(cfg, "worker.thinking", "medium");
-    cfg = setPersistedConfigKey(cfg, "verifier.model", "openai/gpt-5");
-    cfg = setPersistedConfigKey(cfg, "verifier.thinking", "max");
-    cfg = setPersistedConfigKey(cfg, "workerExecutionMode", "rpc_detached");
+    cfg = setPersistedConfigKey(cfg, "worker.model", "anthropic/claude-sonnet-4:medium");
+    cfg = setPersistedConfigKey(cfg, "verifier.model", "openai/gpt-5:max");
     cfg = setPersistedConfigKey(cfg, "proposalPolicy", "auto_admit");
     cfg = setPersistedConfigKey(cfg, "maxConcurrency", "6");
     cfg = setPersistedConfigKey(cfg, "maxBudgetUsd", "15.5");
     cfg = setPersistedConfigKey(cfg, "scoutToolBudget", "25/40");
     cfg = setPersistedConfigKey(cfg, "verifierToolBudget", "20");
-    cfg = setPersistedConfigKey(cfg, "maxTotalSpawns", "40");
     cfg = setPersistedConfigKey(cfg, "requireFreshVerifier", "false");
     cfg = setPersistedConfigKey(cfg, "autoApply", "false");
+    cfg = setPersistedConfigKey(cfg, "maxAutoRemediations", "0");
+    cfg = setPersistedConfigKey(cfg, "maxAutoAmendments", "3");
     cfg = setPersistedConfigKey(cfg, "subagentTimeoutMs", "900000");
-    cfg = setPersistedConfigKey(cfg, "stallTimeoutMs", "120000");
-    cfg = setPersistedConfigKey(cfg, "maxProposedTasksPerRun", "10");
-    cfg = setPersistedConfigKey(cfg, "maxProposalDepth", "3");
     cfg = setPersistedConfigKey(cfg, "worktreeNodeModulesMode", "cow_clone");
     cfg = setPersistedConfigKey(cfg, "worktreeSetupCommand", "npm ci --offline");
     cfg = setPersistedConfigKey(
@@ -479,24 +484,22 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
     );
 
     assert.deepEqual(cfg, {
+      profile: "thorough",
       roleModels: {
         "troop-scout": { model: "anthropic/claude-opus-4", thinking: "high" },
         "troop-worker": { model: "anthropic/claude-sonnet-4", thinking: "medium" },
         "troop-verifier": { model: "openai/gpt-5", thinking: "max" },
       },
-      workerExecutionMode: "rpc_detached",
       proposalPolicy: "auto_admit",
       maxConcurrency: 6,
       maxBudgetUsd: 15.5,
       scoutToolBudget: { soft: 25, hard: 40 },
       verifierToolBudget: { hard: 20 },
-      maxTotalSpawns: 40,
       requireFreshVerifier: false,
       autoApply: false,
+      maxAutoRemediations: 0,
+      maxAutoAmendments: 3,
       subagentTimeoutMs: 900_000,
-      stallTimeoutMs: 120_000,
-      maxProposedTasksPerRun: 10,
-      maxProposalDepth: 3,
       worktreeNodeModulesMode: "cow_clone",
       worktreeSetupCommand: "npm ci --offline",
       perMergeVerifyCommands: ["npm run typecheck", "npm test"],
@@ -505,21 +508,22 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
       preserveVerifyCachePaths: [".turbo", ".cache"],
     });
 
-    // Clear role fields via inherit and unset
+    // A model spec without ":thinking" replaces the role override (profile thinking applies)
+    cfg = setPersistedConfigKey(cfg, "worker.model", "anthropic/claude-haiku-4");
+    assert.deepEqual(cfg.roleModels?.["troop-worker"], {
+      model: "anthropic/claude-haiku-4",
+    });
+    // Clear role overrides via inherit and unset
     cfg = setPersistedConfigKey(cfg, "scout.model", "inherit");
-    assert.deepEqual(cfg.roleModels?.["troop-scout"], { thinking: "high" });
-    cfg = unsetPersistedConfigKey(cfg, "scout.thinking");
     assert.equal(cfg.roleModels?.["troop-scout"], undefined);
+    cfg = unsetPersistedConfigKey(cfg, "verifier.model");
+    assert.equal(cfg.roleModels?.["troop-verifier"], undefined);
 
     // Explicit unlimited ("none"/"unlimited") persists null; unset deletes key
     cfg = setPersistedConfigKey(cfg, "maxBudgetUsd", "none");
     assert.equal(cfg.maxBudgetUsd, null);
     cfg = setPersistedConfigKey(cfg, "maxBudgetUsd", "UNLIMITED");
     assert.equal(cfg.maxBudgetUsd, null);
-    cfg = setPersistedConfigKey(cfg, "maxTotalSpawns", "none");
-    assert.equal(cfg.maxTotalSpawns, null);
-    cfg = setPersistedConfigKey(cfg, "maxTotalSpawns", "UNLIMITED");
-    assert.equal(cfg.maxTotalSpawns, null);
     cfg = setPersistedConfigKey(cfg, "subagentTimeoutMs", "1");
     assert.equal(cfg.subagentTimeoutMs, 1);
     cfg = setPersistedConfigKey(
@@ -535,11 +539,11 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
     assert.deepEqual(validatePersistedConfig(cfg, { scope: "global" }), cfg);
 
     cfg = unsetPersistedConfigKey(cfg, "maxBudgetUsd");
-    cfg = unsetPersistedConfigKey(cfg, "maxTotalSpawns");
     cfg = unsetPersistedConfigKey(cfg, "subagentTimeoutMs");
+    cfg = unsetPersistedConfigKey(cfg, "profile");
     assert.equal("maxBudgetUsd" in cfg, false);
-    assert.equal("maxTotalSpawns" in cfg, false);
     assert.equal("subagentTimeoutMs" in cfg, false);
+    assert.equal("profile" in cfg, false);
 
     // Tool budgets: JSON syntax, explicit unlimited ("none"/"unlimited"), and unset
     cfg = setPersistedConfigKey(cfg, "scoutToolBudget", '{"soft": 10, "hard": 30}');
@@ -563,9 +567,8 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
       () => validatePersistedConfig({ maxConcurrency: null }, { scope: "global" }),
       /maxConcurrency/,
     );
-    assert.throws(() => setPersistedConfigKey(cfg, "maxTotalSpawns", "0"), /integer/);
-    assert.throws(() => setPersistedConfigKey(cfg, "maxTotalSpawns", "-2"), /integer/);
-    assert.throws(() => setPersistedConfigKey(cfg, "maxTotalSpawns", "3.5"), /integer/);
+    assert.throws(() => setPersistedConfigKey(cfg, "maxAutoRemediations", "-1"), /integer/);
+    assert.throws(() => setPersistedConfigKey(cfg, "profile", "turbo"), /Invalid profile/);
     assert.throws(() => setPersistedConfigKey(cfg, "subagentTimeoutMs", "0"), /between 1 and 2147483647/);
     assert.throws(() => setPersistedConfigKey(cfg, "subagentTimeoutMs", "-1"), /between 1 and 2147483647/);
     assert.throws(() => setPersistedConfigKey(cfg, "subagentTimeoutMs", "1.5"), /between 1 and 2147483647/);
@@ -607,9 +610,25 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
         ),
       /Unknown field "extra"/,
     );
-    assert.throws(() => setPersistedConfigKey(cfg, "worker.thinking", "insane"), /thinking level/);
-    assert.throws(() => setPersistedConfigKey(cfg, "workerExecutionMode", "bogus"), /workerExecutionMode/);
     assert.throws(() => setPersistedConfigKey(cfg, "requireFreshVerifier", "maybe"), /boolean/);
+
+    // Retired keys fail with an actionable replacement hint
+    assert.throws(
+      () => setPersistedConfigKey(cfg, "worker.thinking", "high"),
+      /was retired: use inline thinking on the model.*worker\.model "provider\/model:high"/,
+    );
+    assert.throws(
+      () => setPersistedConfigKey(cfg, "workerExecutionMode", "rpc_detached"),
+      /was retired: the worker execution mode is auto-selected/,
+    );
+    assert.throws(
+      () => setPersistedConfigKey(cfg, "maxTotalSpawns", "40"),
+      /was retired: the spawn ceiling is derived automatically/,
+    );
+    for (const key of ["stallTimeoutMs", "maxProposedTasksPerRun", "maxProposalDepth", "scout.thinking", "verifier.thinking"]) {
+      assert.throws(() => setPersistedConfigKey(cfg, key, "1"), /was retired/);
+      assert.throws(() => unsetPersistedConfigKey(cfg, key), /was retired/);
+    }
 
     // Validate round-trip
     assert.deepEqual(validatePersistedConfig(cfg, { scope: "global" }), cfg);
@@ -678,14 +697,14 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
     assert.deepEqual(cliCleared.verifierToolBudget, { soft: 10, hard: 18 });
   });
 
-  it("defaults maxTotalSpawns and maxBudgetUsd to unlimited and supports project null overrides, unset inheritance, and CLI clearing", () => {
+  it("defaults maxBudgetUsd and subagentTimeoutMs to unlimited and supports project null overrides, unset inheritance, and CLI clearing", () => {
     const tmp = makeTempDir();
     const homeDir = path.join(tmp, "home");
     const repoRoot = path.join(tmp, "repo");
     fs.mkdirSync(repoRoot, { recursive: true });
     const opts = { homeDir, env: {} };
 
-    // 1. Default: all three unlimited (undefined, omitted)
+    // 1. Default: unlimited (undefined, omitted)
     const defEff = loadEffectiveConfig(repoRoot, opts);
     assert.equal(defEff.config.maxTotalSpawns, undefined);
     assert.equal(defEff.config.maxBudgetUsd, undefined);
@@ -693,80 +712,63 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
     assert.equal("maxTotalSpawns" in defEff.config, false);
     assert.equal("maxBudgetUsd" in defEff.config, false);
     assert.equal("subagentTimeoutMs" in defEff.config, false);
-    assert.equal(defEff.sources.maxTotalSpawns, "default");
     assert.equal(defEff.sources.maxBudgetUsd, "default");
     assert.equal(defEff.sources.subagentTimeoutMs, "default");
 
     // 2. Global configured caps apply cleanly
     saveGlobalConfig(
       {
-        maxTotalSpawns: 32,
         maxBudgetUsd: 10,
         subagentTimeoutMs: 600_000,
       },
       opts,
     );
     const globEff = loadEffectiveConfig(repoRoot, opts);
-    assert.equal(globEff.config.maxTotalSpawns, 32);
     assert.equal(globEff.config.maxBudgetUsd, 10);
     assert.equal(globEff.config.subagentTimeoutMs, 600_000);
-    assert.equal(globEff.sources.maxTotalSpawns, "global");
     assert.equal(globEff.sources.maxBudgetUsd, "global");
     assert.equal(globEff.sources.subagentTimeoutMs, "global");
 
     // 3. Project can override global caps back to unlimited (persisted as null via "none"/"unlimited")
     let projCfg: PersistedTroopConfig = {};
-    projCfg = setPersistedConfigKey(projCfg, "maxTotalSpawns", "none");
     projCfg = setPersistedConfigKey(projCfg, "maxBudgetUsd", "unlimited");
     projCfg = setPersistedConfigKey(projCfg, "subagentTimeoutMs", "none");
-    assert.equal(projCfg.maxTotalSpawns, null);
     assert.equal(projCfg.maxBudgetUsd, null);
     assert.equal(projCfg.subagentTimeoutMs, null);
     saveProjectConfig(repoRoot, projCfg);
 
     const projEff = loadEffectiveConfig(repoRoot, opts);
-    assert.equal(projEff.config.maxTotalSpawns, undefined);
     assert.equal(projEff.config.maxBudgetUsd, undefined);
     assert.equal(projEff.config.subagentTimeoutMs, undefined);
-    assert.equal("maxTotalSpawns" in projEff.config, false);
     assert.equal("maxBudgetUsd" in projEff.config, false);
     assert.equal("subagentTimeoutMs" in projEff.config, false);
-    assert.equal("maxTotalSpawns" in projEff.overrides, false);
     assert.equal("maxBudgetUsd" in projEff.overrides, false);
     assert.equal("subagentTimeoutMs" in projEff.overrides, false);
-    assert.equal(projEff.sources.maxTotalSpawns, "project");
     assert.equal(projEff.sources.maxBudgetUsd, "project");
     assert.equal(projEff.sources.subagentTimeoutMs, "project");
 
     // 4. Unsetting project keys restores global inheritance
-    projCfg = unsetPersistedConfigKey(projCfg, "maxTotalSpawns");
     projCfg = unsetPersistedConfigKey(projCfg, "maxBudgetUsd");
     projCfg = unsetPersistedConfigKey(projCfg, "subagentTimeoutMs");
     saveProjectConfig(repoRoot, projCfg);
     const inheritedEff = loadEffectiveConfig(repoRoot, opts);
-    assert.equal(inheritedEff.config.maxTotalSpawns, 32);
     assert.equal(inheritedEff.config.maxBudgetUsd, 10);
     assert.equal(inheritedEff.config.subagentTimeoutMs, 600_000);
-    assert.equal(inheritedEff.sources.maxTotalSpawns, "global");
     assert.equal(inheritedEff.sources.maxBudgetUsd, "global");
     assert.equal(inheritedEff.sources.subagentTimeoutMs, "global");
 
     // 5. CLI override can clear configured caps back to unlimited via explicit undefined or null
     const cliCleared = mergeConfigOverrides(inheritedEff.overrides, {
-      maxTotalSpawns: undefined,
       maxBudgetUsd: undefined,
       subagentTimeoutMs: undefined,
     });
-    assert.equal("maxTotalSpawns" in cliCleared, false);
     assert.equal("maxBudgetUsd" in cliCleared, false);
     assert.equal("subagentTimeoutMs" in cliCleared, false);
 
     const cliClearedNull = mergeConfigOverrides(inheritedEff.overrides, {
-      maxTotalSpawns: null as unknown as undefined,
       maxBudgetUsd: null as unknown as undefined,
       subagentTimeoutMs: null as unknown as undefined,
     });
-    assert.equal("maxTotalSpawns" in cliClearedNull, false);
     assert.equal("maxBudgetUsd" in cliClearedNull, false);
     assert.equal("subagentTimeoutMs" in cliClearedNull, false);
   });
@@ -793,5 +795,250 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
 
     const cfgGlob = setPersistedConfigKey({}, "protectedPaths", "[a-z]*.ts, secrets/**");
     assert.deepEqual(cfgGlob.protectedPaths, ["[a-z]*.ts", "secrets/**"]);
+  });
+});
+
+describe("RFC-0003 Phase B: profiles, deprecated keys, trust flag & verify detection", () => {
+  it("loads legacy configs with retired keys without throwing, ignores them, and reports deprecation warnings", () => {
+    const tmp = makeTempDir();
+    const homeDir = path.join(tmp, "home");
+    const repoRoot = path.join(tmp, "repo");
+    fs.mkdirSync(repoRoot, { recursive: true });
+    const opts = { homeDir, env: {} };
+
+    const gPath = resolveGlobalConfigPath(opts);
+    fs.mkdirSync(path.dirname(gPath), { recursive: true });
+    fs.writeFileSync(
+      gPath,
+      JSON.stringify({
+        workerExecutionMode: "rpc_detached",
+        maxTotalSpawns: 64,
+        stallTimeoutMs: 60_000,
+        maxConcurrency: 5,
+        roleModels: {
+          "troop-worker": { model: "anthropic/claude-sonnet-4", thinking: "high" },
+          "troop-scout": { thinking: "low" },
+        },
+      }),
+      "utf8",
+    );
+    const pPath = resolveProjectConfigPath(repoRoot);
+    fs.mkdirSync(path.dirname(pPath), { recursive: true });
+    fs.writeFileSync(
+      pPath,
+      JSON.stringify({ maxProposedTasksPerRun: 3, maxProposalDepth: 1 }),
+      "utf8",
+    );
+
+    // Plain loaders never throw on retired keys and drop them.
+    assert.deepEqual(loadGlobalConfig(opts), {
+      maxConcurrency: 5,
+      roleModels: {
+        "troop-worker": { model: "anthropic/claude-sonnet-4", thinking: "high" },
+        "troop-scout": { thinking: "low" },
+      },
+    });
+    assert.deepEqual(loadProjectConfig(repoRoot), {});
+
+    const eff = loadEffectiveConfig(repoRoot, opts);
+    assert.equal(eff.config.maxConcurrency, 5);
+    assert.equal(eff.config.workerExecutionMode, "delegation");
+    assert.equal(eff.config.maxTotalSpawns, undefined);
+    assert.equal(eff.config.stallTimeoutMs, DEFAULT_RUN_CONFIG.stallTimeoutMs);
+    assert.equal(eff.config.maxProposedTasksPerRun, 8);
+    assert.equal(eff.config.maxProposalDepth, 2);
+    // Legacy roleModels.<role>.thinking is migrated (preserved in memory).
+    assert.deepEqual(eff.config.roleModels, {
+      "troop-scout": { thinking: "low" },
+      "troop-worker": { model: "anthropic/claude-sonnet-4", thinking: "high" },
+    });
+    assert.equal(eff.sources["worker.model"], "global");
+
+    const joined = eff.deprecationWarnings.join("\n");
+    assert.equal(eff.deprecationWarnings.length, 7);
+    assert.match(joined, /"workerExecutionMode" is deprecated and ignored: the worker execution mode is auto-selected/);
+    assert.match(joined, /"maxTotalSpawns" is deprecated and ignored/);
+    assert.match(joined, /"stallTimeoutMs" is deprecated and ignored/);
+    assert.match(joined, /project config .*"maxProposedTasksPerRun" is deprecated and ignored/);
+    assert.match(joined, /project config .*"maxProposalDepth" is deprecated and ignored/);
+    assert.match(
+      joined,
+      /"roleModels\.troop-worker\.thinking" is deprecated; migrated onto the model spec as "anthropic\/claude-sonnet-4:high"/,
+    );
+    assert.match(joined, /"roleModels\.troop-scout\.thinking" without a model is deprecated; still honored/);
+
+    // Any save rewrites the file in the migrated shape: retired keys dropped,
+    // thinking folded onto the model spec.
+    saveGlobalConfig(setPersistedConfigKey(loadGlobalConfig(opts), "maxConcurrency", "4"), opts);
+    const raw = JSON.parse(fs.readFileSync(gPath, "utf8"));
+    assert.deepEqual(raw, {
+      maxConcurrency: 4,
+      roleModels: {
+        "troop-scout": { thinking: "low" },
+        "troop-worker": { model: "anthropic/claude-sonnet-4:high" },
+      },
+    });
+    const afterSave = loadEffectiveConfig(repoRoot, opts);
+    assert.deepEqual(
+      afterSave.deprecationWarnings.filter((w) => w.includes("global config")),
+      [
+        `global config (${gPath}): "roleModels.troop-scout.thinking" without a model is deprecated; still honored, but prefer "model": "provider/model:low" or the profile default thinking`,
+      ],
+    );
+  });
+
+  it("expands the default balanced profile and lets explicit JSON keys override profile defaults", () => {
+    const tmp = makeTempDir();
+    const homeDir = path.join(tmp, "home");
+    const repoRoot = path.join(tmp, "repo");
+    fs.mkdirSync(repoRoot, { recursive: true });
+    const opts = { homeDir, env: {} };
+
+    const def = loadEffectiveConfig(repoRoot, opts);
+    assert.equal(def.profile, "balanced");
+    assert.equal(def.overrides.profile, "balanced");
+    assert.equal(def.sources.profile, "default");
+    assert.equal(def.config.proposalPolicy, "auto_admit");
+    assert.equal(def.config.requireFreshVerifier, true);
+    assert.equal(def.config.maxAutoRemediations, 2);
+    assert.equal(def.sources.proposalPolicy, "profile");
+    assert.equal(def.sources.maxAutoRemediations, "profile");
+
+    saveGlobalConfig({ profile: "fast" }, opts);
+    saveProjectConfig(repoRoot, { profile: "thorough", requireFreshVerifier: false });
+    const eff = loadEffectiveConfig(repoRoot, opts);
+    assert.equal(eff.profile, "thorough");
+    assert.equal(eff.sources.profile, "project");
+    assert.equal(eff.config.proposalPolicy, "human_gate");
+    assert.equal(eff.sources.proposalPolicy, "profile");
+    // Explicit Tier-2 key wins over the profile default without switching profile.
+    assert.equal(eff.config.requireFreshVerifier, false);
+    assert.equal(eff.sources.requireFreshVerifier, "project");
+    assert.equal(profilePlansByDefault(eff.profile), true);
+    assert.equal(profilePlansByDefault("balanced"), false);
+    assert.equal(profilePlansByDefault(undefined), false);
+  });
+
+  it("applyProfileDefaults fills profile thinking/policies only where nothing explicit was set (CLI --profile beats config profile)", () => {
+    const base: Partial<RunConfig> = {
+      profile: "balanced",
+      requireFreshVerifier: true,
+      roleModels: {
+        "troop-scout": { model: "anthropic/claude-opus-4", thinking: "xhigh" },
+        "troop-worker": { model: "anthropic/claude-sonnet-4" },
+      },
+    };
+    // CLI: --profile fast --verifier-model openai/gpt-5
+    const merged = mergeConfigOverrides(base, {
+      profile: "fast",
+      roleModels: { "troop-verifier": { model: "openai/gpt-5" } },
+    });
+    const expanded = applyProfileDefaults(merged);
+    assert.equal(expanded.profile, "fast");
+    // Explicit config key survives the fast profile's requireFreshVerifier=false.
+    assert.equal(expanded.requireFreshVerifier, true);
+    assert.equal(expanded.proposalPolicy, "auto_admit");
+    assert.equal(expanded.maxAutoRemediations, 1);
+    assert.equal(expanded.maxAutoAmendments, 1);
+    assert.deepEqual(expanded.roleModels, {
+      "troop-scout": { model: "anthropic/claude-opus-4", thinking: "xhigh" },
+      "troop-worker": { model: "anthropic/claude-sonnet-4", thinking: "low" },
+      "troop-verifier": { model: "openai/gpt-5", thinking: "low" },
+    });
+
+    // CLI explicit overrides beat profile defaults too.
+    const explicit = applyProfileDefaults({
+      profile: "thorough",
+      proposalPolicy: "auto_admit",
+      maxAutoRemediations: 0,
+    });
+    assert.equal(explicit.proposalPolicy, "auto_admit");
+    assert.equal(explicit.maxAutoRemediations, 0);
+    assert.equal(explicit.requireFreshVerifier, true);
+    assert.equal(explicit.roleModels?.["troop-worker"]?.thinking, "high");
+
+    // No profile -> balanced
+    assert.equal(applyProfileDefaults({}).profile, "balanced");
+    assert.equal(applyProfileDefaults({}).roleModels?.["troop-scout"]?.thinking, "medium");
+  });
+
+  it("honors untrusted project shell commands only for the current load when trustProjectCommands is passed", () => {
+    const tmp = makeTempDir();
+    const homeDir = path.join(tmp, "home");
+    const repoRoot = path.join(tmp, "repo");
+    fs.mkdirSync(repoRoot, { recursive: true });
+    const opts = { homeDir, env: {} };
+    saveProjectConfig(repoRoot, {
+      finalVerifyCommands: ["npm test"],
+      worktreeSetupCommand: "npm ci --offline",
+    });
+
+    const untrusted = loadEffectiveConfig(repoRoot, opts);
+    assert.ok(untrusted.untrustedProjectShellCommands);
+    assert.deepEqual(untrusted.config.finalVerifyCommands, []);
+
+    const flagged = loadEffectiveConfig(repoRoot, opts, { trustProjectCommands: true });
+    assert.equal(flagged.untrustedProjectShellCommands, undefined);
+    assert.equal(flagged.projectCommandsTrustedViaFlag, true);
+    assert.deepEqual(flagged.config.finalVerifyCommands, ["npm test"]);
+    assert.equal(flagged.config.worktreeSetupCommand, "npm ci --offline");
+    assert.equal(flagged.sources.finalVerifyCommands, "project");
+
+    // Trust is NOT persisted by the flag.
+    assert.equal(loadGlobalConfig(opts).trustedProjectCommands, undefined);
+    assert.ok(loadEffectiveConfig(repoRoot, opts).untrustedProjectShellCommands);
+  });
+
+  it("detects suggested finalVerifyCommands from package.json, Cargo.toml, pyproject.toml, and Makefile", () => {
+    const tmp = makeTempDir();
+    const node = path.join(tmp, "node");
+    fs.mkdirSync(node, { recursive: true });
+    fs.writeFileSync(
+      path.join(node, "package.json"),
+      JSON.stringify({ scripts: { typecheck: "tsc --noEmit", test: "node --test", build: "x" } }),
+    );
+    assert.deepEqual(detectSuggestedFinalVerifyCommands(node), [
+      "npm run typecheck",
+      "npm test",
+    ]);
+    fs.writeFileSync(path.join(node, "pnpm-lock.yaml"), "");
+    assert.deepEqual(detectSuggestedFinalVerifyCommands(node), [
+      "pnpm run typecheck",
+      "pnpm test",
+    ]);
+
+    const placeholder = path.join(tmp, "placeholder");
+    fs.mkdirSync(placeholder);
+    fs.writeFileSync(
+      path.join(placeholder, "package.json"),
+      JSON.stringify({ scripts: { test: 'echo "Error: no test specified" && exit 1' } }),
+    );
+    assert.deepEqual(detectSuggestedFinalVerifyCommands(placeholder), []);
+
+    const rust = path.join(tmp, "rust");
+    fs.mkdirSync(rust);
+    fs.writeFileSync(path.join(rust, "Cargo.toml"), "[package]\nname='x'\n");
+    assert.deepEqual(detectSuggestedFinalVerifyCommands(rust), ["cargo test"]);
+
+    const py = path.join(tmp, "py");
+    fs.mkdirSync(py);
+    fs.writeFileSync(path.join(py, "pyproject.toml"), "[tool.pytest.ini_options]\n");
+    assert.deepEqual(detectSuggestedFinalVerifyCommands(py), ["python -m pytest"]);
+
+    const make = path.join(tmp, "make");
+    fs.mkdirSync(make);
+    fs.writeFileSync(path.join(make, "Makefile"), "build:\n\tcc x.c\ntest:\n\t./t\n");
+    assert.deepEqual(detectSuggestedFinalVerifyCommands(make), ["make test"]);
+
+    assert.deepEqual(detectSuggestedFinalVerifyCommands(path.join(tmp, "missing")), []);
+  });
+
+  it("marks project-only keys for the wizard scope guard", () => {
+    for (const key of ["finalVerifyCommands", "perMergeVerifyCommands", "worktreeSetupCommand", "protectedPaths"]) {
+      assert.equal(isProjectOnlyKey(key), true, key);
+    }
+    for (const key of ["profile", "maxBudgetUsd", "scout.model", "autoApply"]) {
+      assert.equal(isProjectOnlyKey(key), false, key);
+    }
   });
 });

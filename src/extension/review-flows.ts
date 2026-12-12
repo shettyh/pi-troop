@@ -5,9 +5,8 @@ import {
   formatContractReviewSummary,
   formatStatusReport,
   parseAmendmentFromEditor,
-  parseContractReviewFromEditor,
+  parseEditedContractsMarkdown,
   serializeAmendmentForEditor,
-  serializeContractReviewForEditor,
 } from "../cli-format.ts";
 import type { ApproveProposalOptions } from "../controller.ts";
 import { computeUnifiedDiff } from "../diff-util.ts";
@@ -84,6 +83,59 @@ async function handleRunExecutionAfterApprove(
     });
 }
 
+export const CONTRACT_REVIEW_ACTIONS = Object.freeze({
+  approve: "Approve & run",
+  view: "View full contracts.md",
+  edit: "Edit contracts.md in $EDITOR",
+  revise: "Revise with feedback",
+  singleAgent: "Run single-agent instead (abort swarm)",
+  proceedSwarm: "Proceed with swarm (review contracts)",
+  abort: "Abort",
+  keepPaused: "Keep draft paused",
+  abortDraft: "Abort draft",
+} as const);
+
+const LEFT_IN_REVIEW_MESSAGE =
+  "Left run paused in contract_review. Run bare /troop to resume the review (headless: /troop approve or /troop abort).";
+
+async function exitToSingleAgent(
+  ctx: ExtensionCommandContext,
+  ctrl: TroopControllerLike,
+  hooks: ExtensionFlowHooks,
+): Promise<void> {
+  const goal = ctrl.getSnapshot().run.goal;
+  await ctrl.abort();
+  hooks.clearController(ctx);
+  ctx.ui.notify(
+    `Swarm aborted (single-agent path selected). Ask Pi directly in chat to do it:\n  ${goal}`,
+    "info",
+  );
+}
+
+/**
+ * Esc (or cancel) during contract review must never silently strand the run:
+ * ask whether to keep the draft paused for later or abort it.
+ * Returns true when the review loop should exit.
+ */
+async function confirmLeaveContractReview(
+  ctx: ExtensionCommandContext,
+  ctrl: TroopControllerLike,
+  hooks: ExtensionFlowHooks,
+): Promise<boolean> {
+  const choice = await ctx.ui.select("Leave contract review?", [
+    CONTRACT_REVIEW_ACTIONS.keepPaused,
+    CONTRACT_REVIEW_ACTIONS.abortDraft,
+  ]);
+  if (choice === CONTRACT_REVIEW_ACTIONS.abortDraft) {
+    await ctrl.abort();
+    hooks.clearController(ctx);
+    ctx.ui.notify("Swarm draft aborted from contract review.", "info");
+    return true;
+  }
+  ctx.ui.notify(LEFT_IN_REVIEW_MESSAGE, "info");
+  return true;
+}
+
 export async function runContractReviewGate(
   ctx: ExtensionCommandContext,
   ctrl: TroopControllerLike,
@@ -100,7 +152,7 @@ export async function runContractReviewGate(
     } catch (err) {
       hooks.refreshWidget(ctx, ctrl.getSnapshot());
       ctx.ui.notify(
-        `Contract freeze failed: ${formatError(err)}. Run /troop review to inspect/edit the draft, or /troop abort.`,
+        `Contract freeze failed: ${formatError(err)}. Run bare /troop to review/edit the draft, or /troop abort.`,
         "error",
       );
       return;
@@ -112,44 +164,49 @@ export async function runContractReviewGate(
 
   if (!ctx.hasUI) {
     ctx.ui.notify(
-      "Run is in contract_review (non-interactive session). Run /troop approve to freeze and start, /troop abort to cancel, or /troop review interactively.",
+      "Run is in contract_review (non-interactive session). Run /troop approve to freeze and start, or /troop abort to cancel.",
       "info",
     );
     return;
   }
 
-  if (!draft.swarmRecommendation.recommended) {
+  const notRecommended = !draft.swarmRecommendation.recommended;
+  if (notRecommended) {
     const recChoice = await ctx.ui.select(
       `Swarm not recommended: ${draft.swarmRecommendation.rationale}`,
       [
-        "Single-agent exit (abort swarm)",
-        "Override & proceed to contract review",
+        CONTRACT_REVIEW_ACTIONS.singleAgent,
+        CONTRACT_REVIEW_ACTIONS.proceedSwarm,
+        CONTRACT_REVIEW_ACTIONS.abort,
       ],
     );
     if (recChoice === undefined) {
-      ctx.ui.notify(
-        "Left run in contract_review. Run /troop review, /troop approve, or /troop abort when ready.",
-        "info",
-      );
+      await confirmLeaveContractReview(ctx, ctrl, hooks);
       return;
     }
-    if (recChoice !== "Override & proceed to contract review") {
+    if (recChoice === CONTRACT_REVIEW_ACTIONS.singleAgent) {
+      await exitToSingleAgent(ctx, ctrl, hooks);
+      return;
+    }
+    if (recChoice === CONTRACT_REVIEW_ACTIONS.abort) {
       await ctrl.abort();
       hooks.clearController(ctx);
-      ctx.ui.notify("Swarm aborted (single-agent exit selected).", "info");
+      ctx.ui.notify("Swarm aborted from contract review.", "info");
       return;
     }
   }
 
   while (true) {
     const choice = await ctx.ui.select("pi-troop Contract Review", [
-      "Approve & start swarm",
-      "Edit contracts.md",
-      "Re-scout with feedback",
-      "Abort",
+      CONTRACT_REVIEW_ACTIONS.approve,
+      CONTRACT_REVIEW_ACTIONS.view,
+      CONTRACT_REVIEW_ACTIONS.edit,
+      CONTRACT_REVIEW_ACTIONS.revise,
+      ...(notRecommended ? [CONTRACT_REVIEW_ACTIONS.singleAgent] : []),
+      CONTRACT_REVIEW_ACTIONS.abort,
     ]);
 
-    if (choice === "Approve & start swarm") {
+    if (choice === CONTRACT_REVIEW_ACTIONS.approve) {
       try {
         await ctrl.approveAndFreeze(draft);
       } catch (err) {
@@ -172,19 +229,29 @@ export async function runContractReviewGate(
       return;
     }
 
-    if (choice === "Edit contracts.md") {
+    if (choice === CONTRACT_REVIEW_ACTIONS.view) {
+      ctx.ui.notify(
+        `contracts.md (full):\n\n${draft.contractsMarkdown.trimEnd()}`,
+        "info",
+      );
+      continue;
+    }
+
+    if (choice === CONTRACT_REVIEW_ACTIONS.edit) {
       const edited = await ctx.ui.editor(
-        "Edit contracts.md, tasks & config",
-        serializeContractReviewForEditor(draft),
+        "Edit contracts.md",
+        draft.contractsMarkdown,
       );
       if (edited !== undefined) {
-        const parsed = parseContractReviewFromEditor(edited, draft);
+        const parsed = parseEditedContractsMarkdown(edited, draft);
         if (!parsed.ok) {
           ctx.ui.notify(parsed.error, "error");
+        } else if (!parsed.changed) {
+          ctx.ui.notify("contracts.md unchanged.", "info");
         } else {
           draft = parsed.draft;
           ctx.ui.notify(
-            `Updated contract draft.\n\n${formatContractReviewSummary(draft)}`,
+            `Updated contracts.md.\n\n${formatContractReviewSummary(draft)}`,
             "info",
           );
         }
@@ -192,10 +259,10 @@ export async function runContractReviewGate(
       continue;
     }
 
-    if (choice === "Re-scout with feedback") {
+    if (choice === CONTRACT_REVIEW_ACTIONS.revise) {
       const feedback = await ctx.ui.input(
-        "Re-scout feedback",
-        "Describe what should change in contracts.md or tasks",
+        "Revise with feedback",
+        "Describe what should change in contracts.md, tasks, or verification",
       );
       if (feedback && feedback.trim().length > 0) {
         ctx.ui.notify("Re-scouting with feedback...", "info");
@@ -205,17 +272,20 @@ export async function runContractReviewGate(
       continue;
     }
 
-    if (choice === "Abort") {
+    if (choice === CONTRACT_REVIEW_ACTIONS.singleAgent) {
+      await exitToSingleAgent(ctx, ctrl, hooks);
+      return;
+    }
+
+    if (choice === CONTRACT_REVIEW_ACTIONS.abort) {
       await ctrl.abort();
       hooks.clearController(ctx);
       ctx.ui.notify("Swarm aborted from contract review.", "info");
       return;
     }
 
-    ctx.ui.notify(
-      "Left run in contract_review. Run /troop review, /troop approve, or /troop abort when ready.",
-      "info",
-    );
+    // Esc / cancel: never silently strand the draft.
+    await confirmLeaveContractReview(ctx, ctrl, hooks);
     return;
   }
 }
@@ -270,7 +340,7 @@ export async function runProposalsInteractiveLoop(
         snap.run.pauseReason === "proposal_review"
       ) {
         ctx.ui.notify(
-          "All pending proposals resolved. Run /troop resume to continue.",
+          "All pending proposals resolved.",
           "info",
         );
       }
@@ -421,7 +491,7 @@ export async function runContractAmendmentGate(
   if (cmd.manual) {
     if (!ctx.hasUI) {
       ctx.ui.notify(
-        "Manual contract amendment (/troop amend --manual) requires an interactive session with an editor.",
+        "Manual contract amendment requires an interactive session with an editor.",
         "warning",
       );
       return;
@@ -460,7 +530,7 @@ export async function runContractAmendmentGate(
 
   if (!ctx.hasUI) {
     ctx.ui.notify(
-      "Contract amendment drafted (non-interactive session). Run /troop amend interactively to review and apply.",
+      "Contract amendment drafted (non-interactive session). Run bare /troop interactively to review and apply it.",
       "info",
     );
     return;

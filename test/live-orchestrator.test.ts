@@ -599,10 +599,10 @@ describe("Live Pi Orchestrator UX & Controller-Level Completion", () => {
 
     createPiTroopExtension(deps)(rich.pi);
 
-    // 1. Start via `/troop "<goal>" --plan` and approve in review gate (does NOT block on waitUntilSettled)
+    // 1. Start via `/troop "<goal>" --plan` and approve in review gate (returns immediately without blocking)
     const ui = makeFakeCtx({
       hasUI: true,
-      selects: ["Approve & start swarm"],
+      selects: ["Approve & run"],
     });
     await rich.commands
       .get("troop")!
@@ -1213,7 +1213,8 @@ describe("Live Pi Orchestrator UX & Controller-Level Completion", () => {
     assert.match(formatHelpText(), /\/troop undo/);
     assert.match(formatHelpText(), /\/troop stop/);
     assert.match(formatHelpText(), /\/troop help --all/);
-    assert.match(formatHelpText({ all: true }), /\/troop proposals/);
+    assert.match(formatHelpText({ all: true }), /\/troop approve/);
+    assert.match(formatHelpText({ all: true }), /Removed:.*proposals/);
 
     // 2. Parser additions
     assert.deepEqual(parseTroopCommand("undo"), { kind: "undo" });
@@ -1224,14 +1225,14 @@ describe("Live Pi Orchestrator UX & Controller-Level Completion", () => {
     assert.equal(parseTroopCommand("stop --bogus").kind, "error");
     assert.deepEqual(parseTroopCommand("help --all"), { kind: "help", all: true });
     assert.deepEqual(
-      parseTroopCommand('"Build API" --plan --concurrency=4 --max-budget=12.5 --max-spawns=30'),
+      parseTroopCommand('"Build API" --plan --concurrency=4 --max-budget=12.5 --profile=thorough'),
       {
         kind: "plan",
         goal: "Build API",
         configOverrides: {
           maxConcurrency: 4,
           maxBudgetUsd: 12.5,
-          maxTotalSpawns: 30,
+          profile: "thorough",
         },
       },
     );
@@ -1404,10 +1405,10 @@ describe("Live Pi Orchestrator UX & Controller-Level Completion", () => {
         hasUI: true,
         cwd: repoRoot,
         selects: [
-          "Models & Thinking",
-          "Worker: anthropic/claude-sonnet-4 (thinking: medium)",
+          "Model: scout=inherit, worker=anthropic/claude-sonnet-4:medium, verifier=inherit",
+          "[Customize scout / worker / verifier roles]",
+          "worker: anthropic/claude-sonnet-4:medium",
           "Custom model string...",
-          "Keep current (medium)",
           "Back",
           "Done",
         ],
@@ -1419,32 +1420,30 @@ describe("Live Pi Orchestrator UX & Controller-Level Completion", () => {
         { model: "anthropic/claude-sonnet-4", thinking: "medium" },
       );
 
-      // Bug (b): Picking a new model then canceling thinking picker MUST STILL SAVE the new model!
-      const ctxCancelThinking = makeFakeCtx({
+      // Bug (b): Picking a new model saves immediately (no separate thinking picker to cancel)
+      const ctxPickModel = makeFakeCtx({
         hasUI: true,
         cwd: repoRoot,
         availableModels: [{ provider: "openai", id: "gpt-5" }],
         selects: [
-          "Models & Thinking",
-          "Worker: anthropic/claude-sonnet-4 (thinking: medium)",
+          "Model: scout=inherit, worker=anthropic/claude-sonnet-4:medium, verifier=inherit",
+          "[Customize scout / worker / verifier roles]",
+          "worker: anthropic/claude-sonnet-4:medium",
           "openai/gpt-5",
-          undefined, // Escape / cancel on thinking picker
           "Back",
           "Done",
         ],
       });
       await rich.commands
         .get("troop")!
-        .handler("configure", ctxCancelThinking.ctx);
+        .handler("configure", ctxPickModel.ctx);
       assert.deepEqual(
         loadGlobalConfig(userConfigOpts).roleModels?.["troop-worker"],
-        { model: "openai/gpt-5", thinking: "medium" },
+        { model: "openai/gpt-5" },
       );
       assert.ok(
-        ctxCancelThinking.notifications.some((n) =>
-          /Saved worker model settings.*thinking level unchanged/.test(
-            n.message,
-          ),
+        ctxPickModel.notifications.some((n) =>
+          /Updated worker model = openai\/gpt-5/.test(n.message),
         ),
       );
     } finally {

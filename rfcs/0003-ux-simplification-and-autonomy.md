@@ -26,7 +26,7 @@ Table of Contents:
 
 <!-- TOC end -->
 
-Status: Accepted (Live Orchestrator UX & Surface Slimming Implemented; Phase B Bounded Autonomy In Progress)
+Status: Accepted (Live Orchestrator UX & Surface Slimming Implemented; Phase B Option A CLI/Config Cleanup Implemented; Phase B Bounded Autonomy In Progress)
 
 Authors:
 
@@ -52,7 +52,7 @@ Using `pi-troop` today often feels like babysitting a CI/DAG state machine rathe
 
 ## Goals
 
-- Shrink the documented, autocompleted, and `/troop help` surface from **23 named subcommands** to a slim daily command set (`/troop "<goal>"`, bare `/troop` contextual hub, `/troop stop`, `/troop undo`, `/troop configure`, `status`, `diff`, `help`), while preserving backwards compatibility for all legacy commands via hidden compatibility aliases (`/troop help --all`).
+- Shrink the documented, autocompleted, and `/troop help` surface from **23 named subcommands** to a slim daily command set (`/troop "<goal>"`, bare `/troop` contextual hub, `/troop stop`, `/troop undo`, `/troop configure`, `status`, `diff`, `help`), keeping only headless/scripting aliases (`plan`, `run`, `approve`, `apply`, `pause`, `resume`, `abort`, `clean`) behind `/troop help --all` and deleting manual DAG-surgery verbs outright (Option A, see [Updates](#updates)).
 - Replace the 22-key interactive configuration wizard with a **2-tier config model**: 6 strictly scoped Tier-1 choices (`profile` + 5 essentials) in `/troop configure`, Tier-2 JSON-only escape hatches for repo invariants, and complete deletion of leaked engine knobs (`workerExecutionMode`, `*.thinking`, `maxTotalSpawns`, `stallTimeoutMs`, proposal depth/count heuristics).
 - Deliver **durable mid-run scrollback milestones** (`pi.appendEntry("pi-troop-milestone", ...)` + `pi.registerEntryRenderer(...)`) replacing duplicate toast spam, plus **reactive interactive completion/pause summaries** (`pi.sendMessage({ customType: "pi-troop-wakeup", ... }, { triggerTurn: true })`) while keeping headless (`!ctx.hasUI`) runs strictly free of LLM wakeups.
 - Establish a strict **4 Human-Checkpoints Contract** so `pi-troop` interrupts the user *only* for high-leverage or irreversible decisions, while resolving the 9 non-operator/non-budget `PauseReason`s and worker stalls autonomously under deterministic SQLite, Git, economic, and security guardrails.
@@ -65,7 +65,7 @@ Using `pi-troop` today often feels like babysitting a CI/DAG state machine rathe
 - **Raw token-by-token worker stdout streaming or animated TUI tickers:** Live raw stdout mirroring from parallel worker subagents into the main chat remains out of scope (it would saturate both the TUI and LLM context). *Note:* High-signal **durable mid-run scrollback milestones** (`pi-troop-milestone`) and **reactive completion/pause summaries** (`pi-troop-wakeup`) have been promoted out of Non-Goals and are implemented as core UX.
 - **Replacing RFC-0001's core safety invariants:** Single-writer SQLite WAL ownership, strict `ownedPaths`/`protectedPaths` enforcement, fail-closed verification, and user-checkout isolation remain unchanged.
 - **OS-level sandboxing or automatic `git push`:** Remains out of scope (unchanged from RFC-0001).
-- **Breaking headless / CI scripts on day one:** Legacy subcommands remain functional as hidden compatibility aliases (`/troop help --all`) during the deprecation window rather than being hard-deleted immediately.
+- **Breaking headless / CI lifecycle scripts:** Scripting verbs (`plan`, `run`, `approve`, `apply`, `pause`, `resume`, `abort`, `clean`) remain functional as headless aliases (`/troop help --all`). *(Superseded in part by Option A: manual DAG-surgery verbs were deleted rather than hidden; see [Updates](#updates).)*
 
 ## Design
 
@@ -78,15 +78,15 @@ Daily interactive usage reduces to **default goal execution**, a **contextual ba
 | Primary Entry | Purpose & Primary Flags | Absorbs / Replaces |
 | --- | --- | --- |
 | `/troop "<goal>"` | Start a swarm. Primary flags: `--plan` (gate on contract review, then await & auto-apply), `--no-apply`, `--max-budget <usd>`, `--concurrency <n>`, `--yes` (plus `--flag=value` syntax and advanced role/profile overrides). | `run` (hidden alias), `plan` (hidden alias for `--plan`) |
-| `/troop` *(bare)* | **Contextual TUI Hub** (via `ctx.ui.select` when `ctx.hasUI` and a run exists; prints compact primary help when idle or `!ctx.hasUI`). Routes directly to Status, Diff, Apply/Undo, Pause/Resume, Stop, Configure, or Help. | `review`, `pause`, `resume`, `retry`, `skip`, `diagnose`, `proposals`, `amend` |
-| `/troop status` | Run progress, task states with inline 1-line failure reasons, and budget usage. | `inspect`, `logs` (hidden aliases; also available via `troop_inspect`) |
+| `/troop` *(bare)* | **Contextual TUI Hub** (via `ctx.ui.select` when `ctx.hasUI` and a run exists; prints compact primary help when idle or `!ctx.hasUI`). Routes directly to Status, Diff, Apply/Undo, Pause/Resume, Stop, Configure, or Help. | `review`, `pause`, `resume`, `retry`, `skip`, `diagnose`, `proposals`, `amend` (deleted verbs; `pause`/`resume` kept as headless aliases) |
+| `/troop status [taskId] [--logs [limit]]` | Run progress, task states with inline 1-line failure reasons, and budget usage; per-task drill-down and audit logs. | `inspect`, `logs` (deleted; also available via `troop_inspect`) |
 | `/troop diff [taskId]` | Unified integration-branch or single-task diff. | *(kept)* |
 | `/troop undo` | Safe 1-step rollback of the last applied run. Refuses unless on `run.targetBranch`, `HEAD === appliedHeadSha`, and `ctx.cwd` is clean; otherwise prints exact manual `git revert` guidance. | New reversibility net making default `autoApply` safe |
-| `/troop stop` | Zero-LLM kill switch: aborts the active run immediately without prompting; `--force` also cleans up temporary worktrees and branches. Aliases: `exit`, `abort`. | `abort` (alias), `exit` (alias), `pause --stop-active` |
+| `/troop stop` | Zero-LLM kill switch: aborts the active run immediately without prompting; `--force` also cleans up temporary worktrees and branches. Alias: `exit`. | `exit` (alias), `fail` (deleted); `abort` stays a headless alias |
 | `/troop configure` | Interactive defaults wizard (with fixed model-edit & empty-Enter behavior) plus `show` / `set` / `unset` / `reset` CLI sub-actions for scripting. | *(kept; upgraded)* |
-| `/troop help` | Compact primary command card. Pass `/troop help --all` to display all hidden compatibility aliases (including `apply`, `plan`, `run`, `pause`, `resume`, `steer`, `proposals`, `amend`, `diagnose`, `clean`, etc.). | *(slimmed default output)* |
+| `/troop help` | Compact primary command card. Pass `/troop help --all` to also display headless/scripting aliases (`plan`, `run`, `approve`, `apply`, `pause`, `resume`, `abort`, `clean`). | *(slimmed default output)* |
 
-Tab completion (`TROOP_SUBCOMMAND_SPECS` / `getArgumentCompletions`) returns only the slimmed primary subcommands (`status`, `diff`, `undo`, `stop`, `configure`, `help`), while all legacy subcommands (including `/troop apply [ff|merge|cherry-pick|branch]`) remain fully functional as hidden compatibility aliases and are documented under `/troop help --all`. Automated controller-level smart landing (`apply("auto")`) handles normal landing without requiring manual `/troop apply` calls.
+Tab completion (`TROOP_SUBCOMMAND_SPECS` / `getArgumentCompletions`) returns only the slimmed primary subcommands (`status`, `diff`, `undo`, `stop`, `configure`, `help`). Headless/scripting aliases (including `/troop apply [auto|ff|merge|cherry-pick|branch]`) remain functional and are documented under `/troop help --all`; deleted verbs return a parse error with a hint to the replacement. Automated controller-level smart landing (`apply("auto")`) handles normal landing without requiring manual `/troop apply` calls.
 
 #### Contextual Bare `/troop` Hub Behavior
 
@@ -110,31 +110,31 @@ Tab completion (`TROOP_SUBCOMMAND_SPECS` / `getArgumentCompletions`) returns onl
 | # | Existing Command (`src/cli/parse.ts`) | Disposition | Target Behavior / Replacement |
 | --- | --- | --- | --- |
 | 0 | `/troop "<goal>"` | **Keep Primary** | Default entry; accepts `--plan`, `--no-apply`, `--profile`, `--max-budget`, `--concurrency`, `--yes`. |
-| 1 | `plan` | **Hidden Compatibility Alias** | Maps to `/troop "<goal>" --plan` (and fixes the silent `autoApply` drop). |
-| 2 | `run` | **Hidden Compatibility Alias** | Maps to `/troop "<goal>"` (redundant once `--plan` and `--yes` live on default entry). |
-| 3 | `review` | **Hidden Compatibility Alias** | Folded into bare `/troop` when `status === "contract_review"`. |
-| 4 | `approve` | **Hidden Compatibility Alias** | Headless escape hatch; primary headless flow is `/troop "<goal>" --yes`. |
+| 1 | `plan` | **Headless Alias** | Maps to `/troop "<goal>" --plan` (and fixes the silent `autoApply` drop). |
+| 2 | `run` | **Headless Alias** | Maps to `/troop "<goal>"` (redundant once `--plan` and `--yes` live on default entry). |
+| 3 | `review` | **Removed (Folded)** | Folded into bare `/troop` when `status === "contract_review"`; headless uses `approve` / `abort`. Parse error with hint. |
+| 4 | `approve` | **Headless Alias** | Headless escape hatch; primary headless flow is `/troop "<goal>" --yes`. |
 | 5 | `configure` | **Keep Primary** | Slimmed to Tier-1 wizard (6 choices); `show`/`set`/`unset`/`reset` preserved for CLI/JSON. |
 | 6 | `status` | **Keep Primary** | Interactive drill-down in TUI; accepts `[taskId]` and `--logs [n]`. |
-| 7 | `inspect` | **Hidden Compatibility Alias** | Maps to `/troop status <taskId>`. |
-| 8 | `logs` | **Hidden Compatibility Alias** | Maps to `/troop status --logs [limit]`. |
+| 7 | `inspect` | **Removed (Folded)** | Folded into `/troop status <taskId>`. Parse error with hint. |
+| 8 | `logs` | **Removed (Folded)** | Folded into `/troop status --logs [limit]`. Parse error with hint. |
 | 9 | `diff` | **Keep Primary** | Unified or per-task diff; scrollable overlay in TUI. |
-| 10 | `apply` | **Hidden Compatibility Alias** | Automatic controller-level smart landing handles normal runs; `/troop apply [auto\|ff\|merge\|cherry-pick\|branch]` stays available for manual/scripted landing and via bare `/troop` hub / `troop_control`. |
-| 11 | `pause` | **Hidden Compatibility Alias** | Interactive users use bare `/troop` hub or ask Pi (`troop_control`). |
-| 12 | `resume` | **Hidden Compatibility Alias** | Interactive users use bare `/troop`; fixed to re-attach completion & `autoApply`. |
-| 13 | `retry` | **Hidden Compatibility Alias** | Automated on first pass (Phase B); interactive recovery via bare `/troop` or RFC-0002 text. |
-| 14 | `skip` | **Hidden Compatibility Alias** | Interactive recovery via bare `/troop` or RFC-0002 plain text. |
-| 15 | `add-task` | **Remove** | Manual JSON-like DAG node authoring replaced by bounded auto-remediation and follow-up goals. |
-| 16 | `diagnose` | **Hidden Compatibility Alias** | Automated on first pass (Phase B); surfaced inline on escalated failures. |
-| 17 | `proposals` | **Hidden Compatibility Alias** | `auto_admit` default eliminates routine pausing; conflicts surfaced inline via bare `/troop`. |
-| 18 | `amend` | **Hidden Compatibility Alias** | Additive gaps auto-amended (Phase B); breaking amendments surfaced inline via bare `/troop`. |
-| 19 | `steer` | **Hidden Compatibility Alias** | Upgraded with `delegation` cancel-with-note + retry fallback; primary interactive UX is plain-English steering via `troop_steer`. |
-| 20 | `fail` | **Remove** | Internal SQLite terminal status distinction (`failed` vs `aborted`); use `/troop stop`. |
-| 21 | `abort` | **Hidden Compatibility Alias** | Canonical alias of `/troop stop --force` (unambiguous kill switch in scripts). |
-| 22 | `clean` | **Hidden Compatibility Alias** | Runs automatically after `apply` + background GC of stale terminal runs; kept as housekeeping fallback. |
-| 23 | `help` | **Keep (Convention)** | Prints compact primary command card (~15 lines); `/troop help --all` prints hidden aliases. |
+| 10 | `apply` | **Headless Alias** | Automatic controller-level smart landing handles normal runs; `/troop apply [auto\|ff\|merge\|cherry-pick\|branch]` stays available for manual/scripted landing and via bare `/troop` hub / `troop_control`. |
+| 11 | `pause` | **Headless Alias** | Interactive users use bare `/troop` hub or ask Pi (`troop_control`). |
+| 12 | `resume` | **Headless Alias** | Interactive users use bare `/troop`; fixed to re-attach completion & `autoApply`. Keeps `--max-spawns` only as a `spawn_ceiling` recovery hatch. |
+| 13 | `retry` | **Removed** | Automated on first pass (Phase B); interactive recovery via bare `/troop` hub or asking Pi (`troop_steer`). Parse error with hint. |
+| 14 | `skip` | **Removed** | Interactive recovery via bare `/troop` hub or asking Pi (`troop_control`). Parse error with hint. |
+| 15 | `add-task` | **Removed** | Manual JSON-like DAG node authoring replaced by bounded auto-remediation and follow-up goals. Parse error with hint. |
+| 16 | `diagnose` | **Removed** | Automated on first pass (Phase B); surfaced inline on escalated failures via bare `/troop` hub. Parse error with hint. |
+| 17 | `proposals` | **Removed** | `auto_admit` default eliminates routine pausing; conflicts surfaced inline via bare `/troop` hub or Pi (`troop_control`). Parse error with hint. |
+| 18 | `amend` | **Removed** | Additive gaps auto-amended (Phase B); breaking amendments surfaced inline via bare `/troop` hub. Parse error with hint. |
+| 19 | `steer` | **Removed** | Plain-English steering via Pi chat (`troop_steer`, with `delegation` cancel-with-note + retry fallback). Parse error with hint. |
+| 20 | `fail` | **Removed** | Internal SQLite terminal status distinction (`failed` vs `aborted`); use `/troop stop`. Parse error with hint. |
+| 21 | `abort` | **Headless Alias** | Scripted abort of the active run (interactive users use `/troop stop`). |
+| 22 | `clean` | **Headless Alias** | Runs automatically after `apply` + background GC of stale terminal runs; kept as housekeeping fallback. |
+| 23 | `help` | **Keep (Convention)** | Prints compact primary command card (~15 lines); `/troop help --all` also prints headless aliases. |
 
-*Backwards-compatibility & headless policy:* Hidden compatibility aliases continue parsing and executing identically during the deprecation window, emitting at most a single non-blocking `info` hint pointing to the primary command. They never appear in `/troop help` (without `--all`), Tab autocomplete, or the `README.md` Quick Start.
+*Headless policy (Option A):* Headless aliases (`plan`, `run`, `approve`, `apply`, `pause`, `resume`, `abort`, `clean`) parse and execute unchanged but never appear in `/troop help` (without `--all`), Tab autocomplete, or the `README.md` Quick Start. **Removed** verbs fail at parse time with an actionable hint naming the replacement.
 
 ---
 
@@ -162,8 +162,9 @@ Explicitly setting a Tier-2 key in JSON or passing a CLI flag overrides the prof
 | Default role thinking (when `model` has no `:thinking` suffix) | `low` | `medium` | `high` |
 | `requireFreshVerifier` | `false` *(deterministic checks only)* | `true` | `true` |
 | `proposalPolicy` | `auto_admit` | `auto_admit` | `human_gate` |
-| Default pre-execution plan gate (`--plan`) | `false` | `false` | `true` |
+| Default pre-execution plan gate (`planByDefault`, interactive only) | `false` | `false` | `true` |
 | `maxAutoRemediations` | `1` | `2` | `2` |
+| `maxAutoAmendments` | `1` | `1` | `1` |
 | RFC-0002 `direct_edit` fresh verifier | Skipped when deterministic verify passes | Enabled | Enabled |
 
 #### Tier 2: JSON-Only Advanced Escape Hatches
@@ -183,7 +184,7 @@ Removed from `CONFIGURABLE_KEYS` (`src/user-config.ts:170-193`), `/troop configu
 | --- | --- |
 | `workerExecutionMode` / `--worker-mode` | Auto-selected by runner capability: use `rpc_detached` automatically when `pi-subagents` `ping.capabilities` advertises `suppressNotify`, else `delegation` (with transparent cancel-with-note + retry fallback if steering is invoked). |
 | `scout.thinking`, `worker.thinking`, `verifier.thinking` / `--*-thinking` | Inline `provider/model:thinking` syntax (already supported by `parseModelThinkingSpec` in `src/user-config.ts`) or `profile` default. |
-| `maxTotalSpawns` / `--max-spawns` | Dynamically derived internal loop-breaker: `Math.max(32, initialTasks.length * 5)`. Economic protection uses `maxBudgetUsd`. |
+| `maxTotalSpawns` / `--max-spawns` (goal commands; `resume --max-spawns` kept as `spawn_ceiling` recovery hatch) | Dynamically derived internal loop-breaker: `Math.max(32, initialTasks.length * 5)`. Economic protection uses `maxBudgetUsd`. |
 | `stallTimeoutMs` | Fixed 2-stage watchdog heuristic (5m soft nudge, 10m hard single-worker recycle). |
 | `maxProposedTasksPerRun`, `maxProposalDepth` | Fixed internal engine safety bounds (`8` and `2`). |
 | RFC-0002 `maxWavesPerSession`, `directEditSkipVerifier` | Internal session cap (`10`) and `profile`-derived behavior respectively. |
@@ -198,7 +199,7 @@ Removed from `CONFIGURABLE_KEYS` (`src/user-config.ts:170-193`), `/troop configu
 
 1. **Plan / Contract Gate (Opt-in via `--plan` or `thorough` profile):**
    - Presents goal, decomposed task list, touched file globs, auto-detected worktree/verify commands, and a **readable preview of `contracts.md`** (with `[View full contracts.md]` scrollable `ctx.ui.custom` overlay, `[Edit contracts.md in $EDITOR]` on pure markdown without fragile HTML-comment JSON codecs, `[Revise with feedback]` plain-text re-scout, `[Approve & run]`, and `[Abort]`).
-   - If `swarmRecommendation.recommended === false`, offers `[Run single-agent fast path]` alongside `[Proceed with swarm]` and `[Abort]` rather than a dead-end abort.
+   - If `swarmRecommendation.recommended === false`, additionally offers `[Run single-agent instead]` rather than a dead-end abort. Esc prompts `[Keep draft paused | Abort draft]`.
    - Approving always proceeds through execution, verification, and `autoApply` identically to `/troop "<goal>"`.
 2. **Untrusted Repository Shell Commands (Security boundary, once per repo/SHA-256 fingerprint):**
    - Preserves the existing RCE boundary for `.pi/troop.json` shell commands (`perMergeVerifyCommands`, `finalVerifyCommands`, `worktreeSetupCommand`) and any worktree install command requiring lifecycle scripts.
@@ -296,7 +297,7 @@ Rather than bolting modal `pi.on("input")` trapping onto the command surface, [R
    - `troop_inspect` (`status` | `task` | `diff` | `logs` | `contracts`), `troop_steer` (`steer_task` | `retry_task` | `followup`), and `troop_control` (`pause` | `resume` | `skip_task` | `approve_proposal` | `reject_proposal` | `apply` | `undo` | `stop`) let users inspect, steer workers in plain English (live RPC steer in `rpc_detached`, or graceful cancel-with-note + retry fallback in `delegation`), resolve RFC-0003's 4 human checkpoints (*"raise budget to $15 and continue"*, *"skip docs"*), undo applied changes, or kick off follow-up waves without memorizing slash commands.
    - Strictly skipped when `PI_SUBAGENT_CHILD === "1"` so worker subagents never see parent orchestrator tools or hooks, and strictly constrained never to bypass `protectedPaths` or untrusted repo shell command trust gates.
 3. **Zero-LLM deterministic escape hatches remain primary commands:**
-   - `/troop stop [--force]` (aliases `exit`, `abort`), `/troop undo`, and bare `/troop` (contextual TUI hub) work instantaneously with zero LLM round-trips.
+   - `/troop stop [--force]` (alias `exit`), `/troop undo`, and bare `/troop` (contextual TUI hub) work instantaneously with zero LLM round-trips.
 4. **Headless safety:**
    - `!ctx.hasUI` runs remain strictly non-interactive, never trigger `pi-troop-wakeup` LLM turns, and terminate cleanly after controller-level auto-apply.
 
@@ -344,9 +345,9 @@ pi-troop features and components that this RFC interacts with.
 
 ### Pi Extension & UX
 
-- [x] Commands (`/troop ...`) & LLM tools (slimmed primary subcommands + bare `/troop` contextual hub + hidden compatibility aliases via `/troop help --all`; 3 parent-session orchestrator tools `troop_inspect`, `troop_steer`, `troop_control` + `before_agent_start` context injection)
+- [x] Commands (`/troop ...`) & LLM tools (slimmed primary subcommands + bare `/troop` contextual hub + headless aliases via `/troop help --all`; manual DAG-surgery verbs and retired flags deleted with parse-error hints; 3 parent-session orchestrator tools `troop_inspect`, `troop_steer`, `troop_control` + `before_agent_start` context injection)
 - [x] TUI widgets & live status views (durable `pi-troop-milestone` scrollback cards replacing duplicate per-task toast spam; reactive interactive-only `pi-troop-wakeup` completion/pause summaries; inline failure reasons in `/troop status`; scrollable `ctx.ui.custom` viewers planned for large diffs/contracts)
-- [x] Configuration & budgets (fixed `/troop configure` model-edit & empty-Enter bugs; 2-tier config & `fast`/`balanced`/`thorough` profiles in rollout; plain-English budget extension via `troop_control`)
+- [x] Configuration & budgets (fixed `/troop configure` model-edit & empty-Enter bugs; 6-choice Tier-1 wizard, Tier-2 JSON escape hatches & `fast`/`balanced`/`thorough` profiles implemented; retired keys ignored with deprecation warnings; plain-English budget extension via `troop_control`)
 
 ## Operations
 
@@ -366,13 +367,13 @@ pi-troop features and components that this RFC interacts with.
 
 - **On-disk run state format:** Additive SQLite columns/metadata (defaulted cleanly for existing v1 runs): `auto_remediations_used`, `auto_amendments_used`, `last_failure_signature`, `pre_apply_head_sha`, `applied_head_sha`, plus new `PauseReason` literal `"integrity_error"`. Existing runs remain readable for `status`, `diff`, `apply`, and `clean`.
 - **Legacy config files:** Existing `troop.json` files containing deprecated keys (`*.thinking`, `workerExecutionMode`, `maxTotalSpawns`, `stallTimeoutMs`, etc.) continue loading without throwing; `*.thinking` migrates transparently onto the role's model spec or warns once on `/troop configure show`.
-- **CLI & headless compatibility:** All 16 demoted legacy subcommands continue working as hidden compatibility aliases during the deprecation window. Headless `!ctx.hasUI` runs remain strictly non-interactive and `"oneshot"`.
+- **CLI & headless compatibility:** Headless aliases (`plan`, `run`, `approve`, `apply`, `pause`, `resume`, `abort`, `clean`) keep working for scripts. Removed verbs (`add-task`, `fail`, `review`, `inspect`, `logs`, `retry`, `skip`, `proposals`, `amend`, `diagnose`, `steer`) and retired flags (`--worker-mode`, `--*-thinking`, goal-command `--max-spawns`) fail with an actionable hint (breaking change, Option A). Headless `!ctx.hasUI` runs remain strictly non-interactive and `"oneshot"`, and fail loudly on untrusted project shell commands unless `--trust-project-commands` is passed.
 - **Pi extension API compatibility:** Uses existing `ExtensionAPI` and `ExtensionUIContext` primitives (`before_agent_start`, `registerTool`, `appendEntry`, `registerEntryRenderer`, `sendMessage`, `registerMessageRenderer`, `select`, `confirm`, `input`, `editor`, `custom` overlays, `setWidget`, `setStatus`, `notify`) in `@earendil-works/pi-coding-agent >= 1.9.0`; avoids modal `pi.on("input")` interception and `InputEvent.streamingBehavior` assumptions.
 
 ## Testing
 
 - **Unit tests:**
-  - Command parser: primary 6 subcommands, bare `/troop`, `--flag=value` in `parsePlanOrRun`, all hidden compatibility aliases, removal of `fail` and `add-task`, and Tab completion filtering.
+  - Command parser: primary 6 subcommands, bare `/troop`, `--flag=value` in `parsePlanOrRun`, headless aliases, parse-error hints for all removed verbs and retired flags, and Tab completion filtering.
   - Config & profiles: `fast`/`balanced`/`thorough` expansion, explicit JSON/CLI override precedence, Global vs Project scope enforcement, and regression tests for `configure-ui.ts` (Cancel on thinking preserves model; empty Enter keeps `curModel`).
   - Autonomy guardrails: `maxAutoRemediations` cap, failure-signature stagnation breaker, deterministic 0-integrated-stale check for additive `contract_amendment`, `blocks` → `dependsOn` conversion for `integrated` vs deferred admission for `running` targets, dynamic `maxTotalSpawns`, and lockfile `--ignore-scripts` command synthesis.
   - Safe `/troop undo`: succeeds on clean matching `HEAD === appliedHeadSha`, refuses on dirty tree or moved `HEAD`.
@@ -406,6 +407,7 @@ pi-troop features and components that this RFC interacts with.
 - Implement lockfile `--offline --frozen-lockfile --ignore-scripts` auto-setup, Step 3/final `setup_required` routing fix, fail-closed `verifier_error` backoff, clean `/reload` auto-resume + `integrity_error` split, and 2-stage stall recycler.
 - Ship 3-tier smart landing (`ff` → clean `merge` → `troop/result-<runId>`) and safe `/troop undo`.
 - Retire `workerExecutionMode` via capability-based auto-selection.
+- **Option A CLI/config cleanup (implemented):** delete manual DAG-surgery verbs and retired flags (parse errors with hints), fold `inspect`/`logs` into `status`, keep headless aliases behind `/troop help --all`, ship the 6-choice Tier-1 wizard + profiles, ignore retired config keys with deprecation warnings, and fail loudly on untrusted headless shell commands unless `--trust-project-commands`.
 
 ### Phase C: Pi-Native Live Orchestrator & Conversational UX (Shipped with Phase A Core on `feat/live-pi-orchestrator-ux`)
 
@@ -415,7 +417,7 @@ pi-troop features and components that this RFC interacts with.
 ### Docs Updates
 
 - Updated `README.md` Quick Start and `docs/reference.md` to document the conversational live orchestrator workflow, durable scrollback milestones, automatic landing + completion summary, slimmed primary commands (with hidden compatibility aliases via `/troop help --all`), safe `/troop undo`, `/troop stop`, and the 3 Pi orchestrator tools (`troop_inspect`, `troop_steer`, `troop_control`).
-- Phase B follow-up: Document the 4 Human-Checkpoints Contract and Tier-1 intent profiles once Phase B lands.
+- Phase B (Option A): `README.md` and `docs/reference.md` document the primary commands, headless aliases, goal flags, Tier-1 wizard, profiles, Tier-2 keys, headless trust gate, contract review menu, `integrity_error`, and a "Removed in Phase B" migration table.
 
 ## Alternatives
 
@@ -425,6 +427,7 @@ pi-troop features and components that this RFC interacts with.
 2. **Hard-delete legacy subcommands immediately (breaking change):**
    - *Pros:* Cleanest codebase immediately.
    - *Cons:* Breaks existing user muscle memory and headless CI scripts before the contextual hub and RFC-0002 recovery triage are proven. Hidden compatibility aliases achieve 100% of the visual/cognitive simplification with zero breakage.
+   - *Outcome:* Adopted in a scoped form (Option A): manual DAG-surgery verbs were deleted with hints, while lifecycle scripting verbs remain as headless aliases.
 3. **Black-box presets hiding model and budget selection (early Amp style):**
    - *Pros:* Even fewer settings (~1 dial).
    - *Cons:* BYOK CLI users strongly demand cost transparency and direct model/budget control; hiding model routing frustrates power users and risks unexpected spend under autonomous self-healing.
@@ -435,7 +438,7 @@ pi-troop features and components that this RFC interacts with.
 ## Open Questions
 
 1. **Default `maxBudgetUsd` safety net:** Should `balanced` ship with a soft/default budget prompt during first-run onboarding (e.g., suggesting `$10` when unset) so autonomous self-healing is always economically bounded out of the box?
-2. **Deprecation timeline for hidden aliases:** Should hidden compatibility aliases (`run`, `inspect`, `logs`, `retry`, `skip`, `proposals`, `amend`, `diagnose`, `clean`) be retained through v1.x for CI scripting, or scheduled for removal after RFC-0002 reaches default-on?
+2. ~~**Deprecation timeline for hidden aliases.**~~ *Resolved (Option A, 2026-12-12):* DAG-surgery verbs deleted; lifecycle scripting verbs (`plan`, `run`, `approve`, `apply`, `pause`, `resume`, `abort`, `clean`) kept as headless aliases.
 3. **Scrollable overlay threshold:** At what line count should `/troop diff` and `/troop status` switch from inline `ctx.ui.notify` to a focused `ctx.ui.custom(..., { overlay: true })` viewer (e.g., >25 lines, or always overlay when `ctx.hasUI`)?
 4. **Auto-detected verify commands UX:** When `.pi/troop.json` has no `finalVerifyCommands`, should auto-detected repo commands (e.g., `npm test`) require the Checkpoint #2 trust confirmation once per repo just like `.pi/troop.json` commands, since `package.json` scripts are repository-controlled? *(Recommended: yes, fold into the single one-time repo trust prompt.)*
 
@@ -450,3 +453,4 @@ pi-troop features and components that this RFC interacts with.
 
 - 2026-12-12: Initial draft created from cross-checked command surface, interruption/autonomy, competitive UX, and Pi SDK audit.
 - 2026-12-12: Promoted durable mid-run scrollback milestones (`pi-troop-milestone`) and reactive interactive completion/pause summaries (`pi-troop-wakeup`) out of Non-Goals into implemented UX; aligned primary command surface and RFC-0002 alignment section with the **Pi-Native Event-Driven Live Orchestrator** (`before_agent_start` + `troop_inspect` / `troop_steer` / `troop_control`, no modal `pi.on("input")` trapping or `/pi <msg>` escape hatch), guaranteed controller-level `apply("auto")` smart landing, safe `/troop undo`, and `/troop stop`.
+- 2026-12-12: **Phase B Option A CLI/config cleanup implemented.** Instead of keeping all demoted verbs as hidden compatibility aliases (original plan), `add-task`, `fail`, `review`, `inspect`, `logs`, `retry`, `skip`, `proposals`, `amend`, `diagnose`, and `steer` were deleted and now fail with a hint (`inspect`/`logs` folded into `status [taskId] [--logs [limit]]`; recovery via the bare `/troop` hub or Pi chat). `plan`, `run`, `approve`, `apply`, `pause`, `resume`, `abort`, `clean` remain headless aliases under `/troop help --all`; `stop` keeps only the `exit` alias. Retired `--worker-mode`, `--*-thinking`, and goal-command `--max-spawns` flags (error with hint); added `--profile` and `--trust-project-commands`. Shipped the 6-choice Tier-1 wizard, profiles (incl. `maxAutoAmendments`, interactive-only `planByDefault`), Tier-2 keys, retired-key deprecation warnings with `roleModels.<role>.thinking` migration, fail-loud headless trust gate, raw-markdown contract editing with `[Run single-agent instead]`, and the `integrity_error` pause reason.

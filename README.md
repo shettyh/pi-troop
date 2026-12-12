@@ -39,9 +39,10 @@ From there, the workflow stays completely natural inside your normal Pi chat —
 
 Want to review the plan first or customize defaults?
 
-- **Review contracts before coding:** `/troop --plan "Migrate storage layer to async API"`
+- **Review contracts before coding:** `/troop --plan "Migrate storage layer to async API"` — shows a readable contracts excerpt with `[Approve & run] [View full contracts.md] [Edit contracts.md in $EDITOR] [Revise with feedback] [Abort]`; approving runs and auto-applies exactly like a normal run.
 - **Keep changes on an integration branch:** `/troop --no-apply "Migrate storage layer to async API"`
-- **Customize defaults:** `/troop configure` opens an interactive wizard for role models, budgets, concurrency, auto-apply, and verification commands.
+- **Pick an intent profile:** `/troop --profile thorough "..."` (`fast` | `balanced` *(default)* | `thorough`).
+- **Customize defaults:** `/troop configure` opens a 6-choice wizard: profile, model (one `provider/model[:thinking]` for all roles, with per-role customization), budget, concurrency, auto-apply, and project-scoped verification commands.
 
 ## How it works
 
@@ -58,16 +59,16 @@ For architecture and UX design details, see [RFC-0001](https://github.com/shetty
 
 | Command | Description |
 | --- | --- |
-| `/troop "<goal>"` | Start a swarm (`--plan`, `--no-apply`, `--max-budget <usd\|none>`, `--concurrency <n>`, `--yes`) |
-| `/troop` | Open the contextual TUI hub for the active run (or show compact help when idle) |
-| `/troop status` | Show current run progress, task states with inline failure reasons, and budget |
+| `/troop "<goal>"` | Start a swarm (`--plan`, `--no-apply`, `--yes`, `--profile <fast\|balanced\|thorough>`, `--max-budget <usd\|none>`, `--concurrency <n>`, `--trust-project-commands`) |
+| `/troop` | Open the contextual TUI hub for the active run (recovery actions, apply/undo, pause/resume, stop) or show compact help when idle |
+| `/troop status [taskId] [--logs [limit]]` | Run progress, task states with inline failure reasons, and budget; drill into one task or recent audit logs |
 | `/troop diff [taskId]` | Inspect the integration branch diff or a single task's diff |
 | `/troop undo` | Safe 1-step rollback of the last auto-applied run (refuses safely if tree is dirty or `HEAD` moved) |
-| `/troop stop [--force]` | Zero-LLM kill switch to abort the active run immediately (`--force` also cleans worktrees & branches; aliases: `exit`, `abort`) |
-| `/troop configure` | Interactive defaults wizard (`show`, `set`, `unset`, `reset` also supported) |
-| `/troop help [--all]` | Show primary commands (`--all` lists all hidden compatibility aliases) |
+| `/troop stop [--force]` | Zero-LLM kill switch to abort the active run immediately (`--force` also cleans worktrees & branches; alias: `exit`) |
+| `/troop configure [show\|set\|unset\|reset] [--project]` | 6-choice defaults wizard, plus scriptable sub-actions |
+| `/troop help [--all]` | Show primary commands (`--all` also lists headless/scripting aliases) |
 
-All legacy/advanced subcommands (`plan`, `run`, `apply`, `pause`, `resume`, `steer`, `retry`, `skip`, `proposals`, `amend`, `diagnose`, `inspect`, `logs`, `clean`, etc.) remain available as hidden compatibility aliases — run `/troop help --all` to view them.
+Headless/scripting aliases (`plan`, `run`, `approve`, `apply`, `pause`, `resume`, `abort`, `clean`) are listed only in `/troop help --all`. Older manual DAG-surgery commands and flags were removed in RFC-0003 Phase B and now fail with a hint — see the [migration table](https://github.com/shettyh/pi-troop/blob/main/docs/reference.md#removed-in-phase-b).
 
 ### Live Pi Orchestrator Tools
 
@@ -77,7 +78,7 @@ When a Troop run is active or warm in your session, Pi's main agent automaticall
 - **`troop_steer`** — Steer running or queued workers in plain English (live RPC steer in `rpc_detached`, or graceful cancel-with-note + retry in `delegation`), retry failed tasks with hints, or launch follow-up waves.
 - **`troop_control`** — Pause, resume (with optional budget bump), skip tasks, approve/reject proposals, apply, undo, or stop a run conversationally.
 
-See the full [Command & Configuration Reference](https://github.com/shettyh/pi-troop/blob/main/docs/reference.md) for tool parameters, flags, smart landing & undo guarantees, configuration files, and extension details.
+See the full [Command & Configuration Reference](https://github.com/shettyh/pi-troop/blob/main/docs/reference.md) for tool parameters, flags, profiles, smart landing & undo guarantees, configuration files, and extension details.
 
 ## Development
 

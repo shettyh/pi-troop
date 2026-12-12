@@ -19,10 +19,12 @@ import {
   formatHelpText,
   formatStatusReport,
   formatWidgetLines,
-  parseContractReviewFromEditor,
+  formatContractsExcerpt,
+  parseEditedContractsMarkdown,
   parseTroopCommand,
+  REMOVED_SUBCOMMAND_HINTS,
+  RETIRED_FLAG_HINTS,
   serializeAmendmentForEditor,
-  serializeContractReviewForEditor,
   tokenizeArgs,
   type TroopStatusSnapshotLike,
 } from "../src/cli-format.ts";
@@ -164,16 +166,16 @@ function makeDraft(overrides?: Partial<ScoutDraft>): ScoutDraft {
 describe("tokenizeArgs & parseTroopCommand", () => {
   it("tokenizes quoted strings and escapes cleanly", () => {
     const res = tokenizeArgs(
-      'add-task --title "Fix auth \\"bug\\"" --paths \'src/a.ts,src/b.ts\'',
+      'configure set worktreeSetupCommand "npm ci \\"--offline\\"" \'--project\'',
     );
     assert.equal(res.ok, true);
     if (res.ok) {
       assert.deepEqual(res.tokens, [
-        "add-task",
-        "--title",
-        'Fix auth "bug"',
-        "--paths",
-        "src/a.ts,src/b.ts",
+        "configure",
+        "set",
+        "worktreeSetupCommand",
+        'npm ci "--offline"',
+        "--project",
       ]);
     }
 
@@ -183,7 +185,7 @@ describe("tokenizeArgs & parseTroopCommand", () => {
 
   it("parses plan and run commands with flags", () => {
     const plan = parseTroopCommand(
-      'plan --concurrency 6 --max-budget 3.5 --max-spawns 16 --no-verifier "Split auth module"',
+      'plan --concurrency 6 --max-budget 3.5 --no-verifier "Split auth module"',
     );
     assert.deepEqual(plan, {
       kind: "plan",
@@ -191,7 +193,6 @@ describe("tokenizeArgs & parseTroopCommand", () => {
       configOverrides: {
         maxConcurrency: 6,
         maxBudgetUsd: 3.5,
-        maxTotalSpawns: 16,
         requireFreshVerifier: false,
       },
     });
@@ -201,6 +202,7 @@ describe("tokenizeArgs & parseTroopCommand", () => {
       kind: "run",
       goal: "Refactor parser and verifier",
       yes: true,
+      explicitYes: true,
       configOverrides: {},
     });
 
@@ -210,16 +212,43 @@ describe("tokenizeArgs & parseTroopCommand", () => {
     assert.equal(parseTroopCommand("plan --yes foo").kind, "error");
   });
 
-  it("parses all operational subcommands accurately", () => {
+  it("parses all primary subcommands and headless aliases accurately", () => {
     assert.deepEqual(parseTroopCommand(""), { kind: "help" });
     assert.deepEqual(parseTroopCommand("help"), { kind: "help" });
-    assert.deepEqual(parseTroopCommand("review"), { kind: "review" });
-    assert.equal(parseTroopCommand("review extra").kind, "error");
+    assert.deepEqual(parseTroopCommand("help --all"), { kind: "help", all: true });
     assert.deepEqual(parseTroopCommand("approve"), { kind: "approve" });
     assert.equal(parseTroopCommand("approve extra").kind, "error");
     assert.deepEqual(parseTroopCommand("status"), { kind: "status" });
+    assert.deepEqual(parseTroopCommand("status t1"), {
+      kind: "status",
+      taskId: "t1",
+    });
+    assert.deepEqual(parseTroopCommand("status --logs"), {
+      kind: "status",
+      logs: true,
+    });
+    assert.deepEqual(parseTroopCommand("status --logs 5"), {
+      kind: "status",
+      logs: true,
+      limit: 5,
+    });
+    assert.deepEqual(parseTroopCommand("status --logs=500"), {
+      kind: "status",
+      logs: true,
+      limit: 200,
+    });
+    assert.equal(parseTroopCommand("status --logs=0").kind, "error");
+    assert.equal(parseTroopCommand("status t1 t2").kind, "error");
+    assert.equal(parseTroopCommand("status t1 --logs").kind, "error");
+    assert.equal(parseTroopCommand("status --verbose").kind, "error");
     assert.deepEqual(parseTroopCommand("diff"), { kind: "diff" });
     assert.deepEqual(parseTroopCommand("diff t1"), { kind: "diff", taskId: "t1" });
+    assert.deepEqual(parseTroopCommand("undo"), { kind: "undo" });
+    assert.deepEqual(parseTroopCommand("stop"), { kind: "stop", force: false });
+    assert.deepEqual(parseTroopCommand("exit --force"), {
+      kind: "stop",
+      force: true,
+    });
     assert.deepEqual(parseTroopCommand("apply"), { kind: "apply" });
     assert.deepEqual(parseTroopCommand("apply ff"), { kind: "apply", mode: "ff" });
     assert.deepEqual(parseTroopCommand("apply branch review/troop"), {
@@ -241,50 +270,129 @@ describe("tokenizeArgs & parseTroopCommand", () => {
       parseTroopCommand("resume --max-budget 10 --max-spawns 50"),
       { kind: "resume", maxBudgetUsd: 10, maxTotalSpawns: 50 },
     );
-    assert.deepEqual(parseTroopCommand("retry t3"), {
-      kind: "retry",
-      taskId: "t3",
-    });
-    assert.equal(parseTroopCommand("retry").kind, "error");
-
-    assert.deepEqual(parseTroopCommand("skip t3 --unblock-dependents"), {
-      kind: "skip",
-      taskId: "t3",
-      unblockDependents: true,
-    });
-    assert.deepEqual(parseTroopCommand("skip t3"), {
-      kind: "skip",
-      taskId: "t3",
-      unblockDependents: false,
-    });
-
-    assert.deepEqual(
-      parseTroopCommand(
-        'add-task --before t2 --title "Fix types" --paths "src/a.ts, src/b.ts" --deps "t0,t1" --criteria "Compiles;Tests pass" --description "Patch missing export"',
-      ),
-      {
-        kind: "add-task",
-        beforeTaskId: "t2",
-        title: "Fix types",
-        description: "Patch missing export",
-        ownedPaths: ["src/a.ts", "src/b.ts"],
-        dependsOn: ["t0", "t1"],
-        acceptanceCriteria: ["Compiles", "Tests pass"],
-      },
-    );
-    assert.equal(parseTroopCommand('add-task --title "No paths"').kind, "error");
-
-    assert.deepEqual(parseTroopCommand("diagnose"), { kind: "diagnose" });
-    assert.deepEqual(parseTroopCommand("fail Out of time"), {
-      kind: "fail",
-      reason: "Out of time",
-    });
     assert.deepEqual(parseTroopCommand("abort"), { kind: "abort" });
     assert.deepEqual(parseTroopCommand("clean --delete-branches"), {
       kind: "clean",
       deleteBranches: true,
     });
     assert.equal(parseTroopCommand("nope").kind, "error");
+  });
+
+  it("rejects every removed Option A subcommand with a helpful replacement hint", () => {
+    const expectations: Record<string, RegExp> = {
+      "add-task": /follow-up wave|\/troop "<goal>"/,
+      fail: /\/troop stop/,
+      review: /bare \/troop.*\/troop approve.*\/troop abort/,
+      inspect: /\/troop status <taskId>/,
+      logs: /\/troop status --logs/,
+      retry: /bare \/troop.*ask Pi/,
+      skip: /bare \/troop.*ask Pi/,
+      proposals: /bare \/troop.*approve\/reject/,
+      amend: /bare \/troop/,
+      diagnose: /automatically.*bare \/troop/,
+      steer: /Tell Pi in chat/,
+    };
+    assert.deepEqual(
+      Object.keys(REMOVED_SUBCOMMAND_HINTS).sort(),
+      Object.keys(expectations).sort(),
+    );
+    for (const [sub, hint] of Object.entries(expectations)) {
+      for (const input of [sub, `${sub} t1`, `${sub} --manual some text`]) {
+        const res = parseTroopCommand(input);
+        assert.equal(res.kind, "error", input);
+        if (res.kind === "error") {
+          assert.match(res.message, new RegExp(`^/troop ${sub} was removed\\. `));
+          assert.match(res.message, hint, input);
+        }
+      }
+    }
+    // Quoted goals that merely start with a removed verb still start a run.
+    assert.deepEqual(parseTroopCommand('"review the auth module"'), {
+      kind: "run",
+      goal: "review the auth module",
+      yes: true,
+      configOverrides: {},
+    });
+  });
+
+  it("rejects retired goal flags with replacement hints", () => {
+    const cases: Array<[string, RegExp]> = [
+      ['--worker-mode rpc_detached "Goal"', /--worker-mode was retired: the worker execution mode is auto-selected/],
+      ['plan --worker-mode=delegation "Goal"', /--worker-mode was retired/],
+      ['run --scout-thinking high "Goal"', /--scout-thinking was retired: use inline thinking on the model, e\.g\. --scout-model provider\/model:high/],
+      ['"Goal" --worker-thinking=low', /--worker-thinking was retired/],
+      ['"Goal" --verifier-thinking max', /--verifier-thinking was retired/],
+      ['"Goal" --max-spawns 40', /--max-spawns was retired: the spawn ceiling is derived automatically; use --max-budget/],
+      ['plan --max-spawns=none "Goal"', /--max-spawns was retired/],
+    ];
+    for (const [input, re] of cases) {
+      const res = parseTroopCommand(input);
+      assert.equal(res.kind, "error", input);
+      if (res.kind === "error") assert.match(res.message, re, input);
+    }
+    assert.deepEqual(Object.keys(RETIRED_FLAG_HINTS).sort(), [
+      "--max-spawns",
+      "--scout-thinking",
+      "--verifier-thinking",
+      "--worker-mode",
+      "--worker-thinking",
+    ]);
+  });
+
+  it("parses --profile, --trust-project-commands, explicit --yes, and --flag=value on goal commands", () => {
+    assert.deepEqual(
+      parseTroopCommand(
+        '"Harden auth" --profile thorough --trust-project-commands --max-budget=7.5 --concurrency=2',
+      ),
+      {
+        kind: "run",
+        goal: "Harden auth",
+        yes: true,
+        configOverrides: {
+          profile: "thorough",
+          maxBudgetUsd: 7.5,
+          maxConcurrency: 2,
+        },
+        trustProjectCommands: true,
+      },
+    );
+    assert.deepEqual(parseTroopCommand('--profile=fast --yes "Quick fix"'), {
+      kind: "run",
+      goal: "Quick fix",
+      yes: true,
+      explicitYes: true,
+      configOverrides: { profile: "fast" },
+    });
+    assert.deepEqual(
+      parseTroopCommand('plan --profile balanced --trust-project-commands "Plan it"'),
+      {
+        kind: "plan",
+        goal: "Plan it",
+        configOverrides: { profile: "balanced" },
+        trustProjectCommands: true,
+      },
+    );
+    assert.deepEqual(parseTroopCommand('"Plan gate" --plan --profile=fast'), {
+      kind: "plan",
+      goal: "Plan gate",
+      configOverrides: { profile: "fast" },
+    });
+    const badProfile = parseTroopCommand('--profile turbo "Goal"');
+    assert.equal(badProfile.kind, "error");
+    if (badProfile.kind === "error") {
+      assert.match(badProfile.message, /Invalid --profile "turbo"\. Expected one of: fast, balanced, thorough/);
+    }
+    assert.equal(parseTroopCommand('--profile "Goal"').kind, "error");
+    assert.equal(parseTroopCommand('"Goal" --profile').kind, "error");
+    assert.equal(parseTroopCommand('"Goal" --profile=').kind, "error");
+
+    // Empty goal usage lists the primary flags
+    const usage = parseTroopCommand("--profile fast");
+    assert.equal(usage.kind, "error");
+    if (usage.kind === "error") {
+      assert.match(usage.message, /--profile <fast\|balanced\|thorough>/);
+      assert.match(usage.message, /--trust-project-commands/);
+    }
   });
 
   it("parses default /troop \"<goal>\" shorthand, flags, and single-word typo guard", () => {
@@ -360,7 +468,7 @@ describe("tokenizeArgs & parseTroopCommand", () => {
     assert.equal(parseTroopCommand('plan --no-apply "Goal"').kind, "error");
   });
 
-  it("parses /troop configure subcommands and role model/thinking CLI flags", () => {
+  it("parses /troop configure subcommands and role model CLI flags", () => {
     assert.deepEqual(parseTroopCommand("configure"), {
       kind: "configure",
       action: "wizard",
@@ -385,6 +493,13 @@ describe("tokenizeArgs & parseTroopCommand", () => {
         scope: "global",
       },
     );
+    assert.deepEqual(parseTroopCommand("configure set profile thorough --project"), {
+      kind: "configure",
+      action: "set",
+      key: "profile",
+      value: "thorough",
+      scope: "project",
+    });
     assert.deepEqual(
       parseTroopCommand(
         'configure set worktreeSetupCommand "npm ci --offline" --project',
@@ -464,33 +579,25 @@ describe("tokenizeArgs & parseTroopCommand", () => {
       "error",
     );
 
-    // Per-run --max-spawns and --max-budget flags (space, =, none/unlimited, validation)
+    // Per-run --max-budget flag (space, =, none/unlimited, validation)
     assert.deepEqual(
-      parseTroopCommand(
-        'plan --max-spawns=25 --max-budget 12.5 "Bounded caps"',
-      ),
+      parseTroopCommand('plan --max-budget 12.5 "Bounded caps"'),
       {
         kind: "plan",
         goal: "Bounded caps",
         configOverrides: {
-          maxTotalSpawns: 25,
           maxBudgetUsd: 12.5,
         },
       },
     );
     const runCapsCleared = parseTroopCommand(
-      'run --yes --max-spawns=none --max-budget UNLIMITED "Unbounded caps"',
+      'run --yes --max-budget UNLIMITED "Unbounded caps"',
     );
     assert.equal(runCapsCleared.kind, "run");
     if (runCapsCleared.kind === "run") {
-      assert.equal("maxTotalSpawns" in runCapsCleared.configOverrides, true);
-      assert.equal(runCapsCleared.configOverrides.maxTotalSpawns, undefined);
       assert.equal("maxBudgetUsd" in runCapsCleared.configOverrides, true);
       assert.equal(runCapsCleared.configOverrides.maxBudgetUsd, undefined);
     }
-    assert.equal(parseTroopCommand('plan --max-spawns 0 "Bad"').kind, "error");
-    assert.equal(parseTroopCommand('plan --max-spawns=1.5 "Bad"').kind, "error");
-    assert.equal(parseTroopCommand('plan --max-spawns= "Bad"').kind, "error");
     assert.equal(parseTroopCommand('plan --max-budget 0 "Bad"').kind, "error");
     assert.equal(parseTroopCommand('plan --max-budget=-2 "Bad"').kind, "error");
     assert.equal(parseTroopCommand('plan --max-budget= "Bad"').kind, "error");
@@ -510,6 +617,7 @@ describe("tokenizeArgs & parseTroopCommand", () => {
         kind: "run",
         goal: "Max timed",
         yes: true,
+        explicitYes: true,
         configOverrides: { subagentTimeoutMs: 2_147_483_647 },
       },
     );
@@ -538,7 +646,7 @@ describe("tokenizeArgs & parseTroopCommand", () => {
     );
     assert.equal(parseTroopCommand('plan --subagent-timeout= "Bad"').kind, "error");
 
-    // Resume --max-budget and --max-spawns (= form, none/unlimited -> null, omitted -> absent)
+    // Resume keeps --max-budget and --max-spawns (spawn_ceiling recovery hatch)
     assert.deepEqual(
       parseTroopCommand("resume --max-budget=15.5 --max-spawns=50"),
       { kind: "resume", maxBudgetUsd: 15.5, maxTotalSpawns: 50 },
@@ -558,9 +666,9 @@ describe("tokenizeArgs & parseTroopCommand", () => {
     assert.equal(parseTroopCommand("resume --max-budget=0").kind, "error");
     assert.equal(parseTroopCommand("resume --max-budget=").kind, "error");
 
-    // Per-run role model & thinking flags on plan and run
+    // Per-run role model flags on plan and run (inline :thinking)
     const planWithModels = parseTroopCommand(
-      'plan --scout-model anthropic/claude-opus-4:high --worker-model=ollama/qwen2.5:32b --worker-thinking medium --verifier-model openai/gpt-5:xhigh "Split modules"',
+      'plan --scout-model anthropic/claude-opus-4:high --worker-model=ollama/qwen2.5:32b --verifier-model openai/gpt-5:xhigh "Split modules"',
     );
     assert.deepEqual(planWithModels, {
       kind: "plan",
@@ -568,31 +676,27 @@ describe("tokenizeArgs & parseTroopCommand", () => {
       configOverrides: {
         roleModels: {
           "troop-scout": { model: "anthropic/claude-opus-4", thinking: "high" },
-          "troop-worker": { model: "ollama/qwen2.5:32b", thinking: "medium" },
+          "troop-worker": { model: "ollama/qwen2.5:32b", thinking: undefined },
           "troop-verifier": { model: "openai/gpt-5", thinking: "xhigh" },
         },
       },
     });
 
     const runWithInherit = parseTroopCommand(
-      'run --yes --worker-model inherit --scout-thinking=none "Run clean"',
+      'run --yes --worker-model inherit "Run clean"',
     );
     assert.deepEqual(runWithInherit, {
       kind: "run",
       goal: "Run clean",
       yes: true,
+      explicitYes: true,
       configOverrides: {
         roleModels: {
-          "troop-worker": { model: undefined },
-          "troop-scout": { thinking: undefined },
+          "troop-worker": { model: undefined, thinking: undefined },
         },
       },
     });
 
-    assert.equal(
-      parseTroopCommand('plan --worker-thinking invalid "goal"').kind,
-      "error",
-    );
     assert.equal(parseTroopCommand("plan --scout-model").kind, "error");
     assert.equal(
       parseTroopCommand('run --verifier-model ":high" "goal"').kind,
@@ -618,7 +722,20 @@ describe("Status, widget, contract review & editor formatters", () => {
       }),
     );
     assert.match(pausedReport, /paused \(verifier_escalation\)/);
-    assert.match(pausedReport, /\/troop diagnose/);
+    assert.match(pausedReport, /bare \/troop to diagnose & remediate/);
+
+    const integrityReport = formatStatusReport(
+      makeSnapshot({
+        run: makeRun({
+          status: "paused",
+          pauseReason: "integrity_error",
+        }),
+      }),
+    );
+    assert.match(integrityReport, /paused \(integrity_error\)/);
+    assert.match(integrityReport, /ref CAS mismatch/);
+    assert.match(integrityReport, /\/troop status --logs/);
+    assert.match(integrityReport, /\/troop stop/);
 
     const reviewReport = formatStatusReport(
       makeSnapshot({
@@ -629,9 +746,9 @@ describe("Status, widget, contract review & editor formatters", () => {
     );
     assert.match(reviewReport, /Draft: 4 task\(s\) awaiting review/);
     assert.doesNotMatch(reviewReport, /Tasks: \(none yet\)/);
-    assert.match(reviewReport, /\/troop review/);
+    assert.match(reviewReport, /\/troop \(review contracts\)/);
     assert.match(reviewReport, /\/troop approve/);
-    assert.match(reviewReport, /\/troop abort/);
+    assert.match(reviewReport, /\/troop stop/);
     assert.doesNotMatch(reviewReport, /\/troop plan/);
 
     const reviewNoDraftCountReport = formatStatusReport(
@@ -735,10 +852,12 @@ describe("Status, widget, contract review & editor formatters", () => {
 
     const fullHelp = formatHelpText({ all: true });
     assert.match(fullHelp, /\/troop plan/);
-    assert.match(fullHelp, /\/troop review/);
     assert.match(fullHelp, /\/troop approve/);
     assert.match(fullHelp, /--worker-model/);
-    assert.match(fullHelp, /\/troop add-task/);
+    assert.match(fullHelp, /--profile <fast\|balanced\|thorough>/);
+    assert.match(fullHelp, /Removed:.*add-task/);
+    assert.doesNotMatch(fullHelp, /\/troop add-task/);
+    assert.doesNotMatch(fullHelp, /\/troop review/);
   });
 
   it("formats effective config with source badges and untrusted project shell commands notice", () => {
@@ -751,9 +870,9 @@ describe("Status, widget, contract review & editor formatters", () => {
 
       saveGlobalConfig(
         {
+          profile: "fast",
           maxConcurrency: 6,
           maxBudgetUsd: 10,
-          maxTotalSpawns: 40,
           subagentTimeoutMs: 900_000,
           scoutToolBudget: { soft: 25, hard: 40 },
           verifierToolBudget: { hard: 20 },
@@ -764,9 +883,8 @@ describe("Status, widget, contract review & editor formatters", () => {
         opts,
       );
       saveProjectConfig(repoRoot, {
-        proposalPolicy: "auto_admit",
+        proposalPolicy: "human_gate",
         maxBudgetUsd: null,
-        maxTotalSpawns: null,
         subagentTimeoutMs: null,
         verifierToolBudget: null,
         worktreeSetupCommand: "npm ci --offline",
@@ -775,18 +893,19 @@ describe("Status, widget, contract review & editor formatters", () => {
 
       const effective = loadEffectiveConfig(repoRoot, opts);
       const formatted = formatEffectiveConfig(effective);
-      assert.match(formatted, /worker\.model: anthropic\/claude-sonnet-4 \[global\]/);
-      assert.match(formatted, /worker\.thinking: high \[global\]/);
+      assert.match(formatted, /Profile: fast \[global\]/);
+      assert.match(formatted, /worker\.model: anthropic\/claude-sonnet-4:high \[global\]/);
       assert.match(formatted, /maxConcurrency: 6 \[global\]/);
       assert.match(formatted, /maxBudgetUsd: \(unlimited\) \[project\]/);
-      assert.match(formatted, /maxTotalSpawns: \(unlimited\) \[project\]/);
       assert.match(formatted, /subagentTimeoutMs: \(unlimited\) \[project\]/);
       assert.match(formatted, /scoutToolBudget: 25\/40 \[global\]/);
       assert.match(formatted, /verifierToolBudget: \(unlimited\) \[project\]/);
       assert.equal(formatted.includes("[object Object]"), false);
-      assert.match(formatted, /proposalPolicy: auto_admit \[project\]/);
+      assert.match(formatted, /proposalPolicy: human_gate \[project\]/);
+      assert.match(formatted, /requireFreshVerifier: false \[profile\]/);
       assert.match(formatted, /scout\.model: \(inherit\) \[default\]/);
       assert.match(formatted, /Untrusted project shell commands/);
+      assert.match(formatted, /--trust-project-commands/);
       assert.match(formatted, /npm ci --offline/);
       assert.match(formatted, /npm test/);
     } finally {
@@ -822,7 +941,24 @@ describe("Status, widget, contract review & editor formatters", () => {
     assert.match(recText, /\.turbo/);
     assert.match(recText, /Assumptions:\n  - Node 24\+/);
     assert.match(recText, /Risks:\n  - Migration edge case/);
-    assert.match(recText, /contracts\.md: \d+ bytes/);
+    assert.match(recText, /contracts\.md \(\d+ lines?, \d+ bytes\):/);
+    assert.match(recText, /export type Id = string;/);
+    // Long contracts.md produces a structured abridged excerpt with headings
+    const longMd = Array.from({ length: 12 }, (_, i) => [
+      `## Section ${i + 1}`,
+      `Line ${i + 1}.1`,
+      `Line ${i + 1}.2`,
+      `Line ${i + 1}.3`,
+      `Line ${i + 1}.4`,
+      `Line ${i + 1}.5`,
+    ].join("\n")).join("\n\n");
+    const longSummary = formatContractReviewSummary(makeDraft({ contractsMarkdown: longMd }));
+    assert.match(longSummary, /## Section 1/);
+    assert.match(longSummary, /choose \[View full contracts\.md\]/);
+    const excerpt = formatContractsExcerpt(longMd, { maxLines: 15, sectionLines: 2 });
+    assert.equal(excerpt.abridged, true);
+    assert.match(excerpt.text, /## Section 1/);
+    assert.match(excerpt.text, /more line/);
     // Wave 0 task should not display a redundant deps label
     const wave0Block = recText.slice(
       recText.indexOf("Wave 0:"),
@@ -923,201 +1059,31 @@ describe("Status, widget, contract review & editor formatters", () => {
     assert.doesNotMatch(complexText, /  - R6/);
   });
 
-  it("round-trips contract review draft including config block, backwards compat, and validation", () => {
+  it("parses pure-markdown contracts.md edits without composite HTML-comment codecs", () => {
     const base = makeDraft();
-    const serialized = serializeContractReviewForEditor(base);
-    assert.match(serialized, /<!-- pi-troop:config:json:start -->/);
-    assert.match(serialized, /<!-- pi-troop:config:json:end -->/);
-
-    const modified = serialized
-      .replace("export type Id = string;", "export type Id = number;")
-      .replace("Core impl", "Updated core impl")
-      .replace('"npm ci --offline"', '"pnpm install --frozen-lockfile"')
-      .replace('".turbo"', '".cache/eslint"');
-
-    const parsed = parseContractReviewFromEditor(modified, base);
-    assert.equal(parsed.ok, true);
-    if (parsed.ok) {
-      assert.match(parsed.draft.contractsMarkdown, /export type Id = number;/);
-      assert.equal(parsed.draft.tasks[1].title, "Updated core impl");
-      assert.deepEqual(
-        parsed.draft.suggestedFinalVerifyCommands,
-        base.suggestedFinalVerifyCommands,
-      );
-      assert.equal(
-        parsed.draft.suggestedWorktreeSetupCommand,
-        "pnpm install --frozen-lockfile",
-      );
-      assert.deepEqual(parsed.draft.suggestedPreserveVerifyCachePaths, [
-        ".cache/eslint",
-      ]);
+    const unchanged = parseEditedContractsMarkdown(base.contractsMarkdown, base);
+    assert.equal(unchanged.ok, true);
+    if (unchanged.ok) {
+      assert.equal(unchanged.changed, false);
+      assert.equal(unchanged.draft, base);
     }
 
-    // Clearing optional config fields via null / "" / [] works cleanly
-    const clearedConfigText = serialized.replace(
-      /<!-- pi-troop:config:json:start -->[\s\S]*<!-- pi-troop:config:json:end -->/,
-      [
-        "<!-- pi-troop:config:json:start -->",
-        JSON.stringify(
-          {
-            suggestedPerMergeVerifyCommands: [],
-            suggestedFinalVerifyCommands: ["npm run check"],
-            suggestedWorktreeSetupCommand: null,
-            suggestedPreserveVerifyCachePaths: [],
-          },
-          null,
-          2,
-        ),
-        "<!-- pi-troop:config:json:end -->",
-      ].join("\n"),
-    );
-    const parsedCleared = parseContractReviewFromEditor(clearedConfigText, base);
-    assert.equal(parsedCleared.ok, true);
-    if (parsedCleared.ok) {
-      assert.deepEqual(parsedCleared.draft.suggestedPerMergeVerifyCommands, []);
-      assert.deepEqual(parsedCleared.draft.suggestedFinalVerifyCommands, [
-        "npm run check",
-      ]);
-      assert.equal(parsedCleared.draft.suggestedWorktreeSetupCommand, undefined);
-      assert.deepEqual(parsedCleared.draft.suggestedPreserveVerifyCachePaths, []);
-    }
-
-    // Empty string for suggestedWorktreeSetupCommand and null for cache paths clear them
-    const clearedNullsText = serialized.replace(
-      /<!-- pi-troop:config:json:start -->[\s\S]*<!-- pi-troop:config:json:end -->/,
-      [
-        "<!-- pi-troop:config:json:start -->",
-        JSON.stringify(
-          {
-            suggestedWorktreeSetupCommand: "   ",
-            suggestedPreserveVerifyCachePaths: null,
-          },
-          null,
-          2,
-        ),
-        "<!-- pi-troop:config:json:end -->",
-      ].join("\n"),
-    );
-    const parsedNulls = parseContractReviewFromEditor(clearedNullsText, base);
-    assert.equal(parsedNulls.ok, true);
-    if (parsedNulls.ok) {
-      assert.equal(parsedNulls.draft.suggestedWorktreeSetupCommand, undefined);
-      assert.equal(parsedNulls.draft.suggestedPreserveVerifyCachePaths, undefined);
-      assert.deepEqual(
-        parsedNulls.draft.suggestedPerMergeVerifyCommands,
-        base.suggestedPerMergeVerifyCommands,
-      );
-    }
-
-    // Backwards compatibility: config block absent keeps baseDraft config values
-    const legacyWithoutConfig = serialized.replace(
-      /\n<!-- pi-troop:config:json:start -->[\s\S]*<!-- pi-troop:config:json:end -->\n/,
-      "\n",
-    );
-    const parsedLegacy = parseContractReviewFromEditor(legacyWithoutConfig, base);
-    assert.equal(parsedLegacy.ok, true);
-    if (parsedLegacy.ok) {
-      assert.deepEqual(
-        parsedLegacy.draft.suggestedPerMergeVerifyCommands,
-        base.suggestedPerMergeVerifyCommands,
-      );
-      assert.deepEqual(
-        parsedLegacy.draft.suggestedFinalVerifyCommands,
-        base.suggestedFinalVerifyCommands,
-      );
-      assert.equal(
-        parsedLegacy.draft.suggestedWorktreeSetupCommand,
-        base.suggestedWorktreeSetupCommand,
-      );
-      assert.deepEqual(
-        parsedLegacy.draft.suggestedPreserveVerifyCachePaths,
-        base.suggestedPreserveVerifyCachePaths,
-      );
-    }
-
-    // Raw markdown edit (without markers) updates contractsMarkdown cleanly
-    const rawOnly = parseContractReviewFromEditor("# Just Contracts", base);
-    assert.equal(rawOnly.ok, true);
-    if (rawOnly.ok) {
-      assert.equal(rawOnly.draft.contractsMarkdown, "# Just Contracts");
-      assert.deepEqual(rawOnly.draft.tasks, base.tasks);
-    }
-
-    // Malformed tasks JSON rejected cleanly
-    const badJson = parseContractReviewFromEditor(
-      serialized.replace('"t0"', "{bad json"),
+    const modified = parseEditedContractsMarkdown(
+      "# Contract\r\n\r\n## Types\r\n```ts\r\nexport type Id = number;\r\n```\r\n",
       base,
     );
-    assert.equal(badJson.ok, false);
-
-    // Malformed config markers, JSON, types, and unknown keys rejected with clear errors
-    const missingCfgEnd = parseContractReviewFromEditor(
-      serialized.replace("<!-- pi-troop:config:json:end -->", ""),
-      base,
-    );
-    assert.equal(missingCfgEnd.ok, false);
-    if (!missingCfgEnd.ok) {
-      assert.match(missingCfgEnd.error, /pi-troop:config:json:start/);
+    assert.equal(modified.ok, true);
+    if (modified.ok) {
+      assert.equal(modified.changed, true);
+      assert.match(modified.draft.contractsMarkdown, /export type Id = number;/);
+      assert.equal(modified.draft.contractsMarkdown.includes("\r"), false);
+      assert.deepEqual(modified.draft.tasks, base.tasks);
     }
 
-    const badCfgJson = parseContractReviewFromEditor(
-      serialized.replace(
-        /<!-- pi-troop:config:json:start -->[\s\S]*<!-- pi-troop:config:json:end -->/,
-        "<!-- pi-troop:config:json:start -->\n{not json\n<!-- pi-troop:config:json:end -->",
-      ),
-      base,
-    );
-    assert.equal(badCfgJson.ok, false);
-    if (!badCfgJson.ok) {
-      assert.match(badCfgJson.error, /Invalid config JSON/);
-    }
-
-    const arrayCfg = parseContractReviewFromEditor(
-      serialized.replace(
-        /<!-- pi-troop:config:json:start -->[\s\S]*<!-- pi-troop:config:json:end -->/,
-        "<!-- pi-troop:config:json:start -->\n[]\n<!-- pi-troop:config:json:end -->",
-      ),
-      base,
-    );
-    assert.equal(arrayCfg.ok, false);
-    if (!arrayCfg.ok) {
-      assert.match(arrayCfg.error, /must be a JSON object/);
-    }
-
-    const unknownCfgKey = parseContractReviewFromEditor(
-      serialized.replace(
-        /<!-- pi-troop:config:json:start -->[\s\S]*<!-- pi-troop:config:json:end -->/,
-        '<!-- pi-troop:config:json:start -->\n{"bogusKey": 1}\n<!-- pi-troop:config:json:end -->',
-      ),
-      base,
-    );
-    assert.equal(unknownCfgKey.ok, false);
-    if (!unknownCfgKey.ok) {
-      assert.match(unknownCfgKey.error, /Unknown config field "bogusKey"/);
-    }
-
-    const badCmdElement = parseContractReviewFromEditor(
-      serialized.replace(
-        /<!-- pi-troop:config:json:start -->[\s\S]*<!-- pi-troop:config:json:end -->/,
-        '<!-- pi-troop:config:json:start -->\n{"suggestedFinalVerifyCommands": [""]}\n<!-- pi-troop:config:json:end -->',
-      ),
-      base,
-    );
-    assert.equal(badCmdElement.ok, false);
-    if (!badCmdElement.ok) {
-      assert.match(badCmdElement.error, /suggestedFinalVerifyCommands\[0\]/);
-    }
-
-    const badSetupType = parseContractReviewFromEditor(
-      serialized.replace(
-        /<!-- pi-troop:config:json:start -->[\s\S]*<!-- pi-troop:config:json:end -->/,
-        '<!-- pi-troop:config:json:start -->\n{"suggestedWorktreeSetupCommand": 123}\n<!-- pi-troop:config:json:end -->',
-      ),
-      base,
-    );
-    assert.equal(badSetupType.ok, false);
-    if (!badSetupType.ok) {
-      assert.match(badSetupType.error, /suggestedWorktreeSetupCommand/);
+    const empty = parseEditedContractsMarkdown("   \n\t  ", base);
+    assert.equal(empty.ok, false);
+    if (!empty.ok) {
+      assert.match(empty.error, /cannot be empty/);
     }
   });
 });
@@ -1726,30 +1692,32 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       maxTotalSpawns: null,
     });
     await troopCmd.handler("pause --stop-active", ctx);
-    await troopCmd.handler("retry t1", ctx);
-    await troopCmd.handler("skip t2 --unblock-dependents", ctx);
-    await troopCmd.handler(
-      'add-task --before t2 --title "Patch" --paths "src/p.ts"',
-      ctx,
-    );
     await troopCmd.handler("diff", ctx);
     await troopCmd.handler("apply ff", ctx);
-    await troopCmd.handler("diagnose", ctx);
-    await troopCmd.handler("fail manual stop", ctx);
     await troopCmd.handler("clean --delete-branches", ctx);
+
+    // Removed Option A commands return helpful error notifications and never invoke the controller
+    await troopCmd.handler("retry t1", ctx);
+    await troopCmd.handler("fail manual stop", ctx);
+    assert.ok(
+      notifications.some(
+        (n) => n.type === "error" && /\/troop retry was removed/.test(n.message),
+      ),
+    );
+    assert.ok(
+      notifications.some(
+        (n) => n.type === "error" && /\/troop fail was removed.*\/troop stop/.test(n.message),
+      ),
+    );
 
     const methods = calls.map((c) => c.method);
     assert.ok(methods.includes("resume"));
     assert.ok(methods.includes("pause"));
-    assert.ok(methods.includes("retryTask"));
-    assert.ok(methods.includes("skipTask"));
-    assert.ok(methods.includes("addTask"));
     assert.ok(methods.includes("diff"));
     assert.ok(methods.includes("apply"));
-    assert.ok(methods.includes("diagnose"));
-    assert.ok(methods.includes("applyDiagnosis"));
-    assert.ok(methods.includes("failRun"));
     assert.ok(methods.includes("clean"));
+    assert.equal(methods.includes("retryTask"), false);
+    assert.equal(methods.includes("failRun"), false);
 
     // session_shutdown disposes roles and clears widget/status
     await events.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, ctx);
@@ -1782,18 +1750,22 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
 
     // 1. Single-agent exit when swarm is not recommended
     const ctx1 = makeFakeCtx({
-      selects: ["Single-agent exit (abort swarm)"],
+      selects: ["Run single-agent instead (abort swarm)"],
     });
     await troopCmd.handler("plan Small tweak", ctx1.ctx);
     assert.equal(calls[calls.length - 1].method, "abort");
+    assert.ok(
+      ctx1.notifications.some((n) => /single-agent path selected/.test(n.message)),
+    );
 
-    // 2. Interactive edit -> re-scout -> approve on /troop run
+    // 2. Interactive view full -> edit raw markdown -> revise -> approve on /troop run
     nextDraft = makeDraft();
     const ctx2 = makeFakeCtx({
       selects: [
-        "Edit contracts.md",
-        "Re-scout with feedback",
-        "Approve & start swarm",
+        "View full contracts.md",
+        "Edit contracts.md in $EDITOR",
+        "Revise with feedback",
+        "Approve & run",
       ],
       editors: ["# Edited Contract"],
       inputs: ["Split t1 further"],
@@ -1801,6 +1773,10 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     await troopCmd.handler("run Big refactor", ctx2.ctx);
     // Interactive /troop run returns without blocking; let detached settlement complete.
     await new Promise((r) => setImmediate(r));
+    assert.equal(ctx2.editorCalls[0]?.prefill, nextDraft.contractsMarkdown);
+    assert.ok(
+      ctx2.notifications.some((n) => /contracts\.md \(full\):/.test(n.message)),
+    );
     assert.ok(calls.some((c) => c.method === "rescout"));
     assert.ok(calls.some((c) => c.method === "approveAndFreeze"));
     assert.ok(calls.some((c) => c.method === "waitUntilSettled"));
@@ -1932,9 +1908,9 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     const c3 = makeFakeCtx({
       hasUI: true,
       selects: [
-        "Approve & start swarm",
-        "Edit contracts.md",
-        "Approve & start swarm",
+        "Approve & run",
+        "Edit contracts.md in $EDITOR",
+        "Approve & run",
       ],
       editors: ["# Fixed Contract"],
     });
@@ -2135,19 +2111,22 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     assert.equal(busListeners.get(SUBAGENT_RPC_READY_EVENT)?.size ?? 0, 0);
   });
 
-  it("forwards --proposal-policy and --worker-mode configOverrides on /troop plan and /troop run", async () => {
+  it("forwards --profile and --proposal-policy, auto-selects rpc_detached when suppressNotify is supported, and gates interactive thorough runs", async () => {
     delete process.env.PI_SUBAGENT_CHILD;
     const { pi, commands } = makeFakePi();
     const capturedConfigs: Array<Partial<RunConfig> | undefined> = [];
     const { ctrl } = makeFakeController(
       makeSnapshot({ run: makeRun({ status: "contract_review" }) }),
     );
+    const runner = Object.assign(new FakeRunnerAdapter(), {
+      supportsRpcSuppressNotify: () => true,
+    });
 
     createPiTroopExtension({
       resolveRepoRoot: () => "/tmp/fake-repo",
       registerRoles: () => ({ ok: true, dispose() {} }),
       createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
-      createRunner: () => new FakeRunnerAdapter(),
+      createRunner: () => runner,
       openActive: async () => null,
       openLatestRun: async () => null,
       startScout: async (_goal, opts) => {
@@ -2157,142 +2136,80 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     })(pi);
 
     const troopCmd = commands.get("troop")!;
-    const c1 = makeFakeCtx({ selects: ["Approve & start swarm"] });
+
+    // Retired --worker-mode flag returns a helpful error without starting scout
+    const cRetired = makeFakeCtx({ hasUI: false });
     await troopCmd.handler(
-      'plan --proposal-policy auto_admit --worker-mode rpc_detached "Split service"',
-      c1.ctx,
+      'plan --worker-mode rpc_detached "Retired flag"',
+      cRetired.ctx,
+    );
+    assert.equal(capturedConfigs.length, 0);
+    assert.ok(
+      cRetired.notifications.some(
+        (n) => n.type === "error" && /--worker-mode was retired/.test(n.message),
+      ),
     );
 
-    // Make run terminal so /troop run can start a fresh one
+    // 1. --profile fast expands preset + auto-selects rpc_detached from runner capability
+    const c1 = makeFakeCtx({ selects: ["Approve & run"] });
+    await troopCmd.handler(
+      'plan --profile fast --proposal-policy human_gate "Split service"',
+      c1.ctx,
+    );
+    assert.equal(capturedConfigs[0]?.profile, "fast");
+    assert.equal(capturedConfigs[0]?.proposalPolicy, "human_gate"); // explicit CLI wins over fast preset
+    assert.equal(capturedConfigs[0]?.requireFreshVerifier, false); // from fast preset
+    assert.equal(capturedConfigs[0]?.maxAutoRemediations, 1);
+    assert.equal(capturedConfigs[0]?.workerExecutionMode, "rpc_detached");
+    assert.equal(capturedConfigs[0]?.roleModels?.["troop-worker"]?.thinking, "low");
+
+    // 2. Interactive /troop "<goal>" --profile thorough triggers contract review gate (planByDefault)
     await ctrl.failRun("reset");
-    const c2 = makeFakeCtx({ hasUI: false });
-    await troopCmd.handler(
-      'run --yes --proposal-policy=human_gate --worker-mode=rpc_detached "Run detached"',
-      c2.ctx,
-    );
+    const cThorough = makeFakeCtx({ hasUI: true, selects: ["Approve & run"] });
+    await troopCmd.handler('"Careful change" --profile thorough', cThorough.ctx);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(cThorough.selectCalls.length, 1);
+    assert.equal(capturedConfigs[1]?.profile, "thorough");
+    assert.equal(capturedConfigs[1]?.proposalPolicy, "human_gate");
+    assert.equal(capturedConfigs[1]?.roleModels?.["troop-scout"]?.thinking, "high");
 
-    assert.deepEqual(capturedConfigs, [
-      { proposalPolicy: "auto_admit", workerExecutionMode: "rpc_detached" },
-      { proposalPolicy: "human_gate", workerExecutionMode: "rpc_detached" },
-    ]);
+    // 3. Explicit --yes suppresses the thorough profile's interactive plan gate
+    await ctrl.failRun("reset");
+    const cThoroughYes = makeFakeCtx({ hasUI: true });
+    cThoroughYes.ctx.ui.select = async () => {
+      throw new Error("select should not be called when --yes is passed explicitly");
+    };
+    await troopCmd.handler(
+      '--profile=thorough --yes "Skip gate explicitly"',
+      cThoroughYes.ctx,
+    );
+    await new Promise((r) => setImmediate(r));
+    assert.equal(capturedConfigs[2]?.profile, "thorough");
   });
 
-  it("wires /troop proposals direct approve/reject and interactive review (live running and paused)", async () => {
-    delete process.env.PI_SUBAGENT_CHILD;
-    const p1 = makeProposal({ id: "p1", title: "Add helper", blocks: ["t2"] });
-    const p2 = makeProposal({ id: "p2", title: "Extra cache", blocks: ["t3"] });
-    const p3 = makeProposal({ id: "p3", title: "Split parser", blocks: ["t4"] });
-    const p4 = makeProposal({ id: "p4", title: "Docs cleanup", blocks: [] });
-
-    const { pi, commands } = makeFakePi();
-    const { ctrl, calls } = makeFakeController(
-      makeSnapshot({
-        run: makeRun({ status: "running" }),
-        pendingProposalsCount: 4,
-      }),
-      {
-        proposals: [
-          { proposal: p1, spliceableBlocks: ["t2"], nonSpliceableBlocks: [] },
-          { proposal: p2, spliceableBlocks: ["t3"], nonSpliceableBlocks: [] },
-          {
-            proposal: p3,
-            spliceableBlocks: [],
-            nonSpliceableBlocks: [{ taskId: "t4", status: "running", leaseHeld: true }],
-          },
-          { proposal: p4, spliceableBlocks: [], nonSpliceableBlocks: [] },
-        ],
-      },
-    );
-
-    createPiTroopExtension({
-      resolveRepoRoot: () => "/tmp/fake-repo",
-      registerRoles: () => ({ ok: true, dispose() {} }),
-      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
-      createRunner: () => new FakeRunnerAdapter(),
-      openActive: async () => ctrl,
-    })(pi);
-
-    const troopCmd = commands.get("troop")!;
-
-    // 1. Direct approve with --deps, --blocks, --paths overrides
-    const c1 = makeFakeCtx();
-    await troopCmd.handler(
-      "proposals approve p1 --deps t0 --blocks t2 --paths src/helper-v2.ts",
-      c1.ctx,
-    );
-    const approveCall = calls.find((c) => c.method === "approveProposal");
-    assert.deepEqual(approveCall?.args, [
-      "p1",
-      { dependsOn: ["t0"], blocks: ["t2"], ownedPaths: ["src/helper-v2.ts"] },
-    ]);
-    assert.ok(
-      c1.notifications.some((n) =>
-        /Approved proposal p1 -> admitted task p-task-1.*spliced before: t2/.test(
-          n.message,
-        ),
-      ),
-    );
-    assert.ok(c1.widgets.length > 0);
-
-    // 2. Direct reject with reason
-    const c2 = makeFakeCtx();
-    await troopCmd.handler("proposals reject p2 Out of scope", c2.ctx);
-    const rejectCall = calls.find((c) => c.method === "rejectProposal");
-    assert.deepEqual(rejectCall?.args, ["p2", "Out of scope"]);
-    assert.ok(
-      c2.notifications.some((n) =>
-        /Rejected proposal p2: Out of scope/.test(n.message),
-      ),
-    );
-
-    // 3. Interactive /troop proposals while running (live): approve p3 with non-spliceable blocks override, then Done
-    const c3 = makeFakeCtx({
-      selects: ["Approve p3: Split parser", "Done"],
-      inputs: [""],
-    });
-    await troopCmd.handler("proposals", c3.ctx);
-    assert.ok(c3.notifications.some((n) => /Task proposals/.test(n.message)));
-    const p3Approve = calls.find(
-      (c) => c.method === "approveProposal" && c.args[0] === "p3",
-    );
-    assert.deepEqual(p3Approve?.args, ["p3", { blocks: [] }]);
-    assert.ok(
-      c3.notifications.some((n) =>
-        /Approved proposal p3 -> admitted task p-task-2/.test(n.message),
-      ),
-    );
-
-    // 4. Interactive /troop proposals while paused (proposal_review): reject last pending p4 -> prompts /troop resume
-    await ctrl.pause({ reason: "proposal_review" });
-    const c4 = makeFakeCtx({
-      selects: ["Reject p4: Docs cleanup"],
-      inputs: ["Defer to follow-up PR"],
-    });
-    await troopCmd.handler("proposals", c4.ctx);
-    const p4Reject = calls.find(
-      (c) => c.method === "rejectProposal" && c.args[0] === "p4",
-    );
-    assert.deepEqual(p4Reject?.args, ["p4", "Defer to follow-up PR"]);
-    assert.ok(
-      c4.notifications.some((n) =>
-        /All pending proposals resolved\. Run \/troop resume to continue\./.test(
-          n.message,
-        ),
-      ),
-    );
-  });
-
-  it("enforces /troop amend active-worker guard and supports scout draft review (edit, re-draft, whitelist, reset-all, cancel) & --manual flow", async () => {
+  it("routes proposal review, contract amendment, budget recovery, and integrity_error cleanly through bare /troop hub", async () => {
     delete process.env.PI_SUBAGENT_CHILD;
 
-    // 1. Active-worker guard blocks /troop amend and directs user to /troop pause
+    // 1. Bare /troop hub reviews proposals live while running and auto-resumes when paused
     {
+      const p3 = makeProposal({ id: "p3", title: "Split parser", blocks: ["t4"] });
+      const p4 = makeProposal({ id: "p4", title: "Docs cleanup", blocks: [] });
       const { pi, commands } = makeFakePi();
       const { ctrl, calls } = makeFakeController(
         makeSnapshot({
-          run: makeRun({ status: "running", contractVersion: 1 }),
-          activeWorkers: 1,
+          run: makeRun({ status: "running" }),
+          pendingProposalsCount: 2,
         }),
+        {
+          proposals: [
+            {
+              proposal: p3,
+              spliceableBlocks: [],
+              nonSpliceableBlocks: [{ taskId: "t4", status: "running", leaseHeld: true }],
+            },
+            { proposal: p4, spliceableBlocks: [], nonSpliceableBlocks: [] },
+          ],
+        },
       );
       createPiTroopExtension({
         resolveRepoRoot: () => "/tmp/fake-repo",
@@ -2302,19 +2219,39 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
         openActive: async () => ctrl,
       })(pi);
 
-      const cGuard = makeFakeCtx();
-      await commands.get("troop")!.handler("amend", cGuard.ctx);
-      assert.equal(calls.filter((c) => c.method === "draftAmendment").length, 0);
-      assert.ok(
-        cGuard.notifications.some((n) =>
-          /Cannot amend contracts while workers are active.*\/troop pause/.test(
-            n.message,
-          ),
-        ),
-      );
+      const troopCmd = commands.get("troop")!;
+      // Removed /troop proposals, /troop amend, /troop steer return helpful error messages
+      const cRemoved = makeFakeCtx();
+      await troopCmd.handler("proposals", cRemoved.ctx);
+      await troopCmd.handler("amend", cRemoved.ctx);
+      await troopCmd.handler("steer t1 Focus", cRemoved.ctx);
+      assert.equal(cRemoved.notifications.filter((n) => n.type === "error").length, 3);
+      assert.ok(cRemoved.notifications.some((n) => /\/troop proposals was removed/.test(n.message)));
+      assert.ok(cRemoved.notifications.some((n) => /\/troop amend was removed/.test(n.message)));
+      assert.ok(cRemoved.notifications.some((n) => /\/troop steer was removed/.test(n.message)));
+
+      // Live running -> bare /troop -> Review proposals -> approve p3 -> Done
+      const cLive = makeFakeCtx({
+        selects: ["Review proposals", "Approve p3: Split parser", "Done"],
+        inputs: [""],
+      });
+      await troopCmd.handler("", cLive.ctx);
+      const p3Approve = calls.find((c) => c.method === "approveProposal" && c.args[0] === "p3");
+      assert.deepEqual(p3Approve?.args, ["p3", { blocks: [] }]);
+
+      // Paused (proposal_review) -> bare /troop -> Review proposals -> reject last pending p4 -> auto-resumes
+      await ctrl.pause({ reason: "proposal_review" });
+      const cPaused = makeFakeCtx({
+        selects: ["Review proposals", "Reject p4: Docs cleanup"],
+        inputs: ["Defer to follow-up PR"],
+      });
+      await troopCmd.handler("", cPaused.ctx);
+      const p4Reject = calls.find((c) => c.method === "rejectProposal" && c.args[0] === "p4");
+      assert.deepEqual(p4Reject?.args, ["p4", "Defer to follow-up PR"]);
+      assert.ok(calls.some((c) => c.method === "resume"));
     }
 
-    // 2. Scout draft interactive flow: Edit (recomputes unified diff) -> Re-draft -> Approve with scout-recommended whitelist
+    // 2. Bare /troop hub drives contract amendment review (edit, re-draft, whitelist)
     {
       const { pi, commands } = makeFakePi();
       const staleTask = makeTask({
@@ -2332,17 +2269,13 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
             pauseReason: "contract_amendment",
             contractVersion: 1,
           }),
-          tasks: [
-            makeTask({ id: "t0", status: "integrated" }),
-            staleTask,
-          ],
+          tasks: [makeTask({ id: "t0", status: "integrated" }), staleTask],
           activeWorkers: 0,
           contractsMarkdown: "# Contract v1\nexport type Id = string;\n",
           pendingContractBlockersCount: 1,
         }),
         { staleTasks: [staleTask], amendmentDraft: initialDraft },
       );
-
       createPiTroopExtension({
         resolveRepoRoot: () => "/tmp/fake-repo",
         registerRoles: () => ({ ok: true, dispose() {} }),
@@ -2357,6 +2290,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       );
       const cScout = makeFakeCtx({
         selects: [
+          "Review contract amendment",
           "Edit amendment draft",
           "Re-draft with feedback",
           "Approve & apply amendment",
@@ -2365,50 +2299,25 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
         editors: [editedDoc],
         inputs: ["Include migration notes"],
       });
-
-      await commands.get("troop")!.handler("amend Fix schema drift", cScout.ctx);
-
-      const draftCalls = calls.filter((c) => c.method === "draftAmendment");
-      assert.deepEqual(
-        draftCalls.map((c) => c.args[0]),
-        ["Fix schema drift", "Include migration notes"],
-      );
-      // Verify recomputed unified diff appeared after editing
-      assert.ok(
-        cScout.notifications.some((n) =>
-          /\+export type Id = bigint;/.test(n.message),
-        ),
-      );
-
+      await commands.get("troop")!.handler("", cScout.ctx);
+      assert.ok(cScout.notifications.some((n) => /\+export type Id = bigint;/.test(n.message)));
       const applyCall = calls.find((c) => c.method === "applyAmendment");
-      assert.ok(applyCall);
-      assert.deepEqual(applyCall.args[1], { whitelistedTaskIds: ["t2"] });
-      assert.ok(
-        cScout.notifications.some((n) =>
-          /Applied contract amendment.*Contract v2/.test(n.message),
-        ),
-      );
+      assert.deepEqual(applyCall?.args[1], { whitelistedTaskIds: ["t2"] });
       assert.equal(ctrl.getSnapshot().run.contractVersion, 2);
     }
 
-    // 3. Fail-safe reset-all default + custom whitelist input + cancel
+    // 3. Bare /troop hub for budget_exceeded offers +$5 & Resume and raises cap cleanly
     {
       const { pi, commands } = makeFakePi();
-      const staleTask = makeTask({
-        id: "t2",
-        status: "queued_for_merge",
-        leaseHeld: true,
-        activeContractVersion: 1,
-      });
       const { ctrl, calls } = makeFakeController(
         makeSnapshot({
-          run: makeRun({ status: "paused", contractVersion: 1 }),
-          tasks: [staleTask],
-          activeWorkers: 0,
+          run: makeRun({
+            status: "paused",
+            pauseReason: "budget_exceeded",
+            config: resolveRunConfig({ maxBudgetUsd: 5 }),
+          }),
         }),
-        { staleTasks: [staleTask] },
       );
-
       createPiTroopExtension({
         resolveRepoRoot: () => "/tmp/fake-repo",
         registerRoles: () => ({ ok: true, dispose() {} }),
@@ -2417,53 +2326,26 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
         openActive: async () => ctrl,
       })(pi);
 
-      // Cancel without applying
-      const cCancel = makeFakeCtx({ selects: ["Cancel"] });
-      await commands.get("troop")!.handler("amend", cCancel.ctx);
-      assert.equal(calls.filter((c) => c.method === "applyAmendment").length, 0);
-      assert.ok(
-        cCancel.notifications.some((n) => /cancelled/i.test(n.message)),
-      );
-
-      // Fail-safe reset-all default passes whitelistedTaskIds: []
-      const cResetAll = makeFakeCtx({
-        selects: [
-          "Approve & apply amendment",
-          "Reset all stale tasks (fail-safe default)",
-        ],
-      });
-      await commands.get("troop")!.handler("amend", cResetAll.ctx);
-      const resetApply = calls.find((c) => c.method === "applyAmendment");
-      assert.deepEqual(resetApply?.args[1], { whitelistedTaskIds: [] });
-
-      // Custom whitelist selection
-      const cCustom = makeFakeCtx({
-        selects: [
-          "Approve & apply amendment",
-          "Choose stale tasks to whitelist...",
-        ],
-        inputs: ["t2"],
-      });
-      await commands.get("troop")!.handler("amend", cCustom.ctx);
-      const customApplies = calls.filter((c) => c.method === "applyAmendment");
-      assert.deepEqual(customApplies[1]?.args[1], {
-        whitelistedTaskIds: ["t2"],
-      });
+      const cBudget = makeFakeCtx({ selects: ["+$5 & Resume"] });
+      await commands.get("troop")!.handler("", cBudget.ctx);
+      assert.ok(cBudget.selectCalls[0]?.options.includes("+$5 & Resume"));
+      assert.ok(cBudget.selectCalls[0]?.options.includes("+$10 & Resume"));
+      const resumeCall = calls.find((c) => c.method === "resume");
+      assert.deepEqual(resumeCall?.args[0], { maxBudgetUsd: 10 });
     }
 
-    // 4. --manual flow: edits contracts.md directly, computes unified diff, empty reconciliationTasks & staleTaskDispositions, no re-draft option
+    // 4. Bare /troop hub for integrity_error omits Resume (unsafe) and keeps Status/Diff/Logs/Stop
     {
       const { pi, commands } = makeFakePi();
-      const { ctrl, calls } = makeFakeController(
+      const { ctrl } = makeFakeController(
         makeSnapshot({
-          run: makeRun({ status: "paused", contractVersion: 1 }),
-          tasks: [makeTask({ id: "t0", status: "integrated" })],
-          activeWorkers: 0,
-          contractsMarkdown: "# Contract v1\nexport const v = 1;\n",
+          run: makeRun({
+            status: "paused",
+            pauseReason: "integrity_error",
+          }),
+          tasks: [makeTask({ id: "t1", status: "failed" })],
         }),
-        { staleTasks: [] },
       );
-
       createPiTroopExtension({
         resolveRepoRoot: () => "/tmp/fake-repo",
         registerRoles: () => ({ ok: true, dispose() {} }),
@@ -2472,92 +2354,17 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
         openActive: async () => ctrl,
       })(pi);
 
-      const cManual = makeFakeCtx({
-        editors: ["# Contract v2\nexport const v = 2;\n"],
-        selects: ["Approve & apply amendment"],
-      });
-      await commands
-        .get("troop")!
-        .handler("amend --manual Bump constant to 2", cManual.ctx);
-
-      assert.equal(calls.filter((c) => c.method === "draftAmendment").length, 0);
-      assert.equal(
-        cManual.editorCalls[0]?.prefill,
-        "# Contract v1\nexport const v = 1;\n",
-      );
-      assert.ok(
-        !cManual.selectCalls[0]?.options.includes("Re-draft with feedback"),
-      );
-
-      const manualApply = calls.find((c) => c.method === "applyAmendment");
-      assert.ok(manualApply);
-      const appliedDraft = manualApply.args[0] as ContractAmendmentDraft;
-      assert.equal(appliedDraft.summary, "Bump constant to 2");
-      assert.deepEqual(appliedDraft.reconciliationTasks, []);
-      assert.deepEqual(appliedDraft.staleTaskDispositions, []);
-      assert.match(appliedDraft.contractsUnifiedDiff ?? "", /\+export const v = 2;/);
-      assert.deepEqual(manualApply.args[1], { whitelistedTaskIds: [] });
+      const cInt = makeFakeCtx({ selects: ["Status"] });
+      await commands.get("troop")!.handler("", cInt.ctx);
+      const opts = cInt.selectCalls[0]?.options ?? [];
+      assert.equal(opts.includes("Resume"), false);
+      assert.equal(opts.some((o) => o.startsWith("Retry ")), false);
+      assert.ok(opts.includes("Status"));
+      assert.ok(opts.includes("Diff"));
+      assert.ok(opts.includes("Logs"));
+      assert.ok(opts.includes("Stop"));
+      assert.match(cInt.selectCalls[0]?.title ?? "", /integrity_error/);
     }
-  });
-
-  it("wires /troop steer for live running workers and reports errors cleanly", async () => {
-    delete process.env.PI_SUBAGENT_CHILD;
-
-    // 1. Successful steer
-    const { pi: pi1, commands: cmds1 } = makeFakePi();
-    const { ctrl: ctrl1, calls: calls1 } = makeFakeController(
-      makeSnapshot({
-        run: makeRun({
-          status: "running",
-          config: resolveRunConfig({ workerExecutionMode: "rpc_detached" }),
-        }),
-      }),
-    );
-    createPiTroopExtension({
-      resolveRepoRoot: () => "/tmp/fake-repo",
-      registerRoles: () => ({ ok: true, dispose() {} }),
-      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
-      createRunner: () => new FakeRunnerAdapter(),
-      openActive: async () => ctrl1,
-    })(pi1);
-
-    const c1 = makeFakeCtx();
-    await cmds1
-      .get("troop")!
-      .handler("steer t1 Focus on unit tests first", c1.ctx);
-    assert.deepEqual(
-      calls1.find((c) => c.method === "steerTask")?.args,
-      ["t1", "Focus on unit tests first"],
-    );
-    assert.ok(
-      c1.notifications.some((n) =>
-        /Sent live steer message to running task t1/.test(n.message),
-      ),
-    );
-    assert.ok(c1.widgets.length > 0);
-
-    // 2. Error reported cleanly (e.g., delegation mode)
-    const { pi: pi2, commands: cmds2 } = makeFakePi();
-    const { ctrl: ctrl2 } = makeFakeController(makeSnapshot(), {
-      steerError: new Error(
-        'Active runner does not support live steer (start run with workerExecutionMode: "rpc_detached")',
-      ),
-    });
-    createPiTroopExtension({
-      resolveRepoRoot: () => "/tmp/fake-repo",
-      registerRoles: () => ({ ok: true, dispose() {} }),
-      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
-      createRunner: () => new FakeRunnerAdapter(),
-      openActive: async () => ctrl2,
-    })(pi2);
-
-    const c2 = makeFakeCtx();
-    await cmds2.get("troop")!.handler("steer t1 Try again", c2.ctx);
-    assert.ok(
-      c2.notifications.some(
-        (n) => n.type === "error" && /does not support live steer/.test(n.message),
-      ),
-    );
   });
 
   it("refreshes widget and notifies on proposal, contract amendment, and alert controller callbacks", async () => {
@@ -2644,7 +2451,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       notifications.some(
         (n) =>
           n.type === "warning" &&
-          /paused \(contract_amendment\).*\/troop amend/.test(n.message),
+          /paused \(contract_amendment\).*bare \/troop/.test(n.message),
       ),
     );
 
@@ -2719,36 +2526,49 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
 
     const troopCmd = commands.get("troop")!;
 
-    // 1. Headless mode warns & ignores untrusted project shell commands without prompting
-    const cHeadless = makeFakeCtx({ hasUI: false });
+    // 1a. Headless mode FAILS LOUDLY when .pi/troop.json contains untrusted shell commands
+    const cHeadlessFail = makeFakeCtx({ hasUI: false });
     await troopCmd.handler(
       'run --yes --worker-model openai/gpt-5 "Headless goal"',
-      cHeadless.ctx,
+      cHeadlessFail.ctx,
     );
-    assert.equal(cHeadless.confirmCalls.length, 0);
+    assert.equal(cHeadlessFail.confirmCalls.length, 0);
+    assert.equal(capturedConfigs.length, 0);
     assert.ok(
-      cHeadless.notifications.some(
+      cHeadlessFail.notifications.some(
         (n) =>
-          n.type === "warning" &&
-          /Ignoring untrusted project shell commands/.test(n.message) &&
+          n.type === "error" &&
+          /untrusted project shell commands/.test(n.message) &&
+          /--trust-project-commands/.test(n.message) &&
           /npm ci --offline/.test(n.message),
       ),
     );
-    assert.equal(capturedConfigs[0]?.worktreeSetupCommand, undefined);
-    assert.equal(capturedConfigs[0]?.finalVerifyCommands, undefined);
+
+    // 1b. Headless mode with --trust-project-commands honors them for that run without persisting trust
+    const cHeadless = makeFakeCtx({ hasUI: false });
+    await troopCmd.handler(
+      'run --yes --trust-project-commands --worker-model openai/gpt-5 "Headless goal"',
+      cHeadless.ctx,
+    );
+    assert.equal(cHeadless.confirmCalls.length, 0);
+    assert.equal(capturedConfigs[0]?.worktreeSetupCommand, "npm ci --offline");
+    assert.deepEqual(capturedConfigs[0]?.finalVerifyCommands, ["npm test"]);
     assert.equal(capturedConfigs[0]?.maxConcurrency, 5);
     assert.equal(capturedConfigs[0]?.proposalPolicy, "auto_admit");
     assert.deepEqual(capturedConfigs[0]?.roleModels, {
       "troop-scout": { model: "anthropic/claude-opus-4", thinking: "high" },
-      "troop-worker": { model: "openai/gpt-5", thinking: "high" },
+      // CLI --worker-model without :thinking falls back to profile default ("medium")
+      "troop-worker": { model: "openai/gpt-5", thinking: "medium" },
+      "troop-verifier": { thinking: "medium" },
     });
+    assert.equal(loadGlobalConfig(userConfigOpts).trustedProjectCommands, undefined);
 
     // 2. Interactive mode: user rejects trust prompt -> shell commands still ignored, not saved
     await ctrl.failRun("reset");
     const cReject = makeFakeCtx({
       hasUI: true,
       confirms: [false],
-      selects: ["Approve & start swarm"],
+      selects: ["Approve & run"],
     });
     await troopCmd.handler('plan "Interactive reject trust"', cReject.ctx);
     assert.equal(cReject.confirmCalls.length, 1);
@@ -2762,7 +2582,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     const cApprove = makeFakeCtx({
       hasUI: true,
       confirms: [true],
-      selects: ["Approve & start swarm"],
+      selects: ["Approve & run"],
     });
     await troopCmd.handler('plan "Interactive approve trust"', cApprove.ctx);
     assert.equal(cApprove.confirmCalls.length, 1);
@@ -2772,7 +2592,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     await ctrl.failRun("reset");
     const cSecond = makeFakeCtx({
       hasUI: true,
-      selects: ["Approve & start swarm"],
+      selects: ["Approve & run"],
     });
     await troopCmd.handler('plan "Second run trusted"', cSecond.ctx);
     assert.equal(cSecond.confirmCalls.length, 0);
@@ -2788,7 +2608,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     const cChanged = makeFakeCtx({
       hasUI: true,
       confirms: [true],
-      selects: ["Approve & start swarm"],
+      selects: ["Approve & run"],
     });
     await troopCmd.handler('plan "Changed commands re-prompt"', cChanged.ctx);
     assert.equal(cChanged.confirmCalls.length, 1);
@@ -2835,21 +2655,29 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       "configure set worker.model anthropic/claude-sonnet-4:medium",
       cDirect.ctx,
     );
+    await troopCmd.handler("configure set profile thorough", cDirect.ctx);
     await troopCmd.handler("configure set maxConcurrency 3 --project", cDirect.ctx);
     await troopCmd.handler("configure show", cDirect.ctx);
     assert.ok(
       cDirect.notifications.some(
         (n) =>
-          /worker\.model: anthropic\/claude-sonnet-4 \[global\]/.test(n.message) &&
-          /worker\.thinking: medium \[global\]/.test(n.message) &&
+          /Profile: thorough \[global\]/.test(n.message) &&
+          /worker\.model: anthropic\/claude-sonnet-4:medium \[global\]/.test(n.message) &&
           /maxConcurrency: 3 \[project\]/.test(n.message),
       ),
     );
 
+    // Retired key fails with actionable error
     await troopCmd.handler("configure unset worker.thinking", cDirect.ctx);
-    assert.deepEqual(loadGlobalConfig(userConfigOpts), {
-      roleModels: { "troop-worker": { model: "anthropic/claude-sonnet-4" } },
-    });
+    assert.ok(
+      cDirect.notifications.some(
+        (n) => n.type === "error" && /was retired/.test(n.message),
+      ),
+    );
+
+    await troopCmd.handler("configure unset worker.model", cDirect.ctx);
+    await troopCmd.handler("configure unset profile", cDirect.ctx);
+    assert.deepEqual(loadGlobalConfig(userConfigOpts), {});
 
     await troopCmd.handler("configure reset --project", cDirect.ctx);
     assert.deepEqual(loadProjectConfig(repoRoot), {});
@@ -2864,11 +2692,19 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       ),
     );
 
-    // 2. Interactive TUI wizard:
-    // - Pick Models & Thinking -> Scout -> select available model from ctx.modelRegistry + thinking "high"
-    // - Switch scope -> project -> Execution & Guardrails -> proposalPolicy -> auto_admit
-    // - Open JSON in editor with invalid JSON (rejected, file preserved), then valid JSON (saved)
+    // 2. Slimmed 6-choice Tier-1 interactive wizard:
+    // - Pick Profile -> fast (shows exact implied settings)
+    // - Pick Model -> [Customize scout / worker / verifier roles] -> scout -> anthropic/claude-opus-4 from modelRegistry
+    // - Pick Budget -> $10
+    // - Pick Final verify commands in global scope -> blocked (project-only guard!)
+    // - Open JSON in editor (global) with finalVerifyCommands -> blocked (project-only guard!)
+    // - Switch scope -> project -> Final verify commands -> Use detected (from package.json!)
+    // - Open JSON in editor (project) with invalid JSON (rejected), then valid JSON (saved)
     // - Show effective config -> Reset project config -> Done
+    fs.writeFileSync(
+      path.join(repoRoot, "package.json"),
+      JSON.stringify({ scripts: { typecheck: "tsc --noEmit", test: "node --test" } }),
+    );
     const cWiz = makeFakeCtx({
       hasUI: true,
       availableModels: [
@@ -2876,27 +2712,30 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
         { provider: "openai", id: "gpt-5" },
       ],
       selects: [
-        // Main menu (global)
-        "Models & Thinking",
-        // Models submenu -> Scout
-        "Scout: inherit",
-        // Model picker -> pick from modelRegistry
+        // Main menu (global): Profile
+        "Profile: inherit",
+        "fast — thinking low · fresh verifier off · proposals auto_admit · plan gate off · auto-remediations 1",
+        // Main menu (global): Model -> roles submenu -> scout -> pick from modelRegistry -> Back
+        "Model: inherit",
+        "[Customize scout / worker / verifier roles]",
+        "scout: inherit",
         "anthropic/claude-opus-4",
-        // Thinking picker -> high
-        "high",
-        // Back to main menu
         "Back",
+        // Main menu (global): Budget -> $10
+        "Budget: inherit",
+        "$10",
+        // Main menu (global): Final verify commands -> blocked in global scope
+        "Final verify commands (project only): n/a in global scope",
+        // Main menu (global): Open JSON in editor -> tries to save finalVerifyCommands into global -> blocked
+        "Open JSON in editor (advanced Tier-2 keys)",
         // Switch to project scope
         "Switch scope -> project (.pi/troop.json)",
-        // Execution & Guardrails
-        "Execution & Guardrails",
-        "proposalPolicy (unset)",
-        "auto_admit",
-        "Back",
-        // Open JSON in editor (invalid JSON first)
-        "Open JSON in editor",
-        // Open JSON in editor (valid JSON second)
-        "Open JSON in editor",
+        // Final verify commands (project) -> Use detected
+        "Final verify commands (project only): inherit",
+        "Use detected: npm run typecheck ; npm test",
+        // Open JSON in editor (invalid JSON first, then valid JSON)
+        "Open JSON in editor (advanced Tier-2 keys)",
+        "Open JSON in editor (advanced Tier-2 keys)",
         // Show effective config
         "Show effective config",
         // Reset project config
@@ -2905,6 +2744,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
         "Done",
       ],
       editors: [
+        JSON.stringify({ finalVerifyCommands: ["npm test"] }, null, 2),
         "{ invalid json",
         JSON.stringify({ proposalPolicy: "auto_admit", maxConcurrency: 2 }, null, 2),
       ],
@@ -2913,12 +2753,30 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
 
     await troopCmd.handler("configure", cWiz.ctx);
 
-    // Global config got scout model + thinking from modelRegistry picker
+    assert.equal(loadGlobalConfig(userConfigOpts).profile, "fast");
+    assert.equal(loadGlobalConfig(userConfigOpts).maxBudgetUsd, 10);
     assert.deepEqual(loadGlobalConfig(userConfigOpts).roleModels?.["troop-scout"], {
       model: "anthropic/claude-opus-4",
-      thinking: "high",
     });
-    // Invalid editor JSON notified error
+    assert.equal(loadGlobalConfig(userConfigOpts).finalVerifyCommands, undefined);
+    // Project-only guard warned on menu selection and rejected global JSON save
+    assert.ok(
+      cWiz.notifications.some(
+        (n) =>
+          n.type === "warning" &&
+          /finalVerifyCommands is project-only/.test(n.message),
+      ),
+    );
+    assert.ok(
+      cWiz.notifications.some(
+        (n) =>
+          n.type === "error" &&
+          /finalVerifyCommands is project-only and cannot be saved to the global config/.test(
+            n.message,
+          ),
+      ),
+    );
+    // Invalid project editor JSON notified error
     assert.ok(
       cWiz.notifications.some(
         (n) => n.type === "error" && /Invalid project config JSON/.test(n.message),
@@ -2935,70 +2793,21 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     // Reset cleared project config
     assert.deepEqual(loadProjectConfig(repoRoot), {});
 
-    // 3. Optional caps (tool budgets, maxTotalSpawns, maxBudgetUsd) in direct /troop configure and TUI wizard
+    // 3. Direct CLI /troop configure set/show for Tier-2 caps
     await troopCmd.handler("configure set scoutToolBudget 25/40", cDirect.ctx);
     await troopCmd.handler("configure set verifierToolBudget 15", cDirect.ctx);
-    await troopCmd.handler("configure set maxTotalSpawns 40", cDirect.ctx);
     await troopCmd.handler("configure set maxBudgetUsd 12.5", cDirect.ctx);
     await troopCmd.handler("configure set subagentTimeoutMs 600000", cDirect.ctx);
     await troopCmd.handler("configure set scoutToolBudget none --project", cDirect.ctx);
-    await troopCmd.handler("configure set maxTotalSpawns none --project", cDirect.ctx);
     await troopCmd.handler("configure set maxBudgetUsd unlimited --project", cDirect.ctx);
     await troopCmd.handler("configure set subagentTimeoutMs none --project", cDirect.ctx);
     await troopCmd.handler("configure show", cDirect.ctx);
     const lastShow = cDirect.notifications[cDirect.notifications.length - 1]!.message;
     assert.match(lastShow, /scoutToolBudget: \(unlimited\) \[project\]/);
     assert.match(lastShow, /verifierToolBudget: 15 \[global\]/);
-    assert.match(lastShow, /maxTotalSpawns: \(unlimited\) \[project\]/);
     assert.match(lastShow, /maxBudgetUsd: \(unlimited\) \[project\]/);
     assert.match(lastShow, /subagentTimeoutMs: \(unlimited\) \[project\]/);
     assert.equal(lastShow.includes("[object Object]"), false);
-
-    // TUI wizard displays "25/40" / "40" / "600000" / "unlimited" cleanly and prefills round-trippable strings
-    const cBudgetWiz = makeFakeCtx({
-      hasUI: true,
-      selects: [
-        // Global -> Execution & Guardrails -> edit scoutToolBudget (25/40) -> 30/50, maxTotalSpawns (40) -> 60, subagentTimeoutMs (600000) -> 900000
-        "Execution & Guardrails",
-        "scoutToolBudget (25/40)",
-        "maxTotalSpawns (40)",
-        "subagentTimeoutMs (600000)",
-        "Back",
-        // Switch to project -> Execution & Guardrails -> inspect unlimited overrides -> clear to unset
-        "Switch scope -> project (.pi/troop.json)",
-        "Execution & Guardrails",
-        "scoutToolBudget (unlimited)",
-        "maxTotalSpawns (unlimited)",
-        "maxBudgetUsd (unlimited)",
-        "subagentTimeoutMs (unlimited)",
-        "Back",
-        "Done",
-      ],
-      inputs: ["30/50", "60", "900000", "", "", "unlimited", ""],
-    });
-    await troopCmd.handler("configure", cBudgetWiz.ctx);
-    assert.equal(cBudgetWiz.inputCalls[0]?.prefill, "25/40");
-    assert.equal(cBudgetWiz.inputCalls[1]?.prefill, "40");
-    assert.equal(cBudgetWiz.inputCalls[2]?.prefill, "600000");
-    assert.equal(cBudgetWiz.inputCalls[3]?.prefill, "unlimited");
-    assert.equal(cBudgetWiz.inputCalls[4]?.prefill, "unlimited");
-    assert.equal(cBudgetWiz.inputCalls[5]?.prefill, "unlimited");
-    assert.equal(cBudgetWiz.inputCalls[6]?.prefill, "unlimited");
-    assert.deepEqual(loadGlobalConfig(userConfigOpts).scoutToolBudget, {
-      soft: 30,
-      hard: 50,
-    });
-    assert.equal(loadGlobalConfig(userConfigOpts).maxTotalSpawns, 60);
-    assert.equal(loadGlobalConfig(userConfigOpts).subagentTimeoutMs, 900_000);
-    assert.equal("scoutToolBudget" in loadProjectConfig(repoRoot), false);
-    assert.equal("maxTotalSpawns" in loadProjectConfig(repoRoot), false);
-    assert.equal("subagentTimeoutMs" in loadProjectConfig(repoRoot), false);
-    assert.equal(loadProjectConfig(repoRoot).maxBudgetUsd, null);
-    for (const sc of cBudgetWiz.selectCalls) {
-      for (const opt of sc.options) {
-        assert.equal(opt.includes("[object Object]"), false);
-      }
-    }
   });
 
   it("retries session_start reconciliation cleanly on transient no_active_session RPC errors without emitting an error toast", async () => {
@@ -3156,14 +2965,14 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     );
   });
 
-  it("supports /troop review, /troop approve, and actionable --yes freeze failure recovery", async () => {
+  it("supports bare /troop contract review, /troop approve, and actionable --yes freeze failure recovery", async () => {
     delete process.env.PI_SUBAGENT_CHILD;
 
-    // 1. --yes freeze failure catches error cleanly with recovery guidance, then /troop review edits config & approves
+    // 1. --yes freeze failure catches error cleanly with recovery guidance, then bare /troop edits contracts.md & approves
     {
       const { pi, commands } = makeFakePi();
       const badDraft = makeDraft({
-        suggestedPreserveVerifyCachePaths: ["android/.gradle"],
+        contractsMarkdown: "# Broken Contract\nBROKEN_TOKEN\n",
       });
       const { ctrl, calls } = makeFakeController(
         makeSnapshot({
@@ -3175,10 +2984,8 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       );
       const origFreeze = ctrl.approveAndFreeze.bind(ctrl);
       ctrl.approveAndFreeze = async (draft, overrides) => {
-        if (draft.suggestedPreserveVerifyCachePaths?.includes("android/.gradle")) {
-          throw new Error(
-            'preserveVerifyCachePath "android/.gradle" is not ignored by Git (.gitignore)',
-          );
+        if (draft.contractsMarkdown.includes("BROKEN_TOKEN")) {
+          throw new Error("contract contains unresolved BROKEN_TOKEN");
         }
         return origFreeze(draft, overrides);
       };
@@ -3203,50 +3010,45 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
         cYes.notifications.some(
           (n) =>
             n.type === "error" &&
-            /Contract freeze failed:.*android\/\.gradle.*Run \/troop review to inspect\/edit the draft, or \/troop abort\./.test(
+            /Contract freeze failed:.*BROKEN_TOKEN.*Run bare \/troop to review\/edit the draft, or \/troop abort\./.test(
               n.message,
             ),
         ),
       );
       assert.equal(ctrl.getSnapshot().run.status, "contract_review");
 
-      // /troop approve also catches freeze failure cleanly and guides user to /troop review or /troop abort
+      // /troop approve also catches freeze failure cleanly and guides user to bare /troop or /troop abort
       const cApproveFail = makeFakeCtx({ hasUI: true });
       await troopCmd.handler("approve", cApproveFail.ctx);
       assert.ok(
         cApproveFail.notifications.some(
           (n) =>
             n.type === "error" &&
-            /Contract freeze failed:.*android\/\.gradle.*\/troop review.*\/troop abort/.test(
+            /Contract freeze failed:.*BROKEN_TOKEN.*bare \/troop.*\/troop abort/.test(
               n.message,
             ),
         ),
       );
       assert.equal(ctrl.getSnapshot().run.status, "contract_review");
 
-      // /troop review opens contract review gate, lets user edit config block to remove bad cache path, and approves
-      const fixedEditorText = serializeContractReviewForEditor(badDraft).replace(
-        '"android/.gradle"',
-        "",
-      );
-      const fixedEditorClean = fixedEditorText.replace(
-        /"suggestedPreserveVerifyCachePaths": \[\s*\]/,
-        '"suggestedPreserveVerifyCachePaths": []',
-      );
+      // Bare /troop opens Review contracts -> Edit contracts.md in $EDITOR (pure markdown) -> Approve & run
       const cReview = makeFakeCtx({
         hasUI: true,
-        selects: ["Edit contracts.md", "Approve & start swarm"],
-        editors: [fixedEditorClean],
+        selects: [
+          "Review contracts",
+          "Edit contracts.md in $EDITOR",
+          "Approve & run",
+        ],
+        editors: ["# Fixed Contract\nAll clean.\n"],
       });
-      await troopCmd.handler("review", cReview.ctx);
+      await troopCmd.handler("", cReview.ctx);
+      assert.equal(cReview.editorCalls[0]?.prefill, badDraft.contractsMarkdown);
       assert.equal(ctrl.getSnapshot().run.status, "running");
-      // mode: "plan" should NOT block on waitUntilSettled
-      assert.equal(calls.filter((c) => c.method === "waitUntilSettled").length, 0);
       const freezeCall = calls.find((c) => c.method === "approveAndFreeze");
       assert.ok(freezeCall);
-      assert.deepEqual(
-        (freezeCall.args[0] as ScoutDraft).suggestedPreserveVerifyCachePaths,
-        [],
+      assert.equal(
+        (freezeCall.args[0] as ScoutDraft).contractsMarkdown,
+        "# Fixed Contract\nAll clean.",
       );
       assert.ok(
         cReview.notifications.some((n) => /approved and running/.test(n.message)),
@@ -3286,7 +3088,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       );
     }
 
-    // 3. /troop review and /troop approve error cleanly when run is not in contract_review or missing persisted draft
+    // 3. /troop approve errors cleanly when run is not in contract_review or missing persisted draft; /troop review is removed
     {
       const { pi: piRunning, commands: cmdsRunning } = makeFakePi();
       const { ctrl: runningCtrl } = makeFakeController(
@@ -3306,7 +3108,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       await cmdsRunning.get("troop")!.handler("approve", cRunning.ctx);
       assert.ok(
         cRunning.notifications.some(
-          (n) => n.type === "error" && /Cannot review contracts.*running/.test(n.message),
+          (n) => n.type === "error" && /\/troop review was removed/.test(n.message),
         ),
       );
       assert.ok(
@@ -3328,16 +3130,11 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       })(piNoDraft);
 
       const cNoDraft = makeFakeCtx();
-      await cmdsNoDraft.get("troop")!.handler("review", cNoDraft.ctx);
       await cmdsNoDraft.get("troop")!.handler("approve", cNoDraft.ctx);
       assert.ok(
         cNoDraft.notifications.some(
           (n) => n.type === "error" && /no persisted draft found/i.test(n.message),
         ),
-      );
-      assert.equal(
-        cNoDraft.notifications.filter((n) => n.type === "error").length,
-        2,
       );
     }
   });
@@ -3363,41 +3160,22 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       assert.deepEqual(hasOwnCmd.configOverrides, {});
     }
 
-    // 2. Editor codec: inline marker mention does NOT truncate; duplicate & overlapping markers fail cleanly
+    // 2. Pure markdown editor preserves raw HTML comments verbatim without fragile composite markers
     const baseDraft = makeDraft({
       contractsMarkdown:
         "# Contracts\nDo not confuse inline `<!-- pi-troop:contracts:end -->` mentions.\nAfter mention.",
     });
-    const serialized = serializeContractReviewForEditor(baseDraft);
-    const parsedInline = parseContractReviewFromEditor(serialized, baseDraft);
-    assert.equal(parsedInline.ok, true);
-    if (parsedInline.ok) {
-      assert.equal(parsedInline.draft.contractsMarkdown, baseDraft.contractsMarkdown);
-    }
-    const dupEnd = serialized.replace(
-      "After mention.",
-      "After mention.\n<!-- pi-troop:contracts:end -->",
+    const parsedRaw = parseEditedContractsMarkdown(
+      `${baseDraft.contractsMarkdown}\n<!-- custom note -->`,
+      baseDraft,
     );
-    const parsedDup = parseContractReviewFromEditor(dupEnd, baseDraft);
-    assert.equal(parsedDup.ok, false);
-    if (!parsedDup.ok) {
-      assert.match(parsedDup.error, /Duplicate/);
-    }
-    const overlapping = [
-      "<!-- pi-troop:contracts:start -->",
-      "# Contracts",
-      "<!-- pi-troop:tasks:json:start -->",
-      "<!-- pi-troop:contracts:end -->",
-      "[]",
-      "<!-- pi-troop:tasks:json:end -->",
-    ].join("\n");
-    const parsedOverlap = parseContractReviewFromEditor(overlapping, baseDraft);
-    assert.equal(parsedOverlap.ok, false);
-    if (!parsedOverlap.ok) {
-      assert.match(parsedOverlap.error, /Overlapping/);
+    assert.equal(parsedRaw.ok, true);
+    if (parsedRaw.ok) {
+      assert.equal(parsedRaw.changed, true);
+      assert.match(parsedRaw.draft.contractsMarkdown, /<!-- custom note -->/);
     }
 
-    // 3. Pressing Escape (undefined) in contract_review does NOT abort the scouted run
+    // 3. Pressing Escape (undefined) in contract_review prompts [Keep draft paused | Abort draft]
     delete process.env.PI_SUBAGENT_CHILD;
     const { pi, commands } = makeFakePi();
     const { ctrl, calls } = makeFakeController(
@@ -3417,22 +3195,38 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     })(pi);
     const troopCmd = commands.get("troop")!;
 
-    // Escape on non-recommended prompt
-    const ctxEsc1 = makeFakeCtx({ selects: [undefined] });
+    // Escape on non-recommended prompt -> Keep draft paused
+    const ctxEsc1 = makeFakeCtx({ selects: [undefined, "Keep draft paused"] });
     await troopCmd.handler("plan Small task", ctxEsc1.ctx);
     assert.equal(calls.some((c) => c.method === "abort"), false);
-    assert.ok(ctxEsc1.notifications.some((n) => /Left run in contract_review/.test(n.message)));
+    assert.deepEqual(ctxEsc1.selectCalls[1]?.options, [
+      "Keep draft paused",
+      "Abort draft",
+    ]);
+    assert.ok(ctxEsc1.notifications.some((n) => /Left run paused in contract_review/.test(n.message)));
 
-    // Escape on main Contract Review prompt
+    // Escape on main Contract Review prompt -> Abort draft aborts cleanly
     currentDraft = makeDraft();
-    const ctxEsc2 = makeFakeCtx({ selects: [undefined] });
+    const ctxEsc2 = makeFakeCtx({ selects: [undefined, "Abort draft"] });
     await troopCmd.handler("plan Normal task", ctxEsc2.ctx);
-    assert.equal(calls.some((c) => c.method === "abort"), false);
-    assert.ok(ctxEsc2.notifications.some((n) => /Left run in contract_review/.test(n.message)));
+    assert.equal(calls.some((c) => c.method === "abort"), true);
+    assert.ok(ctxEsc2.notifications.some((n) => /Swarm draft aborted/.test(n.message)));
 
     // 4. Successful auto-apply + clean transitions to the calm 1-line warm/ready widget
-    const ctxApply = makeFakeCtx({ selects: ["Approve & start swarm"] });
-    await troopCmd.handler("run Auto-apply widget clear", ctxApply.ctx);
+    const { ctrl: applyCtrl } = makeFakeController(
+      makeSnapshot({ run: makeRun({ status: "contract_review" }) }),
+    );
+    const { pi: piApply, commands: cmdsApply } = makeFakePi();
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => null,
+      startScout: async () => ({ controller: applyCtrl, draft: makeDraft() }),
+    })(piApply);
+    const ctxApply = makeFakeCtx({ selects: ["Approve & run"] });
+    await cmdsApply.get("troop")!.handler("run Auto-apply widget clear", ctxApply.ctx);
     await new Promise((r) => setImmediate(r));
     const landedWidgetLines = ctxApply.renderWidgetEntry(
       ctxApply.widgets[ctxApply.widgets.length - 1],
@@ -3444,10 +3238,13 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       undefined,
     );
 
-    // 5. Pressing Escape (undefined) on proposal rejection reason cancels rejection
+    // 5. Pressing Escape (undefined) on proposal rejection reason cancels rejection (via bare /troop hub)
     const { pi: piProp, commands: cmdsProp } = makeFakePi();
     const { ctrl: propCtrl, calls: propCalls } = makeFakeController(
-      makeSnapshot({ run: makeRun({ status: "paused", pauseReason: "proposal_review" }) }),
+      makeSnapshot({
+        run: makeRun({ status: "paused", pauseReason: "proposal_review" }),
+        pendingProposalsCount: 1,
+      }),
       {
         proposals: [
           {
@@ -3480,10 +3277,10 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       openActive: async () => propCtrl,
     })(piProp);
     const ctxProp = makeFakeCtx({
-      selects: ["Reject prop-1: Follow-up", "Done"],
+      selects: ["Review proposals", "Reject prop-1: Follow-up", "Done"],
       inputs: [undefined],
     });
-    await cmdsProp.get("troop")!.handler("proposals", ctxProp.ctx);
+    await cmdsProp.get("troop")!.handler("", ctxProp.ctx);
     assert.equal(propCalls.some((c) => c.method === "rejectProposal"), false);
   });
 
@@ -3625,8 +3422,8 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     );
     assert.match(integratedLines[0], /2\/3.*1 active/);
 
-    // 3. /troop inspect & /troop logs commands
-    await troopCmd.handler("inspect t1", c1.ctx);
+    // 3. /troop status <taskId> & /troop status --logs commands
+    await troopCmd.handler("status t1", c1.ctx);
     assert.ok(
       c1.notifications.some(
         (n) =>
@@ -3636,7 +3433,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       ),
     );
 
-    await troopCmd.handler("logs 2", c1.ctx);
+    await troopCmd.handler("status --logs 2", c1.ctx);
     assert.deepEqual(
       calls.find((c) => c.method === "getRecentAuditEvents")?.args,
       [2],
@@ -3664,7 +3461,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       },
     ]);
 
-    // 5. Terminal runs support /troop inspect and /troop logs via openLatestRun
+    // 5. Terminal runs support /troop status <taskId> and /troop status --logs via openLatestRun
     const { pi: piTerm, commands: cmdsTerm } = makeFakePi();
     const { ctrl: termCtrl, calls: termCalls } = makeFakeController(
       makeSnapshot({ run: makeRun({ status: "completed" }) }),
@@ -3679,8 +3476,8 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       openLatestRun: async () => termCtrl,
     })(piTerm);
     const cTerm = makeFakeCtx();
-    await cmdsTerm.get("troop")!.handler("inspect t0", cTerm.ctx);
-    await cmdsTerm.get("troop")!.handler("logs", cTerm.ctx);
+    await cmdsTerm.get("troop")!.handler("status t0", cTerm.ctx);
+    await cmdsTerm.get("troop")!.handler("status --logs", cTerm.ctx);
     assert.deepEqual(
       termCalls.map((c) => c.method),
       ["inspectTask", "getRecentAuditEvents"],
