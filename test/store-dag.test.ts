@@ -17,6 +17,10 @@ import {
   validateDag,
 } from "../src/dag.ts";
 import {
+  arbitrateAttemptProposalsOnIntegrate,
+  arbitrateDeferredProposals,
+} from "../src/proposals.ts";
+import {
   TroopStore,
   MAX_BLACKBOARD_ENTRIES_PER_ATTEMPT,
   MAX_BLACKBOARD_SUMMARY_LENGTH,
@@ -1195,5 +1199,241 @@ describe("Lease scheduler, anti-starvation, and merge-queue backpressure", () =>
       { taskId: "t_failed", status: "failed", leaseHeld: false },
     ]);
     assert.deepEqual(res.missing, ["t_missing"]);
+  });
+
+  it("persists additive autonomy columns (autoRemediationsUsed, autoAmendmentsUsed, lastFailureSignature) and migrates legacy DBs", () => {
+    const repo = makeTempRepo();
+    const store = new TroopStore(repo, "auto-cols");
+    try {
+      const created = store.createRun({
+        goal: "Autonomy state test",
+        baseCommit: "abc123",
+      });
+      assert.equal(created.autoRemediationsUsed, 0);
+      assert.equal(created.autoAmendmentsUsed, 0);
+      assert.equal(created.lastFailureSignature, undefined);
+
+      const updated = store.updateRun({
+        autoRemediationsUsed: 2,
+        autoAmendmentsUsed: 1,
+        lastFailureSignature: "sig-deadbeef",
+      });
+      assert.equal(updated.autoRemediationsUsed, 2);
+      assert.equal(updated.autoAmendmentsUsed, 1);
+      assert.equal(updated.lastFailureSignature, "sig-deadbeef");
+    } finally {
+      store.close();
+    }
+
+    // Survives reopen and clears lastFailureSignature cleanly
+    const reopened = new TroopStore(repo, "auto-cols");
+    try {
+      const loaded = reopened.getRun()!;
+      assert.equal(loaded.autoRemediationsUsed, 2);
+      assert.equal(loaded.autoAmendmentsUsed, 1);
+      assert.equal(loaded.lastFailureSignature, "sig-deadbeef");
+
+      const cleared = reopened.updateRun({ lastFailureSignature: null });
+      assert.equal(cleared.lastFailureSignature, undefined);
+      assert.equal(reopened.getRun()!.lastFailureSignature, undefined);
+    } finally {
+      reopened.close();
+    }
+
+    // Legacy DB without the 3 additive columns migrates cleanly via ensureAdditiveColumns
+    const legacyRepo = makeTempRepo();
+    const legacyDir = getRunDir(legacyRepo, "legacy-auto");
+    const initStore = new TroopStore(legacyRepo, "legacy-auto");
+    initStore.close();
+    const dbPath = path.join(legacyDir, "state.sqlite");
+    const raw = new DatabaseSync(dbPath);
+    try {
+      raw.exec("DROP TABLE runs;");
+      raw.exec(`
+        CREATE TABLE runs (
+          id TEXT PRIMARY KEY,
+          schema_version INTEGER NOT NULL,
+          goal TEXT NOT NULL,
+          base_commit TEXT NOT NULL,
+          integration_branch TEXT NOT NULL,
+          expected_integration_sha TEXT NOT NULL,
+          contract_version INTEGER NOT NULL,
+          contract_sha256 TEXT NOT NULL,
+          status TEXT NOT NULL,
+          pause_reason TEXT,
+          config_json TEXT NOT NULL,
+          budget_json TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+      `);
+      raw
+        .prepare(
+          `INSERT INTO runs (
+            id, schema_version, goal, base_commit, integration_branch,
+            expected_integration_sha, contract_version, contract_sha256,
+            status, pause_reason, config_json, budget_json, created_at, updated_at
+          ) VALUES (?, 1, 'Legacy', 'abc', 'troop/legacy-auto/integration', 'abc', 1, 'h', 'paused', 'user', ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`,
+        )
+        .run(
+          "legacy-auto",
+          JSON.stringify(resolveRunConfig()),
+          JSON.stringify({ spawnsUsed: 0, inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }),
+        );
+    } finally {
+      raw.close();
+    }
+
+    const migrated = new TroopStore(legacyRepo, "legacy-auto");
+    try {
+      const r = migrated.getRun()!;
+      assert.equal(r.autoRemediationsUsed, 0);
+      assert.equal(r.autoAmendmentsUsed, 0);
+      assert.equal(r.lastFailureSignature, undefined);
+      const patched = migrated.updateRun({
+        autoRemediationsUsed: 1,
+        lastFailureSignature: "sig-1",
+      });
+      assert.equal(patched.autoRemediationsUsed, 1);
+      assert.equal(patched.lastFailureSignature, "sig-1");
+    } finally {
+      migrated.close();
+    }
+  });
+
+  it("handles non-spliceable proposal blocks safely: defers running/leased targets and converts integrated targets to dependsOn", () => {
+    const repo = makeTempRepo();
+    const store = new TroopStore(repo, "prop-blocks");
+    try {
+      store.createRun({
+        goal: "Safe proposal blocks",
+        baseCommit: "abc",
+        config: { proposalPolicy: "auto_admit" },
+      });
+      store.insertTasks([
+        {
+          id: "t1",
+          title: "Proposer",
+          description: "Proposes followups",
+          dependsOn: [],
+          ownedPaths: ["src/t1.ts"],
+          acceptanceCriteria: ["ok"],
+          status: "integrated",
+        },
+        {
+          id: "t_int",
+          title: "Already integrated",
+          description: "Integrated",
+          dependsOn: [],
+          ownedPaths: ["src/int.ts"],
+          acceptanceCriteria: ["ok"],
+          status: "integrated",
+        },
+        {
+          id: "t_run",
+          title: "Running target",
+          description: "Still running",
+          dependsOn: [],
+          ownedPaths: ["src/run.ts"],
+          acceptanceCriteria: ["ok"],
+          status: "running",
+          leaseHeld: true,
+        },
+        {
+          id: "t_retry",
+          title: "Verifying target that will retry",
+          description: "In verifying",
+          dependsOn: [],
+          ownedPaths: ["src/retry.ts"],
+          acceptanceCriteria: ["ok"],
+          status: "verifying",
+          leaseHeld: true,
+        },
+      ]);
+
+      // 1) Proposal blocking already-integrated target -> converts blocks: ["t_int"] to dependsOn: ["t1", "t_int"]
+      store.createProposal({
+        id: "prop-int",
+        proposedByTaskId: "t1",
+        proposedByAttempt: 1,
+        title: "Followup on integrated",
+        description: "Clean follow-up",
+        dependsOn: ["t1"],
+        blocks: ["t_int"],
+        ownedPaths: ["src/int_followup.ts"],
+        acceptanceCriteria: ["ok"],
+        rationale: "t_int already integrated",
+      });
+
+      // 2) Proposal blocking running target -> MUST defer (never invert while running)
+      store.createProposal({
+        id: "prop-run",
+        proposedByTaskId: "t1",
+        proposedByAttempt: 1,
+        title: "Wait for running",
+        description: "Must wait until t_run settles",
+        dependsOn: ["t1"],
+        blocks: ["t_run"],
+        ownedPaths: ["src/run_followup.ts"],
+        acceptanceCriteria: ["ok"],
+        rationale: "t_run is running",
+      });
+
+      // 3) Proposal blocking verifying target -> MUST defer, then splice if t_retry becomes spliceable
+      store.createProposal({
+        id: "prop-splice",
+        proposedByTaskId: "t1",
+        proposedByAttempt: 1,
+        title: "Prerequisite before retry",
+        description: "Splice if t_retry resets",
+        dependsOn: ["t1"],
+        blocks: ["t_retry"],
+        ownedPaths: ["src/prereq.ts"],
+        acceptanceCriteria: ["ok"],
+        rationale: "t_retry is verifying",
+      });
+
+      const cfg = {
+        proposalPolicy: "auto_admit" as const,
+        maxProposalDepth: 2,
+        maxProposedTasksPerRun: 8,
+        protectedPaths: [...DEFAULT_PROTECTED_PATHS],
+      };
+
+      const arb1 = store.transaction(() =>
+        arbitrateAttemptProposalsOnIntegrate(store, "prop-blocks", "t1", 1, cfg),
+      );
+      assert.equal(arb1.autoAdmitted.length, 1);
+      assert.equal(arb1.autoAdmitted[0]!.proposal.id, "prop-int");
+      assert.deepEqual(arb1.autoAdmitted[0]!.task.dependsOn, ["t1", "t_int"]);
+      assert.deepEqual(arb1.autoAdmitted[0]!.convertedBlocksToDeps, ["t_int"]);
+      assert.equal(arb1.deferred?.length, 2);
+      assert.equal(arb1.pendingReview.length, 0);
+      assert.equal(store.getProposal("prop-run")?.status, "pending");
+      assert.equal(store.getProposal("prop-splice")?.status, "pending");
+
+      // Once t_run integrates -> prop-run converts to dependsOn: ["t1", "t_run"] and auto-admits!
+      store.updateTask("t_run", { status: "integrated", leaseHeld: false });
+      // Once t_retry becomes spliceable (ready, unleased) -> prop-splice splices BEFORE t_retry!
+      store.updateTask("t_retry", { status: "ready", leaseHeld: false });
+
+      const arb2 = store.transaction(() =>
+        arbitrateDeferredProposals(store, "prop-blocks", cfg),
+      );
+      assert.equal(arb2.autoAdmitted.length, 2);
+      const runAdmitted = arb2.autoAdmitted.find((a) => a.proposal.id === "prop-run")!;
+      assert.deepEqual(runAdmitted.task.dependsOn, ["t1", "t_run"]);
+      assert.deepEqual(runAdmitted.convertedBlocksToDeps, ["t_run"]);
+
+      const spliceAdmitted = arb2.autoAdmitted.find(
+        (a) => a.proposal.id === "prop-splice",
+      )!;
+      assert.deepEqual(spliceAdmitted.task.dependsOn, ["t1"]);
+      const tRetryAfter = store.getTask("t_retry")!;
+      assert.ok(tRetryAfter.dependsOn.includes(spliceAdmitted.task.id));
+      assert.equal(tRetryAfter.status, "pending");
+    } finally {
+      store.close();
+    }
   });
 });

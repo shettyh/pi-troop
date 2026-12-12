@@ -857,9 +857,22 @@ export async function runReferenceSmoke(
           `Expected UDS bridge socket to be re-bound after openRun() in scenario "${scenario.id}"`,
         );
       }
-      if (controller.store.getRun()?.pauseReason !== "recovered") {
+      if (controller.store.getRun()?.status !== "running") {
         throw new Error(
-          `Expected pauseReason="recovered" after /reload, got "${controller.store.getRun()?.pauseReason ?? "none"}"`,
+          `Expected status="running" after clean /reload auto-resume, got "${controller.store.getRun()?.status ?? "none"}" (pauseReason=${controller.store.getRun()?.pauseReason ?? "none"})`,
+        );
+      }
+      if (
+        !controller.store
+          .readEvents()
+          .some(
+            (e) =>
+              e.type === "recovery_action" &&
+              e.action === "auto_reload_resumed",
+          )
+      ) {
+        throw new Error(
+          `Expected auto_reload_resumed audit event after clean /reload in scenario "${scenario.id}"`,
         );
       }
       if (controller.store.getTask(survivingTaskId)?.status !== "running") {
@@ -912,7 +925,8 @@ export async function runReferenceSmoke(
         );
       }
 
-      // Apply surviving worker edits and complete into queued_for_merge, then resume.
+      // Apply surviving worker edits and complete; clean /reload auto-resumed the run
+      // so the merge lane picks it up automatically without manual controller.resume().
       applyReferenceStepFiles(captured.req.cwd, captured.step);
       survivingHandle.complete({
         output: `Applied reference step for ${survivingTaskId} after /reload and steer`,
@@ -920,12 +934,16 @@ export async function runReferenceSmoke(
       });
 
       await waitForCondition(
-        () =>
-          controller?.store.getTask(survivingTaskId)?.status ===
-          "queued_for_merge",
-        `surviving task "${survivingTaskId}" to reach queued_for_merge`,
+        () => {
+          const st = controller?.store.getTask(survivingTaskId)?.status;
+          return (
+            st === "queued_for_merge" ||
+            st === "verifying" ||
+            st === "integrated"
+          );
+        },
+        `surviving task "${survivingTaskId}" to leave running after /reload completion`,
       );
-      await controller.resume();
     }
 
     let settled = await controller.waitUntilSettled();

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { computeDynamicMaxTotalSpawns } from "../config.ts";
 import {
   countFailedAttempts,
   countInterruptedAttempts,
@@ -29,11 +30,21 @@ import {
   type ControllerHost,
 } from "./types.ts";
 
-export function checkCeilingsLocked(run: SwarmRun): PauseReason | null {
-  if (
-    run.config.maxTotalSpawns !== undefined &&
-    run.budget.spawnsUsed >= run.config.maxTotalSpawns
-  ) {
+export function getEffectiveMaxTotalSpawns(
+  run: SwarmRun,
+  initialTaskCount = 1,
+): number {
+  return (
+    run.config.maxTotalSpawns ?? computeDynamicMaxTotalSpawns(initialTaskCount)
+  );
+}
+
+export function checkCeilingsLocked(
+  run: SwarmRun,
+  initialTaskCount = 1,
+): PauseReason | null {
+  const effectiveMaxSpawns = getEffectiveMaxTotalSpawns(run, initialTaskCount);
+  if (run.budget.spawnsUsed >= effectiveMaxSpawns) {
     return "spawn_ceiling";
   }
   if (
@@ -487,13 +498,18 @@ export async function dispatchReadyTasksLocked(
       break;
     }
 
-    const ceiling = checkCeilingsLocked(currentRun);
+    const initialTaskCount = host.getInitialTaskCount();
+    const ceiling = checkCeilingsLocked(currentRun, initialTaskCount);
     if (ceiling) {
+      const effectiveMaxSpawns = getEffectiveMaxTotalSpawns(
+        currentRun,
+        initialTaskCount,
+      );
       host.initiateDrainPauseLocked(
         ceiling,
         ceiling === "budget_exceeded"
           ? `Budget ceiling reached ($${currentRun.budget.estimatedCostUsd.toFixed(4)} >= $${currentRun.config.maxBudgetUsd})`
-          : `Spawn ceiling reached (${currentRun.budget.spawnsUsed} >= ${currentRun.config.maxTotalSpawns})`,
+          : `Spawn ceiling reached (${currentRun.budget.spawnsUsed} >= ${effectiveMaxSpawns})`,
       );
       break;
     }

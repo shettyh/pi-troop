@@ -40,12 +40,31 @@ export interface AdmitProposalOptions extends PathMatchOptions {
   blocks?: readonly string[];
   ownedPaths?: readonly string[];
   requireAllBlocksSpliceable: boolean;
+  convertIntegratedBlocks?: boolean;
+}
+
+export interface AutoAdmittedProposal {
+  proposal: ProposedTask;
+  task: TaskNode;
+  convertedBlocksToDeps?: string[];
 }
 
 export interface ProposalArbitrationResult {
-  autoAdmitted: Array<{ proposal: ProposedTask; task: TaskNode }>;
+  autoAdmitted: AutoAdmittedProposal[];
   rejected: Array<{ proposal: ProposedTask; reason: string }>;
   pendingReview: ProposalSpliceDiagnostics[];
+  deferred?: ProposalSpliceDiagnostics[];
+}
+
+export function isInFlightBlockTarget(
+  target: Pick<NonSpliceableBlockTarget, "status" | "leaseHeld">,
+): boolean {
+  return (
+    target.status === "running" ||
+    target.status === "verifying" ||
+    target.status === "queued_for_merge" ||
+    (target.status === "ready" && target.leaseHeld)
+  );
 }
 
 function dedupeStrings(items: readonly string[]): string[] {
@@ -338,11 +357,41 @@ export function admitProposalInTransaction(
     );
   }
 
+  let effectiveStage1 = stage1;
+  if (
+    opts.convertIntegratedBlocks &&
+    effectiveStage1.nonSpliceableBlocks.length > 0 &&
+    effectiveStage1.nonSpliceableBlocks.every((b) => b.status === "integrated")
+  ) {
+    const integratedIds = effectiveStage1.nonSpliceableBlocks.map(
+      (b) => b.taskId,
+    );
+    effectiveStage1 = validateProposalStage1(proposal, existingTasks, {
+      protectedPaths: opts.protectedPaths,
+      maxProposalDepth: opts.maxProposalDepth,
+      maxProposedTasksPerRun: opts.maxProposedTasksPerRun,
+      approvedCount: store.countApprovedProposals(),
+      proposerDepth,
+      overrideDependsOn: dedupeStrings([
+        ...effectiveStage1.dependsOn,
+        ...integratedIds,
+      ]),
+      overrideBlocks: effectiveStage1.spliceableBlocks,
+      overrideOwnedPaths: effectiveStage1.ownedPaths,
+      caseInsensitive: opts.caseInsensitive,
+    });
+    if (!effectiveStage1.valid) {
+      throw new Error(
+        `Cannot admit proposal "${proposal.id}": ${effectiveStage1.errors.join("; ")}`,
+      );
+    }
+  }
+
   if (
     opts.requireAllBlocksSpliceable &&
-    stage1.nonSpliceableBlocks.length > 0
+    effectiveStage1.nonSpliceableBlocks.length > 0
   ) {
-    const details = stage1.nonSpliceableBlocks
+    const details = effectiveStage1.nonSpliceableBlocks
       .map(
         (b) =>
           `${b.taskId} (${b.status}${b.leaseHeld ? ", leased" : ""})`,
@@ -359,54 +408,49 @@ export function admitProposalInTransaction(
     proposal,
     existingTasks,
     proposerDepth,
-    stage1,
+    effectiveStage1,
   );
 }
 
-/**
- * Runs deterministic Stage 1 + Stage 2 arbitration for all pending proposals
- * submitted by `(proposerTaskId, proposerAttempt)`. Must be invoked inside the
- * SAME SQLite `BEGIN IMMEDIATE` transaction that marks the proposer `integrated`.
- */
-export function arbitrateAttemptProposalsOnIntegrate(
+type ArbitrationConfig = Pick<
+  RunConfig,
+  | "proposalPolicy"
+  | "maxProposalDepth"
+  | "maxProposedTasksPerRun"
+  | "protectedPaths"
+>;
+
+function arbitrateProposalsInTransaction(
   store: TroopStore,
   runId: string,
-  proposerTaskId: string,
-  proposerAttempt: number,
-  config: Pick<
-    RunConfig,
-    | "proposalPolicy"
-    | "maxProposalDepth"
-    | "maxProposedTasksPerRun"
-    | "protectedPaths"
-  >,
+  proposals: readonly ProposedTask[],
+  config: ArbitrationConfig,
   opts?: PathMatchOptions,
 ): ProposalArbitrationResult {
   const result: ProposalArbitrationResult = {
     autoAdmitted: [],
     rejected: [],
     pendingReview: [],
+    deferred: [],
   };
 
-  const pending = store.listProposals({
-    status: "pending",
-    taskId: proposerTaskId,
-    attempt: proposerAttempt,
-  });
-  if (pending.length === 0) {
+  if (proposals.length === 0) {
     return result;
   }
 
-  for (const proposal of pending) {
+  for (const proposal of proposals) {
     const existingTasks = store.listTasks();
-    const proposer = existingTasks.find((t) => t.id === proposerTaskId);
+    const proposer = existingTasks.find(
+      (t) => t.id === proposal.proposedByTaskId,
+    );
     const proposerDepth = proposer?.proposalDepth ?? 0;
+    const approvedCount = store.countApprovedProposals();
 
     const stage1 = validateProposalStage1(proposal, existingTasks, {
       protectedPaths: config.protectedPaths,
       maxProposalDepth: config.maxProposalDepth,
       maxProposedTasksPerRun: config.maxProposedTasksPerRun,
-      approvedCount: store.countApprovedProposals(),
+      approvedCount,
       proposerDepth,
       caseInsensitive: opts?.caseInsensitive,
     });
@@ -421,24 +465,103 @@ export function arbitrateAttemptProposalsOnIntegrate(
       continue;
     }
 
-    if (
-      config.proposalPolicy === "auto_admit" &&
-      stage1.nonSpliceableBlocks.length === 0
-    ) {
-      result.autoAdmitted.push(
-        commitAdmittedProposal(
-          store,
-          runId,
+    if (config.proposalPolicy === "auto_admit") {
+      if (stage1.nonSpliceableBlocks.length === 0) {
+        result.autoAdmitted.push(
+          commitAdmittedProposal(
+            store,
+            runId,
+            proposal,
+            existingTasks,
+            proposerDepth,
+            stage1,
+          ),
+        );
+        continue;
+      }
+
+      const inFlightBlocks = stage1.nonSpliceableBlocks.filter(
+        isInFlightBlockTarget,
+      );
+      const integratedBlocks = stage1.nonSpliceableBlocks.filter(
+        (b) => b.status === "integrated",
+      );
+      const otherNonSpliceableBlocks = stage1.nonSpliceableBlocks.filter(
+        (b) => !isInFlightBlockTarget(b) && b.status !== "integrated",
+      );
+
+      // Never invert prerequisite order while any blocks target is still running/leased:
+      // defer admission until in-flight target(s) settle.
+      if (inFlightBlocks.length > 0) {
+        store.clearProposalHolds(proposal.id);
+        if (stage1.spliceableBlocks.length > 0) {
+          store.placeProposalHolds(proposal.id, stage1.spliceableBlocks);
+        }
+        result.deferred!.push({
+          proposal,
+          spliceableBlocks: stage1.spliceableBlocks,
+          nonSpliceableBlocks: stage1.nonSpliceableBlocks,
+        });
+        continue;
+      }
+
+      // When all non-spliceable blocks targets are already integrated, convert
+      // blocks: [B] -> dependsOn: [B] (clean follow-up) and re-validate Stage 1.
+      if (
+        integratedBlocks.length > 0 &&
+        otherNonSpliceableBlocks.length === 0
+      ) {
+        const integratedIds = integratedBlocks.map((b) => b.taskId);
+        const convertedDependsOn = dedupeStrings([
+          ...stage1.dependsOn,
+          ...integratedIds,
+        ]);
+        const convertedBlocks = [...stage1.spliceableBlocks];
+        const convertedStage1 = validateProposalStage1(
           proposal,
           existingTasks,
-          proposerDepth,
-          stage1,
-        ),
-      );
-      continue;
+          {
+            protectedPaths: config.protectedPaths,
+            maxProposalDepth: config.maxProposalDepth,
+            maxProposedTasksPerRun: config.maxProposedTasksPerRun,
+            approvedCount,
+            proposerDepth,
+            overrideDependsOn: convertedDependsOn,
+            overrideBlocks: convertedBlocks,
+            overrideOwnedPaths: stage1.ownedPaths,
+            caseInsensitive: opts?.caseInsensitive,
+          },
+        );
+
+        if (!convertedStage1.valid) {
+          const reason = convertedStage1.errors.join("; ");
+          const rejectedProp = store.updateProposalStatus(proposal.id, {
+            status: "rejected",
+            rejectionReason: reason,
+          });
+          result.rejected.push({ proposal: rejectedProp, reason });
+          continue;
+        }
+
+        if (convertedStage1.nonSpliceableBlocks.length === 0) {
+          const admitted = commitAdmittedProposal(
+            store,
+            runId,
+            proposal,
+            existingTasks,
+            proposerDepth,
+            convertedStage1,
+          );
+          result.autoAdmitted.push({
+            ...admitted,
+            convertedBlocksToDeps: integratedIds,
+          });
+          continue;
+        }
+      }
     }
 
-    // human_gate OR auto_admit fallback when >= 1 blocks target is non-spliceable:
+    // human_gate OR auto_admit fallback when >= 1 blocks target is failed/blocked/skipped:
     // Refresh holds strictly on spliceable targets and leave pending for review.
     store.clearProposalHolds(proposal.id);
     if (stage1.spliceableBlocks.length > 0) {
@@ -452,4 +575,58 @@ export function arbitrateAttemptProposalsOnIntegrate(
   }
 
   return result;
+}
+
+/**
+ * Runs deterministic Stage 1 + Stage 2 arbitration for all pending proposals
+ * submitted by `(proposerTaskId, proposerAttempt)`. Must be invoked inside the
+ * SAME SQLite `BEGIN IMMEDIATE` transaction that marks the proposer `integrated`.
+ */
+export function arbitrateAttemptProposalsOnIntegrate(
+  store: TroopStore,
+  runId: string,
+  proposerTaskId: string,
+  proposerAttempt: number,
+  config: ArbitrationConfig,
+  opts?: PathMatchOptions,
+): ProposalArbitrationResult {
+  const pending = store.listProposals({
+    status: "pending",
+    taskId: proposerTaskId,
+    attempt: proposerAttempt,
+  });
+  return arbitrateProposalsInTransaction(store, runId, pending, config, opts);
+}
+
+/**
+ * Re-arbitrates deferred pending proposals from already-integrated proposers
+ * under `auto_admit` once previously in-flight `blocks` targets settle
+ * (either integrating -> convert to `dependsOn`, or becoming spliceable on retry).
+ */
+export function arbitrateDeferredProposals(
+  store: TroopStore,
+  runId: string,
+  config: ArbitrationConfig,
+  opts?: PathMatchOptions,
+): ProposalArbitrationResult {
+  if (config.proposalPolicy !== "auto_admit") {
+    return {
+      autoAdmitted: [],
+      rejected: [],
+      pendingReview: [],
+      deferred: [],
+    };
+  }
+  const tasks = store.listTasks();
+  const taskMap = new Map(tasks.map((t) => [t.id, t]));
+  const actionablePending = store
+    .listProposals({ status: "pending" })
+    .filter((p) => taskMap.get(p.proposedByTaskId)?.status === "integrated");
+  return arbitrateProposalsInTransaction(
+    store,
+    runId,
+    actionablePending,
+    config,
+    opts,
+  );
 }

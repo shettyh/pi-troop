@@ -36,6 +36,8 @@ export interface TroopControllerOptions {
   runner: RunnerAdapter;
   worktreeManager?: WorktreeManager;
   reattachedWorkerPollIntervalMs?: number;
+  verifierRetryBackoffMs?: number;
+  autoResumeOnRecover?: boolean;
   onStateChange?: (snapshot: TroopStatusSnapshot) => void;
   onAlert?: (message: string, level: "info" | "warning" | "error") => void;
 }
@@ -84,6 +86,8 @@ export interface RetryTaskOptions {
 
 export interface ApplyDiagnosisOptions {
   beforeTaskId?: string;
+  isAutoRemediation?: boolean;
+  resetFailedTaskId?: string;
 }
 
 export interface CleanOptions {
@@ -123,6 +127,12 @@ export interface ActiveWorkerMeta {
   contractVersion: number;
 }
 
+export interface EscalationContext {
+  taskId: string;
+  upstreamTaskId?: string;
+  summary: string;
+}
+
 export interface ControllerHost {
   readonly runId: string;
   readonly repoRoot: string;
@@ -135,6 +145,9 @@ export interface ControllerHost {
   isClosed(): boolean;
   withLock<T>(fn: () => Promise<T>): Promise<T>;
   requireRun(): SwarmRun;
+  getInitialTaskCount(): number;
+  getVerifierRetryBackoffMs(): number;
+  shouldAutoResumeOnRecover(): boolean;
 
   getPinned(): PinnedRunIntegrity | undefined;
   pinFromStore(run: SwarmRun, tasks: readonly TaskNode[]): void;
@@ -145,6 +158,9 @@ export interface ControllerHost {
   getLastDiagnostic(): string | undefined;
   setLastDiagnostic(diagnostic: string): void;
   loadPersistedDiagnostic(): string | undefined;
+  recordLastEscalation(ctx: EscalationContext): void;
+  recordVerifierErrorTask(taskId: string): number;
+  clearVerifierErrorTasks(): void;
 
   getPendingDrainPauseReason(): PauseReason | null;
   setPendingDrainPauseReason(reason: PauseReason | null): void;
@@ -158,6 +174,11 @@ export interface ControllerHost {
   startLoop(): Promise<void>;
 
   completeRunLocked(): Promise<void>;
+  handleFinalVerifyFailedLocked(
+    diagnostic: string,
+    failedCommand: string,
+    errorText: string,
+  ): void;
   initiateDrainPauseLocked(reason: PauseReason, alertMsg?: string): void;
   transitionToPausedLocked(reason: PauseReason): void;
   finalizeProposalArbitrationSideEffects(
