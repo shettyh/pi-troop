@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.8.0](https://github.com/shettyh/pi-troop/compare/v0.7.0...v0.8.0) (2026-12-12)
+
+
+### Features
+
+* **extension:** redesign below-editor troop widget with active agent tree and warm post-completion bar ([640e3d9](https://github.com/shettyh/pi-troop/commit/640e3d9404041cd8c6ad5ed519674e1156bb64e9))
+* **extension:** redesign below-editor troop widget with active agent tree and warm post-completion bar ([ef77fcb](https://github.com/shettyh/pi-troop/commit/ef77fcba1c37326acde7a58001d0d87111d0c1d9))
+
+
+### Bug Fixes
+
+* **extension:** address adversarial review and live Pi TUI widget findings ([b3502a7](https://github.com/shettyh/pi-troop/commit/b3502a7429a859bfc1724495470a31b344509e1f))
+
 ## [0.7.0](https://github.com/shettyh/pi-troop/compare/v0.6.0...v0.7.0) (2026-12-12)
 
 
