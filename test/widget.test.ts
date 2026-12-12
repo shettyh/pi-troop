@@ -890,4 +890,50 @@ describe("below-editor Troop widget renderer", () => {
     assert.match(runLevelLines[2], /^ └─ ✗ integration suite exited 1$/);
     assert.equal(runLevelLines[2].includes("t9"), false);
   });
+
+  it("renders integrity_error pause reason clearly as a run-level divergence alert", () => {
+    const snap = makeSnapshot({
+      run: makeRun({ status: "paused", pauseReason: "integrity_error" }),
+      tasks: [
+        makeTask({ id: "t0", status: "integrated" }),
+        makeTask({ id: "t1", title: "Unrelated failure", status: "failed" }),
+      ],
+      activeWorkers: 0,
+      lastDiagnostic:
+        "Integration branch moved externally (expected 22222222, found 33333333)",
+    });
+
+    const lines = renderTroopWidgetLines(snap, { width: 120 });
+    assert.equal(lines.length, 4); // root + pause attention + diagnostic + divider
+    assert.match(lines[0], /paused: integrity error/);
+    assert.match(
+      lines[1],
+      /^ ├─ ⚠ integration branch diverged externally — \/troop status or \/troop diff to inspect$/,
+    );
+    // Run-level pauseReason -> must not prefix unrelated failed task ID
+    assert.match(
+      lines[2],
+      /^ └─ ✗ Integration branch moved externally \(expected 22222222, found 33333333\)$/,
+    );
+    assert.equal(lines[2].includes("t1"), false);
+  });
+
+  it("handles line separators, non-SGR CSI, and unterminated sequences in stripTerminalEscapes and sanitization", () => {
+    assert.equal(
+      stripTerminalEscapes("\x1b[?25lhello message\x1b[0m"),
+      "hello message",
+    );
+    assert.equal(stripTerminalEscapes("ok\x1b]0;unterminated title"), "ok");
+    assert.equal(stripTerminalEscapes("ok\x1bPunterminated dcs"), "ok");
+    assert.equal(measureVisibleWidth("\x1b[32m日本語 🚀\x1b[0m"), 9);
+
+    const sepSnap = makeSnapshot({
+      run: makeRun({ goal: "line1\u2028line2\u2029line3" }),
+      tasks: [makeTask({ id: "t0", status: "integrated" })],
+      activeWorkers: 0,
+    });
+    const lines = renderTroopWidgetLines(sepSnap, { width: 100 });
+    assert.match(lines[0], /Troop\(line1 line2 line3\)/);
+    assert.equal(/[\u2028\u2029]/.test(lines[0]), false);
+  });
 });

@@ -11,6 +11,7 @@ import {
   formatTaskInspection,
   type TroopStatusSnapshotLike,
 } from "../cli-format.ts";
+import { formatUsd, shortSha } from "../format-utils.ts";
 import {
   applyAutoWithFallback,
   resolveAppliedStrategy,
@@ -61,17 +62,6 @@ const WORKSPACE_MUTATING_STATUSES = new Set([
   "running",
   "verifying_final",
 ]);
-
-function shortSha(sha: string | undefined): string {
-  if (!sha) return "unknown";
-  return sha.length > 8 ? sha.slice(0, 8) : sha;
-}
-
-function formatUsd(cost: number): string {
-  if (!Number.isFinite(cost) || cost <= 0) return "$0.00";
-  if (cost < 0.01) return `$${cost.toFixed(4)}`;
-  return `$${cost.toFixed(2)}`;
-}
 
 /**
  * Builds the ephemeral `[PI-TROOP LIVE ORCHESTRATOR CONTEXT]` system prompt
