@@ -209,8 +209,8 @@ describe("below-editor Troop widget renderer", () => {
     assert.equal(lines.length, 7);
     assert.match(lines[1], /^ ├─ ⚠ t1.*\[stalled\?\] 2m00s$/);
     assert.ok(lines.some((l) => /… \+4 more active/.test(l)));
-    assert.ok(lines.some((l) => /⚠ 1 contract blocker — \/troop amend/.test(l)));
-    assert.ok(lines.some((l) => /└─ ⚠ 2 pending proposals — \/troop proposals/.test(l)));
+    assert.ok(lines.some((l) => /⚠ 1 contract blocker — \/troop or ask in chat/.test(l)));
+    assert.ok(lines.some((l) => /└─ ⚠ 2 pending proposals — \/troop or ask in chat/.test(l)));
   });
 
   it("auto-collapses to 1 calm warm/ready line across all completed landing states", () => {

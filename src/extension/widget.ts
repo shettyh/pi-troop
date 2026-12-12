@@ -366,9 +366,9 @@ function buildPauseAttentionText(
     case "setup_required":
       return 'worktree setup required — /troop resume --worktree-setup "<cmd>"';
     case "proposal_review":
-      return `${pluralize(Math.max(1, pendingProposals), "pending proposal")} — /troop proposals or ask in chat`;
+      return `${pluralize(Math.max(1, pendingProposals), "pending proposal")} — /troop or ask in chat`;
     case "contract_amendment":
-      return `${pluralize(Math.max(1, pendingBlockers), "contract blocker")} — /troop amend or ask in chat`;
+      return `${pluralize(Math.max(1, pendingBlockers), "contract blocker")} — /troop or ask in chat`;
     case "task_failed":
       return "task failed — /troop status or ask in chat to retry/skip";
     case "verifier_error":
@@ -839,7 +839,7 @@ function buildTreeRows(
         kind: "attention",
         glyph: "⚠",
         tone: "warning",
-        text: `${pluralize(pendingBlockers, "contract blocker")} — /troop amend or ask in chat`,
+        text: `${pluralize(pendingBlockers, "contract blocker")} — /troop or ask in chat`,
       });
     }
     if (pendingProposals > 0) {
@@ -847,7 +847,7 @@ function buildTreeRows(
         kind: "attention",
         glyph: "⚠",
         tone: "warning",
-        text: `${pluralize(pendingProposals, "pending proposal")} — /troop proposals or ask in chat`,
+        text: `${pluralize(pendingProposals, "pending proposal")} — /troop or ask in chat`,
       });
     }
 

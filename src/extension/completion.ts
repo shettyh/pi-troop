@@ -558,12 +558,12 @@ export class TroopLifecycleCoordinator {
 
     // 3. Pending task proposals
     if (nextPending > prevPending) {
-      const msg = `${nextPending} pending task proposal${nextPending === 1 ? "" : "s"} — use /troop proposals to review.`;
+      const msg = `${nextPending} pending task proposal${nextPending === 1 ? "" : "s"} — run /troop or ask in chat to review.`;
       emitTroopMilestone(this.host.pi, {
         runId: snapshot.run.id,
         kind: "proposal_pending",
         title: `${nextPending} pending task proposal${nextPending === 1 ? "" : "s"}`,
-        detail: "Review in chat or run /troop proposals",
+        detail: "Review in chat or run /troop",
       });
       ctx?.ui.notify(msg, "info");
     }
