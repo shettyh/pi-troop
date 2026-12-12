@@ -2339,7 +2339,7 @@ describe("TroopController end-to-end & fault-injection suite", () => {
     // 1. Without worktreeSetupCommand, approveAndFreeze rejects BEFORE freezing
     await assert.rejects(
       () => controller.approveAndFreeze(scouted),
-      /Cannot freeze contract:.*worktreeSetupCommand.*sync-server\/package.*\/troop review.*\/troop abort.*\/troop plan/i,
+      /Cannot freeze contract:.*worktreeSetupCommand.*sync-server\/package.*bare \/troop.*\/troop stop.*\/troop --plan/i,
     );
     assert.equal(controller.getSnapshot().run.status, "contract_review");
     assert.equal(controller.store.listTasks().length, 0);
@@ -2657,11 +2657,11 @@ describe("TroopController end-to-end & fault-injection suite", () => {
     assert.equal(blockerAlerts.length, 1);
     const alertMsg = blockerAlerts[0]!.message;
     assert.equal(alertMsg.includes("\n"), false, "Alert should collapse newlines");
-    assert.match(alertMsg, /… \(use \/troop inspect t1 for full details\)$/);
+    assert.match(alertMsg, /… \(run \/troop status t1 for full details\)$/);
     assert.doesNotMatch(alertMsg, /reported contract_blocker/);
     // Verify the word before the ellipsis is a complete word from the original summary
     const previewMatch = alertMsg.match(
-      /posted contract_blocker: (.+)… \(use \/troop inspect t1 for full details\)$/,
+      /posted contract_blocker: (.+)… \(run \/troop status t1 for full details\)$/,
     );
     assert.ok(previewMatch, "Expected truncated preview with ellipsis");
     const previewText = previewMatch[1]!;

@@ -675,6 +675,7 @@ export async function handleConfigureCommand(
   const access = createScopedConfigAccess(repoRoot, userConfigOpts);
 
   if (cmd.action === "set") {
+    assertWizardScopeAllowed(cmd.scope, cmd.key);
     const updated = setPersistedConfigKey(
       access.load(cmd.scope),
       cmd.key,

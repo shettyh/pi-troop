@@ -414,7 +414,7 @@ export async function approveAndFreezeContract(
           preFlight.reason ??
           "Worktree dependency provisioning requires worktreeSetupCommand";
         throw new Error(
-          `Cannot freeze contract: ${detail}. Fix via /troop review ("Re-scout with feedback" to set suggestedWorktreeSetupCommand), or run /troop abort, configure via /troop configure set worktreeSetupCommand "<cmd>" --project, and re-run /troop plan.`,
+          `Cannot freeze contract: ${detail}. Fix via bare /troop ("Revise with feedback" to set suggestedWorktreeSetupCommand), or run /troop stop, configure via /troop configure set worktreeSetupCommand "<cmd>" --project, and re-run /troop --plan.`,
         );
       }
     }

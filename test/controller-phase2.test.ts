@@ -1312,7 +1312,7 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
         .readEvents()
         .some((e) => e.type === "stall_detected" && e.taskId === "t1"),
     );
-    assert.ok(alerts.some((a) => a.includes('/troop steer t1 "<message>"')));
+    assert.ok(alerts.some((a) => a.includes("ask Pi in chat to steer it")));
 
     // Simulate /reload: shutdown() closes & unlinks UDS socket WITHOUT stopping detached runners!
     const stopsBeforeShutdown = runner1.stops.length;
@@ -2059,7 +2059,7 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     assert.equal(stallAlert.level, "warning");
     assert.match(stallAlert.message, /running \d+s/);
     assert.match(stallAlert.message, /last action: bash: cargo build --release/);
-    assert.match(stallAlert.message, /\/troop inspect t1/);
+    assert.match(stallAlert.message, /\/troop status t1/);
     assert.equal(controller.getSnapshot().activeWorkerActivities?.t1?.stalled, true);
 
     // Subsequent non-bash progress clears stalled flag & updates action

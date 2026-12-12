@@ -638,19 +638,21 @@ export function registerTroopOrchestratorHooksAndTools(
           const feedback = params.reason?.trim() || undefined;
           const draft = await ctrl.draftAmendment(feedback);
           const beforeSnap = ctrl.getSnapshot();
-          const integratedIds = new Set(
-            beforeSnap.tasks
-              .filter((t) => t.status === "integrated")
-              .map((t) => t.id),
-          );
-          const staleIntegrated = draft.staleTaskDispositions
-            .filter((d) => integratedIds.has(d.taskId))
-            .map((d) => d.taskId);
-          if (staleIntegrated.length > 0 && params.allowBreaking !== true) {
+          const nextVersion = beforeSnap.run.contractVersion + 1;
+          const staleIntegrated = beforeSnap.tasks
+            .filter(
+              (t) =>
+                t.status === "integrated" &&
+                (t.integratedContractVersion ?? 0) < nextVersion,
+            )
+            .map((t) => t.id);
+          const isBreaking =
+            staleIntegrated.length > 0 || draft.reconciliationTasks.length > 0;
+          if (isBreaking && params.allowBreaking !== true) {
             return textResult(
               [
                 `Drafted breaking contract amendment (${draft.summary}).`,
-                `Stale already-integrated tasks: ${staleIntegrated.join(", ")}.`,
+                `Stale already-integrated tasks: ${staleIntegrated.length > 0 ? staleIntegrated.join(", ") : "none"}.`,
                 `Reconciliation tasks: ${draft.reconciliationTasks.length}.`,
                 'Ask the user to confirm, then re-invoke troop_control(action="amend_contract", allowBreaking=true) or have them run /troop.',
               ].join("\n"),
@@ -659,6 +661,7 @@ export function registerTroopOrchestratorHooksAndTools(
                 requiresConfirmation: true,
                 action: "amend_contract",
                 staleIntegrated,
+                reconciliationTasksCount: draft.reconciliationTasks.length,
                 summary: draft.summary,
               },
             );

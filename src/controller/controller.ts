@@ -225,10 +225,10 @@ export class TroopController {
         }
         const steerHint =
           isSteerableWorker && info.taskId
-            ? `Use /troop inspect ${info.taskId}, /troop steer ${info.taskId} "<message>", /troop pause --stop-active to cancel and retry, or /troop abort.`
+            ? `Use /troop status ${info.taskId}, ask Pi in chat to steer it, /troop pause --stop-active to cancel and retry, or /troop stop.`
             : info.taskId
-              ? `Use /troop inspect ${info.taskId}, /troop pause --stop-active to cancel and retry, or /troop abort.`
-              : `Use /troop pause --stop-active to cancel and retry, or /troop abort.`;
+              ? `Use /troop status ${info.taskId}, /troop pause --stop-active to cancel and retry, or /troop stop.`
+              : `Use /troop pause --stop-active to cancel and retry, or /troop stop.`;
         this.emitAlert(
           `Stall detected: ${targetDesc} has been quiet for ${idleSec}s (${detailParts.join(", ")}). ${steerHint}`,
           "warning",
@@ -780,7 +780,8 @@ export class TroopController {
       if (
         activeCount === 0 &&
         !this.mergeLanePromise &&
-        !this.finalVerifyPromise
+        !this.finalVerifyPromise &&
+        !this.autoHealPromise
       ) {
         const pending = this.pendingDrainPauseReason ?? reason;
         this.pendingDrainPauseReason = null;
@@ -797,6 +798,11 @@ export class TroopController {
       if (run.status !== "paused") {
         throw new Error(
           `Cannot resume run "${this.runId}" from status "${run.status}" (must be paused)`,
+        );
+      }
+      if (run.pauseReason === "integrity_error") {
+        throw new Error(
+          `Cannot resume run "${this.runId}": integration branch diverged externally (integrity_error). Inspect with /troop diff or /troop status --logs, then stop with /troop stop.`,
         );
       }
 
@@ -2282,7 +2288,10 @@ export class TroopController {
         const draft = await diagnoseRunAutonomous(this.host, diagPromptText);
         if (this.closed) return;
         const liveRun = this.requireRun();
-        if (isRunTerminal(liveRun.status) || this.pendingDrainPauseReason) {
+        if (
+          liveRun.status !== "running" ||
+          this.pendingDrainPauseReason !== null
+        ) {
           return;
         }
         await applyDiagnosisDraft(this.host, draft, {
@@ -2295,6 +2304,10 @@ export class TroopController {
         const errMsg = err instanceof Error ? err.message : String(err);
         await this.withLock(async () => {
           if (this.closed) return;
+          const liveRun = this.requireRun();
+          if (liveRun.status !== "running") {
+            return;
+          }
           const failDiag = `Auto-remediation for ${reason} rejected/failed: ${errMsg}\n${diagPromptText}`;
           this.setLastDiagnostic(failDiag);
           this.appendAudit({
@@ -2307,7 +2320,13 @@ export class TroopController {
             `Auto-remediation failed (${reason}): ${errMsg}`,
             "warning",
           );
-          this.transitionToPausedLocked(reason);
+          if (this.pendingDrainPauseReason !== null) {
+            const pending = this.pendingDrainPauseReason;
+            this.pendingDrainPauseReason = null;
+            this.transitionToPausedLocked(pending);
+          } else {
+            this.transitionToPausedLocked(reason);
+          }
         });
       }
     })().finally(() => {
@@ -2366,7 +2385,10 @@ export class TroopController {
         const draft = await draftContractAmendmentAutonomous(this.host);
         if (this.closed) return;
         const liveRun = this.requireRun();
-        if (isRunTerminal(liveRun.status) || this.pendingDrainPauseReason) {
+        if (
+          liveRun.status !== "running" ||
+          this.pendingDrainPauseReason !== null
+        ) {
           return;
         }
 
@@ -2385,6 +2407,14 @@ export class TroopController {
           );
         }
 
+        // Persist the counter before applying so a crash/shutdown after apply
+        // cannot lose the increment and allow extra auto-amendments.
+        await this.withLock(async () => {
+          if (this.closed) return;
+          const currentUsed = this.requireRun().autoAmendmentsUsed ?? 0;
+          this.store.updateRun({ autoAmendmentsUsed: currentUsed + 1 });
+        });
+
         const applied = await applyContractAmendmentAutonomous(
           this.host,
           draft,
@@ -2392,8 +2422,6 @@ export class TroopController {
         );
         await this.withLock(async () => {
           if (this.closed) return;
-          const currentUsed = this.requireRun().autoAmendmentsUsed ?? 0;
-          this.store.updateRun({ autoAmendmentsUsed: currentUsed + 1 });
           const appliedMsg = `Auto-applied additive contract amendment v${applied.run.contractVersion - 1} -> v${applied.run.contractVersion}: ${draft.summary}`;
           this.appendAudit({
             type: "recovery_action",
@@ -2408,6 +2436,10 @@ export class TroopController {
         const errMsg = err instanceof Error ? err.message : String(err);
         await this.withLock(async () => {
           if (this.closed) return;
+          const liveRun = this.requireRun();
+          if (liveRun.status !== "running") {
+            return;
+          }
           const prevDiag = this.lastDiagnostic;
           this.setLastDiagnostic(
             prevDiag
@@ -2423,7 +2455,13 @@ export class TroopController {
             `Contract amendment requires human review: ${errMsg}`,
             "warning",
           );
-          this.transitionToPausedLocked("contract_amendment");
+          if (this.pendingDrainPauseReason !== null) {
+            const pending = this.pendingDrainPauseReason;
+            this.pendingDrainPauseReason = null;
+            this.transitionToPausedLocked(pending);
+          } else {
+            this.transitionToPausedLocked("contract_amendment");
+          }
         });
       }
     })().finally(() => {
@@ -2579,7 +2617,7 @@ export class TroopController {
         return `${diag.proposal.id}: "${diag.proposal.title}"${nonSpliceNote}`;
       });
       this.emitAlert(
-        `${arbitration.pendingReview.length} task proposal(s) awaiting review: ${details.join("; ")}. Use /troop proposals to approve or reject live.`,
+        `${arbitration.pendingReview.length} task proposal(s) awaiting review: ${details.join("; ")}. Run /troop or ask in chat to approve or reject live.`,
         "info",
       );
     }

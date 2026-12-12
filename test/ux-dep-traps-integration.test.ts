@@ -334,7 +334,7 @@ describe("Cross-feature integration: dep-traps + observability", () => {
     assert.equal(blockerAlerts.length, 1);
     assert.match(
       blockerAlerts[0]!.message,
-      /… \(use \/troop inspect t1 for full details\)$/,
+      /… \(run \/troop status t1 for full details\)$/,
     );
     assert.equal(
       blockerAlerts[0]!.message.includes("FULL_END_OF_BLOCKER_SENTINEL"),
