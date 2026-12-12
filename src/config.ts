@@ -5,10 +5,78 @@ import type {
   RoleModelOverride,
   RunConfig,
   ToolBudget,
+  TroopProfile,
   TroopRole,
   WorkerExecutionMode,
   WorktreeNodeModulesMode,
 } from "./types.ts";
+
+export const VALID_PROFILES: readonly TroopProfile[] = Object.freeze([
+  "fast",
+  "balanced",
+  "thorough",
+] as const);
+
+export interface ProfilePreset {
+  readonly defaultThinking: string;
+  readonly requireFreshVerifier: boolean;
+  readonly proposalPolicy: ProposalPolicy;
+  readonly planByDefault: boolean;
+  readonly maxAutoRemediations: number;
+  readonly maxAutoAmendments: number;
+}
+
+export const PROFILE_PRESETS: Readonly<Record<TroopProfile, ProfilePreset>> =
+  Object.freeze({
+    fast: Object.freeze({
+      defaultThinking: "low",
+      requireFreshVerifier: false,
+      proposalPolicy: "auto_admit" as ProposalPolicy,
+      planByDefault: false,
+      maxAutoRemediations: 1,
+      maxAutoAmendments: 1,
+    }),
+    balanced: Object.freeze({
+      defaultThinking: "medium",
+      requireFreshVerifier: true,
+      proposalPolicy: "auto_admit" as ProposalPolicy,
+      planByDefault: false,
+      maxAutoRemediations: 2,
+      maxAutoAmendments: 1,
+    }),
+    thorough: Object.freeze({
+      defaultThinking: "high",
+      requireFreshVerifier: true,
+      proposalPolicy: "human_gate" as ProposalPolicy,
+      planByDefault: true,
+      maxAutoRemediations: 2,
+      maxAutoAmendments: 1,
+    }),
+  });
+
+export function isValidProfile(value: unknown): value is TroopProfile {
+  return (
+    typeof value === "string" &&
+    (VALID_PROFILES as readonly string[]).includes(value)
+  );
+}
+
+export function resolveProfilePreset(profile: TroopProfile): ProfilePreset {
+  if (!isValidProfile(profile)) {
+    throw new Error(
+      `Invalid profile "${String(profile)}": expected one of ${VALID_PROFILES.join(", ")}`,
+    );
+  }
+  return PROFILE_PRESETS[profile];
+}
+
+export function computeDynamicMaxTotalSpawns(initialTaskCount: number): number {
+  const safeCount =
+    Number.isFinite(initialTaskCount) && initialTaskCount > 0
+      ? Math.floor(initialTaskCount)
+      : 1;
+  return Math.max(32, safeCount * 5);
+}
 
 export const VALID_ROLES = Object.freeze([
   "troop-scout",
@@ -53,6 +121,8 @@ export const DEFAULT_RUN_CONFIG: Readonly<RunConfig> = Object.freeze({
   maxRetriesPerTask: 2,
   maxInterruptionsPerTask: 3,
   maxVerifierRetries: 1,
+  maxAutoRemediations: 2,
+  maxAutoAmendments: 1,
   stallTimeoutMs: 300_000,
   perMergeVerifyCommands: Object.freeze([]) as unknown as string[],
   finalVerifyCommands: Object.freeze([]) as unknown as string[],
@@ -159,15 +229,59 @@ function cloneRoleModels(
 }
 
 export function resolveRunConfig(partial?: Partial<RunConfig>): RunConfig {
+  let profile: TroopProfile | undefined;
+  let profilePreset: ProfilePreset | undefined;
+  if (partial?.profile !== undefined) {
+    if (!isValidProfile(partial.profile)) {
+      throw new Error(
+        `Invalid profile "${String(partial.profile)}": expected one of ${VALID_PROFILES.join(", ")}`,
+      );
+    }
+    profile = partial.profile;
+    profilePreset = PROFILE_PRESETS[profile];
+  }
+
   const maxConcurrency =
     partial?.maxConcurrency ?? DEFAULT_RUN_CONFIG.maxConcurrency;
   const maxQueuedForMerge = partial?.maxQueuedForMerge ?? maxConcurrency;
 
   const proposalPolicy: ProposalPolicy =
-    partial?.proposalPolicy ?? DEFAULT_RUN_CONFIG.proposalPolicy;
+    partial?.proposalPolicy ??
+    profilePreset?.proposalPolicy ??
+    DEFAULT_RUN_CONFIG.proposalPolicy;
   if (proposalPolicy !== "human_gate" && proposalPolicy !== "auto_admit") {
     throw new Error(
       `Invalid proposalPolicy "${String(proposalPolicy)}": expected "human_gate" or "auto_admit"`,
+    );
+  }
+
+  const maxAutoRemediations =
+    partial?.maxAutoRemediations ??
+    profilePreset?.maxAutoRemediations ??
+    DEFAULT_RUN_CONFIG.maxAutoRemediations ??
+    2;
+  if (
+    typeof maxAutoRemediations !== "number" ||
+    !Number.isInteger(maxAutoRemediations) ||
+    maxAutoRemediations < 0
+  ) {
+    throw new Error(
+      `Invalid maxAutoRemediations "${String(maxAutoRemediations)}": expected a non-negative integer`,
+    );
+  }
+
+  const maxAutoAmendments =
+    partial?.maxAutoAmendments ??
+    profilePreset?.maxAutoAmendments ??
+    DEFAULT_RUN_CONFIG.maxAutoAmendments ??
+    1;
+  if (
+    typeof maxAutoAmendments !== "number" ||
+    !Number.isInteger(maxAutoAmendments) ||
+    maxAutoAmendments < 0
+  ) {
+    throw new Error(
+      `Invalid maxAutoAmendments "${String(maxAutoAmendments)}": expected a non-negative integer`,
     );
   }
 
@@ -208,6 +322,7 @@ export function resolveRunConfig(partial?: Partial<RunConfig>): RunConfig {
   }
 
   const config: RunConfig = {
+    ...(profile ? { profile } : {}),
     maxConcurrency,
     maxQueuedForMerge,
     maxRetriesPerTask:
@@ -217,6 +332,8 @@ export function resolveRunConfig(partial?: Partial<RunConfig>): RunConfig {
       DEFAULT_RUN_CONFIG.maxInterruptionsPerTask,
     maxVerifierRetries:
       partial?.maxVerifierRetries ?? DEFAULT_RUN_CONFIG.maxVerifierRetries,
+    maxAutoRemediations,
+    maxAutoAmendments,
     stallTimeoutMs:
       partial?.stallTimeoutMs ?? DEFAULT_RUN_CONFIG.stallTimeoutMs,
     perMergeVerifyCommands: [
@@ -231,7 +348,9 @@ export function resolveRunConfig(partial?: Partial<RunConfig>): RunConfig {
       partial?.worktreeNodeModulesMode ??
       DEFAULT_RUN_CONFIG.worktreeNodeModulesMode,
     requireFreshVerifier:
-      partial?.requireFreshVerifier ?? DEFAULT_RUN_CONFIG.requireFreshVerifier,
+      partial?.requireFreshVerifier ??
+      profilePreset?.requireFreshVerifier ??
+      DEFAULT_RUN_CONFIG.requireFreshVerifier,
     autoApply: partial?.autoApply ?? DEFAULT_RUN_CONFIG.autoApply,
     scopePolicy: "strict",
     protectedPaths: [

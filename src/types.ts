@@ -19,7 +19,10 @@ export type PauseReason =
   | "verifier_escalation"
   | "final_verify_failed"
   | "recovered"
+  | "integrity_error"
   | "setup_required";
+
+export type TroopProfile = "fast" | "balanced" | "thorough";
 
 export type TaskStatus =
   | "pending"
@@ -57,11 +60,14 @@ export interface RoleModelOverride {
 }
 
 export interface RunConfig {
+  profile?: TroopProfile;
   maxConcurrency: number;
   maxQueuedForMerge?: number;
   maxRetriesPerTask: number;
   maxInterruptionsPerTask: number;
   maxVerifierRetries: number;
+  maxAutoRemediations?: number;
+  maxAutoAmendments?: number;
   scoutToolBudget?: ToolBudget;
   verifierToolBudget?: ToolBudget;
   maxTotalSpawns?: number;
@@ -108,6 +114,9 @@ export interface SwarmRun {
   targetBranch?: string;
   preApplyHeadSha?: string;
   appliedHeadSha?: string;
+  autoRemediationsUsed?: number;
+  autoAmendmentsUsed?: number;
+  lastFailureSignature?: string;
   createdAt: string;
   updatedAt: string;
   config: RunConfig;
