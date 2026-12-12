@@ -1,18 +1,16 @@
 import {
   MAX_SUBAGENT_TIMEOUT_MS,
+  VALID_PROFILES,
   VALID_PROPOSAL_POLICIES,
-  VALID_WORKER_MODES,
 } from "../config.ts";
 import type {
   ProposalPolicy,
   RoleModelOverride,
   RunConfig,
+  TroopProfile,
   TroopRole,
-  WorkerExecutionMode,
 } from "../types.ts";
 import {
-  VALID_THINKING_LEVELS,
-  isValidThinkingLevel,
   parseModelThinkingSpec,
   parseToolBudgetValue,
 } from "../user-config.ts";
@@ -24,14 +22,18 @@ export interface SubcommandSpec {
   description: string;
 }
 
+const PLAN_RUN_PRIMARY_FLAGS =
+  "[--plan] [--no-apply] [--yes] [--profile <fast|balanced|thorough>] [--max-budget <usd|none>] [--concurrency <n>] [--trust-project-commands]";
+
 const PLAN_RUN_COMMON_FLAGS =
-  "[--concurrency <n>] [--max-budget <usd|none>] [--max-spawns <n|none>] [--subagent-timeout <ms|none>] [--scout-tool-budget <soft/hard|hard|none>] [--verifier-tool-budget <soft/hard|hard|none>] [--no-verifier] [--proposal-policy <human_gate|auto_admit>] [--worker-mode <delegation|rpc_detached>] [--scout-model <m[:t]>] [--worker-model <m[:t]>] [--verifier-model <m[:t]>] [--scout-thinking <lvl>] [--worker-thinking <lvl>] [--verifier-thinking <lvl>]";
+  "[--profile <fast|balanced|thorough>] [--concurrency <n>] [--max-budget <usd|none>] [--trust-project-commands] [--subagent-timeout <ms|none>] [--scout-tool-budget <soft/hard|hard|none>] [--verifier-tool-budget <soft/hard|hard|none>] [--no-verifier] [--proposal-policy <human_gate|auto_admit>] [--scout-model <m[:t]>] [--worker-model <m[:t]>] [--verifier-model <m[:t]>]";
 
 export const TROOP_SUBCOMMAND_SPECS: readonly SubcommandSpec[] = Object.freeze([
   {
     name: "status",
-    usage: "/troop status",
-    description: "Show current swarm run status, tasks, and budget",
+    usage: "/troop status [taskId] [--logs [limit]]",
+    description:
+      "Show run status, tasks with failure reasons, and budget; pass a taskId for task details or --logs for recent audit events",
   },
   {
     name: "diff",
@@ -58,51 +60,36 @@ export const TROOP_SUBCOMMAND_SPECS: readonly SubcommandSpec[] = Object.freeze([
   {
     name: "help",
     usage: "/troop help [--all]",
-    description: "Show /troop command help (--all includes advanced/legacy aliases)",
+    description:
+      "Show /troop command help (--all includes headless/scripting aliases)",
   },
 ]);
 
+/** Minimal headless/scripting aliases (shown only by `/troop help --all`). */
 export const TROOP_LEGACY_SUBCOMMAND_SPECS: readonly SubcommandSpec[] =
   Object.freeze([
     {
       name: "plan",
       usage: `/troop plan <goal> ${PLAN_RUN_COMMON_FLAGS}`,
       description:
-        "Scout repo, review/edit contracts, and start swarm on approval",
+        'Alias for /troop "<goal>" --plan: scout, review contracts, then run and auto-apply on approval',
     },
     {
       name: "run",
       usage: `/troop run <goal> [--yes] [--plan] [--no-apply] ${PLAN_RUN_COMMON_FLAGS}`,
       description:
-        "Scout, review/freeze contracts, run swarm to completion, and apply to branch",
-    },
-    {
-      name: "review",
-      usage: "/troop review",
-      description:
-        "Re-open interactive contract review for a pending contract_review run",
+        'Alias for /troop "<goal>" (contract review unless --yes)',
     },
     {
       name: "approve",
       usage: "/troop approve",
       description:
-        "Approve and freeze the current contract_review draft and start the swarm",
-    },
-    {
-      name: "inspect",
-      usage: "/troop inspect <taskId>",
-      description:
-        "Show full task details, attempts, blackboard entries, proposals, and live activity",
-    },
-    {
-      name: "logs",
-      usage: "/troop logs [limit]",
-      description: "Show recent run audit log events (default 20, max 200)",
+        "Approve and freeze the pending contract_review draft and start the swarm (headless)",
     },
     {
       name: "apply",
       usage: "/troop apply [auto|ff|merge|cherry-pick|branch] [branchName]",
-      description: "Land a completed run's integration branch",
+      description: "Manually land a completed run's integration branch",
     },
     {
       name: "pause",
@@ -115,59 +102,12 @@ export const TROOP_LEGACY_SUBCOMMAND_SPECS: readonly SubcommandSpec[] =
       usage:
         '/troop resume [--max-budget <usd|none>] [--max-spawns <n|none>] [--worktree-setup "<cmd>"]',
       description:
-        "Resume a paused swarm run (optionally raising/clearing caps or setting worktree setup command)",
-    },
-    {
-      name: "retry",
-      usage: "/troop retry <taskId>",
-      description: "Reset retry budget and re-queue a failed or paused task",
-    },
-    {
-      name: "skip",
-      usage: "/troop skip <taskId> [--unblock-dependents]",
-      description:
-        "Skip a task (blocks dependents unless --unblock-dependents)",
-    },
-    {
-      name: "add-task",
-      usage:
-        '/troop add-task [--before <taskId>] --title "<t>" --paths "<p1,p2>" [--deps "<d1,d2>"] [--criteria "<c1;c2>"] [--description "<d>"]',
-      description: "Inject a new task into the active run's DAG",
-    },
-    {
-      name: "diagnose",
-      usage: "/troop diagnose",
-      description:
-        "Run read-only scout diagnosis on final_verify_failed or verifier_escalation",
-    },
-    {
-      name: "proposals",
-      usage:
-        "/troop proposals [approve <proposalId> [--deps <csv>] [--blocks <csv>] [--paths <csv>] | reject <proposalId> [reason...]]",
-      description:
-        "List, approve, or reject pending worker task proposals (live while running or paused)",
-    },
-    {
-      name: "amend",
-      usage: "/troop amend [--manual] [feedback...]",
-      description:
-        "Draft (via scout) or manually edit a mid-run contract amendment and reconcile stale tasks",
-    },
-    {
-      name: "steer",
-      usage: "/troop steer <taskId> <message...>",
-      description:
-        "Send a steering message to a running worker (live RPC or retry-with-note fallback)",
-    },
-    {
-      name: "fail",
-      usage: "/troop fail [reason]",
-      description: "Mark a paused run as failed",
+        "Resume a paused run (optionally raising caps or setting a worktree setup command)",
     },
     {
       name: "abort",
       usage: "/troop abort",
-      description: "Abort the active swarm run",
+      description: "Abort the active swarm run (scripted alias of /troop stop)",
     },
     {
       name: "clean",
@@ -179,6 +119,54 @@ export const TROOP_LEGACY_SUBCOMMAND_SPECS: readonly SubcommandSpec[] =
 export const TROOP_ALL_SUBCOMMAND_SPECS: readonly SubcommandSpec[] =
   Object.freeze([...TROOP_SUBCOMMAND_SPECS, ...TROOP_LEGACY_SUBCOMMAND_SPECS]);
 
+/**
+ * Manual DAG-surgery subcommands removed by RFC-0003 Option A, mapped to the
+ * replacement surfaced in the parse error.
+ */
+export const REMOVED_SUBCOMMAND_HINTS: Readonly<Record<string, string>> =
+  Object.freeze({
+    "add-task":
+      'Describe the missing work to Pi in chat (it can start a follow-up wave), or start a new run with /troop "<goal>".',
+    fail: "Use /troop stop to end the run (add --force to also clean worktrees and branches).",
+    review:
+      "Run bare /troop to reopen contract review (headless: /troop approve or /troop abort).",
+    inspect: "Use /troop status <taskId>.",
+    logs: "Use /troop status --logs [limit].",
+    retry:
+      'Run bare /troop for recovery actions on a paused run, or ask Pi naturally (e.g. "retry task <id> with a hint").',
+    skip: 'Run bare /troop for recovery actions on a paused run, or ask Pi naturally (e.g. "skip task <id>").',
+    proposals:
+      "Run bare /troop to review pending task proposals, or ask Pi to approve/reject them.",
+    amend:
+      "Run bare /troop to review a pending contract amendment, or ask Pi naturally.",
+    diagnose:
+      "Diagnosis and remediation run automatically; run bare /troop for recovery actions, or ask Pi naturally.",
+    steer:
+      'Tell Pi in chat what the worker should change (e.g. "tell task <id> to use the new API").',
+  });
+
+/** CLI flags retired by RFC-0003 Phase B, mapped to their replacement. */
+export const RETIRED_FLAG_HINTS: Readonly<Record<string, string>> =
+  Object.freeze({
+    "--worker-mode":
+      "the worker execution mode is auto-selected (rpc_detached when pi-subagents supports it, else delegation)",
+    "--scout-thinking":
+      "use inline thinking on the model, e.g. --scout-model provider/model:high, or --profile",
+    "--worker-thinking":
+      "use inline thinking on the model, e.g. --worker-model provider/model:high, or --profile",
+    "--verifier-thinking":
+      "use inline thinking on the model, e.g. --verifier-model provider/model:high, or --profile",
+    "--max-spawns":
+      "the spawn ceiling is derived automatically; use --max-budget for cost control",
+  });
+
+function removedSubcommandError(sub: string): TroopCommand {
+  return {
+    kind: "error",
+    message: `/troop ${sub} was removed. ${REMOVED_SUBCOMMAND_HINTS[sub]}`,
+  };
+}
+
 export type TroopCommand =
   | { kind: "help"; all?: boolean }
   | { kind: "undo" }
@@ -187,12 +175,16 @@ export type TroopCommand =
       kind: "plan";
       goal: string;
       configOverrides: Partial<RunConfig>;
+      trustProjectCommands?: true;
     }
   | {
       kind: "run";
       goal: string;
       yes: boolean;
       configOverrides: Partial<RunConfig>;
+      trustProjectCommands?: true;
+      /** True when --yes/-y was passed explicitly (suppresses profile plan gate). */
+      explicitYes?: true;
     }
   | { kind: "configure"; action: "wizard" }
   | { kind: "configure"; action: "show" }
@@ -214,11 +206,8 @@ export type TroopCommand =
       action: "reset";
       scope: "global" | "project";
     }
-  | { kind: "review" }
   | { kind: "approve" }
-  | { kind: "status" }
-  | { kind: "inspect"; taskId: string }
-  | { kind: "logs"; limit?: number }
+  | { kind: "status"; taskId?: string; logs?: true; limit?: number }
   | { kind: "diff"; taskId?: string }
   | {
       kind: "apply";
@@ -232,37 +221,6 @@ export type TroopCommand =
       maxTotalSpawns?: number | null;
       worktreeSetupCommand?: string;
     }
-  | { kind: "retry"; taskId: string }
-  | { kind: "skip"; taskId: string; unblockDependents: boolean }
-  | {
-      kind: "add-task";
-      id?: string;
-      beforeTaskId?: string;
-      title: string;
-      description: string;
-      ownedPaths: string[];
-      dependsOn: string[];
-      acceptanceCriteria: string[];
-    }
-  | { kind: "diagnose" }
-  | { kind: "proposals"; action: "list" }
-  | {
-      kind: "proposals";
-      action: "approve";
-      proposalId: string;
-      dependsOn?: string[];
-      blocks?: string[];
-      ownedPaths?: string[];
-    }
-  | {
-      kind: "proposals";
-      action: "reject";
-      proposalId: string;
-      reason?: string;
-    }
-  | { kind: "amend"; manual: boolean; feedback?: string }
-  | { kind: "steer"; taskId: string; message: string }
-  | { kind: "fail"; reason?: string }
   | { kind: "abort" }
   | { kind: "clean"; deleteBranches: boolean }
   | { kind: "error"; message: string };
@@ -418,15 +376,8 @@ function parseClearablePositiveNumber(
   return { ok: true, value: n };
 }
 
-function splitList(raw: string, delimiter: string): string[] {
-  return raw
-    .split(delimiter)
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
-}
-
 const VALID_PROPOSAL_POLICY_SET = new Set<string>(VALID_PROPOSAL_POLICIES);
-const VALID_WORKER_MODE_SET = new Set<string>(VALID_WORKER_MODES);
+const VALID_PROFILE_SET = new Set<string>(VALID_PROFILES);
 
 function parseEnumFlag<T extends string>(
   raw: string | undefined,
@@ -453,12 +404,6 @@ const ROLE_MODEL_FLAGS: Readonly<Record<string, TroopRole>> = Object.freeze({
   "--scout-model": "troop-scout",
   "--worker-model": "troop-worker",
   "--verifier-model": "troop-verifier",
-});
-
-const ROLE_THINKING_FLAGS: Readonly<Record<string, TroopRole>> = Object.freeze({
-  "--scout-thinking": "troop-scout",
-  "--worker-thinking": "troop-worker",
-  "--verifier-thinking": "troop-verifier",
 });
 
 function applyRoleModelFlag(
@@ -488,45 +433,11 @@ function applyRoleModelFlag(
   };
   if (spec.clear) {
     existing.model = undefined;
+    existing.thinking = undefined;
   } else {
     existing.model = spec.model;
-    if (spec.thinking !== undefined) {
-      existing.thinking = spec.thinking;
-    }
+    existing.thinking = spec.thinking;
   }
-  configOverrides.roleModels[role] = existing;
-  return { ok: true };
-}
-
-function applyRoleThinkingFlag(
-  configOverrides: Partial<RunConfig>,
-  role: TroopRole,
-  flag: string,
-  raw: string | undefined,
-): { ok: true } | { ok: false; error: string } {
-  if (raw === undefined || raw.trim().length === 0) {
-    return {
-      ok: false,
-      error: `${flag} requires a thinking level (${VALID_THINKING_LEVELS.join("|")}|inherit)`,
-    };
-  }
-  const lower = raw.trim().toLowerCase();
-  configOverrides.roleModels = configOverrides.roleModels ?? {};
-  const existing: RoleModelOverride = {
-    ...(configOverrides.roleModels[role] ?? {}),
-  };
-  if (lower === "inherit" || lower === "none") {
-    existing.thinking = undefined;
-    configOverrides.roleModels[role] = existing;
-    return { ok: true };
-  }
-  if (!isValidThinkingLevel(lower)) {
-    return {
-      ok: false,
-      error: `Invalid ${flag} "${raw}". Expected one of: ${VALID_THINKING_LEVELS.join(", ")}, or inherit/none`,
-    };
-  }
-  existing.thinking = lower;
   configOverrides.roleModels[role] = existing;
   return { ok: true };
 }
@@ -576,6 +487,8 @@ function parsePlanOrRun(
   const configOverrides: Partial<RunConfig> = {};
   const goalParts: string[] = [];
   let yes = sub === "default";
+  let explicitYes = false;
+  let trustProjectCommands = false;
   let forcePlan = sub === "plan";
 
   for (let i = 0; i < rest.length; i++) {
@@ -588,10 +501,28 @@ function parsePlanOrRun(
     const readInlineOrNext = (): string | undefined =>
       inlineValue !== undefined ? inlineValue : rest[++i]?.value;
 
+    if (Object.hasOwn(RETIRED_FLAG_HINTS, flag)) {
+      return {
+        kind: "error",
+        message: `Flag ${flag} was retired: ${RETIRED_FLAG_HINTS[flag]}.`,
+      };
+    }
+
     if (flag === "--concurrency") {
       const parsed = parsePositiveInt(readInlineOrNext(), "--concurrency");
       if (!parsed.ok) return { kind: "error", message: parsed.error };
       configOverrides.maxConcurrency = parsed.value;
+    } else if (flag === "--profile") {
+      const parsed = parseEnumFlag<TroopProfile>(
+        readInlineOrNext(),
+        "--profile",
+        VALID_PROFILES,
+        VALID_PROFILE_SET,
+      );
+      if (!parsed.ok) return { kind: "error", message: parsed.error };
+      configOverrides.profile = parsed.value;
+    } else if (tok === "--trust-project-commands") {
+      trustProjectCommands = true;
     } else if (flag === "--max-budget") {
       const parsed = parseClearablePositiveNumber(
         readInlineOrNext(),
@@ -599,13 +530,6 @@ function parsePlanOrRun(
       );
       if (!parsed.ok) return { kind: "error", message: parsed.error };
       configOverrides.maxBudgetUsd = parsed.value ?? undefined;
-    } else if (flag === "--max-spawns") {
-      const parsed = parseClearablePositiveInt(
-        readInlineOrNext(),
-        "--max-spawns",
-      );
-      if (!parsed.ok) return { kind: "error", message: parsed.error };
-      configOverrides.maxTotalSpawns = parsed.value ?? undefined;
     } else if (flag === "--subagent-timeout") {
       const parsed = parseClearablePositiveInt(
         readInlineOrNext(),
@@ -632,15 +556,6 @@ function parsePlanOrRun(
       );
       if (!parsed.ok) return { kind: "error", message: parsed.error };
       configOverrides.proposalPolicy = parsed.value;
-    } else if (flag === "--worker-mode") {
-      const parsed = parseEnumFlag<WorkerExecutionMode>(
-        readInlineOrNext(),
-        "--worker-mode",
-        VALID_WORKER_MODES,
-        VALID_WORKER_MODE_SET,
-      );
-      if (!parsed.ok) return { kind: "error", message: parsed.error };
-      configOverrides.workerExecutionMode = parsed.value;
     } else if (Object.hasOwn(TOOL_BUDGET_FLAGS, flag)) {
       const res = applyToolBudgetFlag(
         configOverrides,
@@ -657,16 +572,9 @@ function parsePlanOrRun(
         readInlineOrNext(),
       );
       if (!res.ok) return { kind: "error", message: res.error };
-    } else if (Object.hasOwn(ROLE_THINKING_FLAGS, flag)) {
-      const res = applyRoleThinkingFlag(
-        configOverrides,
-        ROLE_THINKING_FLAGS[flag],
-        flag,
-        readInlineOrNext(),
-      );
-      if (!res.ok) return { kind: "error", message: res.error };
     } else if (sub !== "plan" && (tok === "--yes" || tok === "-y")) {
       yes = true;
+      explicitYes = true;
     } else if (tok.startsWith("-")) {
       const cmdLabel = sub === "default" ? "/troop" : `/troop ${sub}`;
       return { kind: "error", message: `Unknown flag "${tok}" for ${cmdLabel}` };
@@ -679,15 +587,25 @@ function parsePlanOrRun(
   if (!goal) {
     const usage =
       sub === "default"
-        ? `Usage: /troop "<goal>" [--plan] [--no-apply] ${PLAN_RUN_COMMON_FLAGS}`
+        ? `Usage: /troop "<goal>" ${PLAN_RUN_PRIMARY_FLAGS} (advanced: /troop help --all)`
         : `Usage: /troop ${sub} <goal>${sub === "run" ? " [--yes] [--plan] [--no-apply]" : ""} ${PLAN_RUN_COMMON_FLAGS}`;
     return { kind: "error", message: usage };
   }
 
   if (forcePlan) {
-    return { kind: "plan", goal, configOverrides };
+    return trustProjectCommands
+      ? { kind: "plan", goal, configOverrides, trustProjectCommands: true }
+      : { kind: "plan", goal, configOverrides };
   }
-  return { kind: "run", goal, yes, configOverrides };
+  const cmd: Extract<TroopCommand, { kind: "run" }> = {
+    kind: "run",
+    goal,
+    yes,
+    configOverrides,
+  };
+  if (trustProjectCommands) cmd.trustProjectCommands = true;
+  if (explicitYes) cmd.explicitYes = true;
+  return cmd;
 }
 
 function extractConfigureScope(
@@ -766,229 +684,6 @@ function parseConfigureCommand(rest: readonly string[]): TroopCommand {
   };
 }
 
-function parseProposalsCommand(rest: readonly string[]): TroopCommand {
-  const usage =
-    "Usage: /troop proposals [approve <proposalId> [--deps <csv>] [--blocks <csv>] [--paths <csv>] | reject <proposalId> [reason...]]";
-  if (rest.length === 0) {
-    return { kind: "proposals", action: "list" };
-  }
-
-  const [action, ...tail] = rest;
-  if (action === "list") {
-    if (tail.length > 0) return { kind: "error", message: usage };
-    return { kind: "proposals", action: "list" };
-  }
-
-  if (action === "approve") {
-    let proposalId: string | undefined;
-    let dependsOn: string[] | undefined;
-    let blocks: string[] | undefined;
-    let ownedPaths: string[] | undefined;
-
-    for (let i = 0; i < tail.length; i++) {
-      const tok = tail[i];
-      const { flag, inlineValue } = splitFlagEquals(tok);
-      if (flag === "--deps" || flag === "--blocks" || flag === "--paths") {
-        const val = inlineValue !== undefined ? inlineValue : tail[++i];
-        if (val === undefined || val.startsWith("-")) {
-          const msg =
-            flag === "--paths"
-              ? "--paths requires comma-separated owned paths"
-              : `${flag} requires comma-separated task IDs (or "" to clear)`;
-          return { kind: "error", message: msg };
-        }
-        const items = splitList(val, ",");
-        if (flag === "--paths") {
-          if (items.length === 0) {
-            return {
-              kind: "error",
-              message: "--paths requires at least one owned path",
-            };
-          }
-          ownedPaths = items;
-        } else if (flag === "--deps") {
-          dependsOn = items;
-        } else {
-          blocks = items;
-        }
-      } else if (tok.startsWith("-")) {
-        return {
-          kind: "error",
-          message: `Unknown flag "${tok}" for /troop proposals approve. ${usage}`,
-        };
-      } else if (!proposalId) {
-        proposalId = tok;
-      } else {
-        return { kind: "error", message: usage };
-      }
-    }
-
-    if (!proposalId) {
-      return { kind: "error", message: usage };
-    }
-
-    const cmd: Extract<TroopCommand, { kind: "proposals"; action: "approve" }> =
-      {
-        kind: "proposals",
-        action: "approve",
-        proposalId,
-      };
-    if (dependsOn !== undefined) cmd.dependsOn = dependsOn;
-    if (blocks !== undefined) cmd.blocks = blocks;
-    if (ownedPaths !== undefined) cmd.ownedPaths = ownedPaths;
-    return cmd;
-  }
-
-  if (action === "reject") {
-    if (tail.length === 0 || tail[0].startsWith("-")) {
-      return { kind: "error", message: usage };
-    }
-    const proposalId = tail[0];
-    const reason = tail.slice(1).join(" ").trim();
-    return reason
-      ? { kind: "proposals", action: "reject", proposalId, reason }
-      : { kind: "proposals", action: "reject", proposalId };
-  }
-
-  return {
-    kind: "error",
-    message: `Unknown /troop proposals action "${action}". ${usage}`,
-  };
-}
-
-function parseAmendCommand(rest: readonly string[]): TroopCommand {
-  let manual = false;
-  const feedbackParts: string[] = [];
-  let afterDoubleDash = false;
-
-  for (const tok of rest) {
-    if (!afterDoubleDash && tok === "--") {
-      afterDoubleDash = true;
-      continue;
-    }
-    if (!afterDoubleDash && tok === "--manual") {
-      manual = true;
-      continue;
-    }
-    if (!afterDoubleDash && tok.startsWith("-") && tok.length > 1) {
-      return {
-        kind: "error",
-        message: `Unknown flag "${tok}" for /troop amend. Usage: /troop amend [--manual] [feedback...]`,
-      };
-    }
-    feedbackParts.push(tok);
-  }
-
-  const feedback = feedbackParts.join(" ").trim();
-  return feedback
-    ? { kind: "amend", manual, feedback }
-    : { kind: "amend", manual };
-}
-
-function parseSteerCommand(rest: readonly string[]): TroopCommand {
-  const usage = "Usage: /troop steer <taskId> <message...>";
-  if (rest.length === 0) {
-    return { kind: "error", message: usage };
-  }
-  if (rest[0].startsWith("-")) {
-    return {
-      kind: "error",
-      message: `Unknown flag "${rest[0]}" for /troop steer. ${usage}`,
-    };
-  }
-  const taskId = rest[0];
-  const message = rest.slice(1).join(" ").trim();
-  if (!message) {
-    return { kind: "error", message: usage };
-  }
-  return { kind: "steer", taskId, message };
-}
-
-function parseAddTaskCommand(rest: readonly string[]): TroopCommand {
-  let id: string | undefined;
-  let beforeTaskId: string | undefined;
-  let title: string | undefined;
-  let description: string | undefined;
-  let ownedPaths: string[] = [];
-  let dependsOn: string[] = [];
-  let acceptanceCriteria: string[] = [];
-
-  for (let i = 0; i < rest.length; i++) {
-    const tok = rest[i];
-    const nextVal = (): string | undefined => rest[++i];
-    if (tok === "--id") {
-      id = nextVal();
-      if (!id) return { kind: "error", message: "--id requires a value" };
-    } else if (tok === "--before") {
-      beforeTaskId = nextVal();
-      if (!beforeTaskId) {
-        return { kind: "error", message: "--before requires a taskId" };
-      }
-    } else if (tok === "--title") {
-      title = nextVal();
-      if (!title) return { kind: "error", message: "--title requires a value" };
-    } else if (tok === "--description") {
-      description = nextVal();
-      if (!description) {
-        return { kind: "error", message: "--description requires a value" };
-      }
-    } else if (tok === "--paths") {
-      const val = nextVal();
-      if (!val) {
-        return {
-          kind: "error",
-          message: "--paths requires comma-separated paths",
-        };
-      }
-      ownedPaths = splitList(val, ",");
-    } else if (tok === "--deps") {
-      const val = nextVal();
-      if (val === undefined) {
-        return {
-          kind: "error",
-          message: "--deps requires comma-separated task IDs",
-        };
-      }
-      dependsOn = splitList(val, ",");
-    } else if (tok === "--criteria") {
-      const val = nextVal();
-      if (!val) {
-        return {
-          kind: "error",
-          message: "--criteria requires semicolon-separated criteria",
-        };
-      }
-      acceptanceCriteria = splitList(val, ";");
-    } else {
-      return {
-        kind: "error",
-        message: `Unknown argument "${tok}" for /troop add-task`,
-      };
-    }
-  }
-
-  if (!title || ownedPaths.length === 0) {
-    return {
-      kind: "error",
-      message:
-        'Usage: /troop add-task [--before <taskId>] --title "<t>" --paths "<p1,p2>" [--deps "<d1,d2>"] [--criteria "<c1;c2>"] [--description "<d>"]',
-    };
-  }
-
-  const cmd: Extract<TroopCommand, { kind: "add-task" }> = {
-    kind: "add-task",
-    title,
-    description: description ?? title,
-    ownedPaths,
-    dependsOn,
-    acceptanceCriteria:
-      acceptanceCriteria.length > 0 ? acceptanceCriteria : [title],
-  };
-  if (id !== undefined) cmd.id = id;
-  if (beforeTaskId !== undefined) cmd.beforeTaskId = beforeTaskId;
-  return cmd;
-}
-
 const VALID_APPLY_MODES = new Set<ApplyIntegrationMode | "auto">([
   "auto",
   "ff",
@@ -997,9 +692,60 @@ const VALID_APPLY_MODES = new Set<ApplyIntegrationMode | "auto">([
   "branch",
 ]);
 
-const ZERO_ARG_COMMANDS = new Set<
-  "review" | "approve" | "status" | "diagnose" | "abort" | "undo"
->(["review", "approve", "status", "diagnose", "abort", "undo"]);
+const ZERO_ARG_COMMANDS = new Set<"approve" | "abort" | "undo">([
+  "approve",
+  "abort",
+  "undo",
+]);
+
+const STATUS_USAGE = "Usage: /troop status [taskId] [--logs [limit]]";
+
+function parseStatusCommand(rest: readonly string[]): TroopCommand {
+  let taskId: string | undefined;
+  let logs = false;
+  let limit: number | undefined;
+  for (let i = 0; i < rest.length; i++) {
+    const tok = rest[i];
+    const { flag, inlineValue } = splitFlagEquals(tok);
+    if (flag === "--logs") {
+      logs = true;
+      let raw = inlineValue;
+      if (raw === undefined && rest[i + 1] !== undefined && /^\d+$/.test(rest[i + 1])) {
+        raw = rest[++i];
+      }
+      if (raw !== undefined) {
+        const parsed = parsePositiveInt(raw, "--logs");
+        if (!parsed.ok) {
+          return {
+            kind: "error",
+            message: `${STATUS_USAGE} (limit must be an integer between 1 and 200)`,
+          };
+        }
+        limit = Math.min(parsed.value, 200);
+      }
+    } else if (tok.startsWith("-")) {
+      return {
+        kind: "error",
+        message: `Unknown flag "${tok}" for /troop status. ${STATUS_USAGE}`,
+      };
+    } else if (taskId === undefined) {
+      taskId = tok;
+    } else {
+      return { kind: "error", message: STATUS_USAGE };
+    }
+  }
+  if (taskId !== undefined && logs) {
+    return {
+      kind: "error",
+      message: `Pass either a taskId or --logs, not both. ${STATUS_USAGE}`,
+    };
+  }
+  const cmd: Extract<TroopCommand, { kind: "status" }> = { kind: "status" };
+  if (taskId !== undefined) cmd.taskId = taskId;
+  if (logs) cmd.logs = true;
+  if (limit !== undefined) cmd.limit = limit;
+  return cmd;
+}
 
 export function parseTroopCommand(args: string): TroopCommand {
   const tokenized = tokenizeArgsDetailed(args.trim());
@@ -1020,23 +766,15 @@ export function parseTroopCommand(args: string): TroopCommand {
   const sub = first.value;
   const rest = restDetailed.map((t) => t.value);
 
-  if (
-    ZERO_ARG_COMMANDS.has(
-      sub as "review" | "approve" | "status" | "diagnose" | "abort" | "undo",
-    )
-  ) {
+  if (Object.hasOwn(REMOVED_SUBCOMMAND_HINTS, sub)) {
+    return removedSubcommandError(sub);
+  }
+
+  if (ZERO_ARG_COMMANDS.has(sub as "approve" | "abort" | "undo")) {
     if (rest.length > 0) {
       return { kind: "error", message: `Usage: /troop ${sub}` };
     }
-    return {
-      kind: sub as
-        | "review"
-        | "approve"
-        | "status"
-        | "diagnose"
-        | "abort"
-        | "undo",
-    };
+    return { kind: sub as "approve" | "abort" | "undo" };
   }
 
   switch (sub) {
@@ -1075,29 +813,8 @@ export function parseTroopCommand(args: string): TroopCommand {
     case "configure":
       return parseConfigureCommand(rest);
 
-    case "inspect":
-      if (rest.length !== 1 || rest[0].startsWith("-")) {
-        return { kind: "error", message: "Usage: /troop inspect <taskId>" };
-      }
-      return { kind: "inspect", taskId: rest[0] };
-
-    case "logs": {
-      if (rest.length === 0) {
-        return { kind: "logs" };
-      }
-      if (rest.length > 1) {
-        return { kind: "error", message: "Usage: /troop logs [limit]" };
-      }
-      const parsed = parsePositiveInt(rest[0], "limit");
-      if (!parsed.ok) {
-        return {
-          kind: "error",
-          message:
-            "Usage: /troop logs [limit] (limit must be an integer between 1 and 200)",
-        };
-      }
-      return { kind: "logs", limit: Math.min(parsed.value, 200) };
-    }
+    case "status":
+      return parseStatusCommand(rest);
 
     case "diff":
       if (rest.length > 1 || (rest[0] && rest[0].startsWith("-"))) {
@@ -1200,58 +917,6 @@ export function parseTroopCommand(args: string): TroopCommand {
       return cmd;
     }
 
-    case "retry":
-      if (rest.length !== 1 || rest[0].startsWith("-")) {
-        return { kind: "error", message: "Usage: /troop retry <taskId>" };
-      }
-      return { kind: "retry", taskId: rest[0] };
-
-    case "skip": {
-      let taskId: string | undefined;
-      let unblockDependents = false;
-      for (const tok of rest) {
-        if (tok === "--unblock-dependents") {
-          unblockDependents = true;
-        } else if (tok.startsWith("-")) {
-          return {
-            kind: "error",
-            message: `Unknown flag "${tok}" for /troop skip`,
-          };
-        } else if (!taskId) {
-          taskId = tok;
-        } else {
-          return {
-            kind: "error",
-            message: "Usage: /troop skip <taskId> [--unblock-dependents]",
-          };
-        }
-      }
-      if (!taskId) {
-        return {
-          kind: "error",
-          message: "Usage: /troop skip <taskId> [--unblock-dependents]",
-        };
-      }
-      return { kind: "skip", taskId, unblockDependents };
-    }
-
-    case "add-task":
-      return parseAddTaskCommand(rest);
-
-    case "proposals":
-      return parseProposalsCommand(rest);
-
-    case "amend":
-      return parseAmendCommand(rest);
-
-    case "steer":
-      return parseSteerCommand(rest);
-
-    case "fail": {
-      const reason = rest.join(" ").trim();
-      return reason ? { kind: "fail", reason } : { kind: "fail" };
-    }
-
     case "clean": {
       let deleteBranches = false;
       for (const tok of rest) {
@@ -1286,14 +951,16 @@ export function formatHelpText(opts?: { all?: boolean }): string {
     "pi-troop — live multi-agent swarm orchestration",
     "",
     "Quick start:",
-    '  /troop "<goal>" [--plan] [--no-apply] [--max-budget <usd|none>] [--concurrency <n>]',
+    `  /troop "<goal>" ${PLAN_RUN_PRIMARY_FLAGS}`,
     "    Scout, run the swarm to completion, auto-apply changes, and summarize results",
+    "    (--plan gates on a readable contracts.md review first; profiles: fast | balanced | thorough)",
     "  /troop",
     "    Open contextual actions hub (when a run exists) or show this help",
     "",
     "Live chat orchestration:",
     "  While a swarm runs (or after it completes/pauses), just talk naturally in Pi chat",
-    "  to inspect status, steer workers, raise budget, approve proposals, undo, or follow up.",
+    "  to inspect status, steer workers, retry/skip tasks, raise budget, approve proposals,",
+    "  undo, or follow up. Bare /troop offers the same recovery actions as a menu.",
     "",
     "Primary commands:",
   ];
@@ -1310,32 +977,19 @@ export function formatHelpText(opts?: { all?: boolean }): string {
   pushSpecs(TROOP_SUBCOMMAND_SPECS.map((s) => s.name));
 
   if (opts?.all) {
-    lines.push("", "Advanced / compatibility commands:");
-    pushSpecs([
-      "plan",
-      "run",
-      "review",
-      "approve",
-      "inspect",
-      "logs",
-      "apply",
-      "pause",
-      "resume",
-      "proposals",
-      "amend",
-      "steer",
-      "add-task",
-      "diagnose",
-      "retry",
-      "skip",
-      "fail",
-      "abort",
-      "clean",
-    ]);
+    lines.push("", "Headless / scripting aliases:");
+    pushSpecs(TROOP_LEGACY_SUBCOMMAND_SPECS.map((s) => s.name));
+    lines.push(
+      "",
+      "Advanced goal flags:",
+      `  ${PLAN_RUN_COMMON_FLAGS}`,
+      "",
+      `Removed: ${Object.keys(REMOVED_SUBCOMMAND_HINTS).join(", ")} (use bare /troop, /troop status, /troop stop, or ask Pi naturally).`,
+    );
   } else {
     lines.push(
       "",
-      "Run /troop help --all to see all advanced and legacy compatibility subcommands.",
+      "Run /troop help --all to see headless/scripting aliases and advanced flags.",
     );
   }
 

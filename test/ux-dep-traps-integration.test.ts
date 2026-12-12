@@ -225,7 +225,7 @@ describe("Cross-feature integration: dep-traps + observability", () => {
 
     const widgetText = formatWidgetLines(snap).join("\n");
     assert.match(widgetText, /diag:/);
-    assert.match(widgetText, /\/troop inspect <taskId> or \/troop logs/);
+    assert.match(widgetText, /\/troop status <taskId> or \/troop status --logs/);
 
     const statusReport = formatStatusReport(snap);
     assert.match(statusReport, /Diagnostic:/);
@@ -340,14 +340,15 @@ describe("Cross-feature integration: dep-traps + observability", () => {
       false,
     );
 
-    // 2. Compact /troop status hides >2 ownedPaths and points operator to /troop inspect
+    // 2. Compact /troop status hides >2 ownedPaths and points operator to /troop status <taskId>
     const statusReport = formatStatusReport(controller.getSnapshot());
     assert.match(statusReport, /\(\+1 more\)/);
-    assert.match(statusReport, /\/troop inspect <taskId>/);
+    assert.match(statusReport, /\/troop status <taskId>/);
 
-    // 3. Parsed /troop inspect t1 reveals ALL ownedPaths AND the full untruncated blocker text
-    const parsedInspect = parseTroopCommand("inspect t1");
-    assert.equal(parsedInspect.kind, "inspect");
+    // 3. Parsed /troop status t1 reveals ALL ownedPaths AND the full untruncated blocker text
+    const parsedInspect = parseTroopCommand("status t1");
+    assert.equal(parsedInspect.kind, "status");
+    assert.ok(parsedInspect.kind === "status" && parsedInspect.taskId);
     assert.equal(parsedInspect.taskId, "t1");
 
     const inspection = controller.inspectTask(parsedInspect.taskId);

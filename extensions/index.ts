@@ -10,15 +10,14 @@ import {
   formatContractReviewSummary,
   formatHelpText,
   formatPauseReasonMessage,
-  formatProposalsList,
   formatStatusReport,
   formatTaskInspection,
   parseTroopCommand,
   type TroopStatusSnapshotLike,
 } from "../src/cli-format.ts";
+import { resolvePreferredWorkerExecutionMode } from "../src/config.ts";
 import {
   TroopController,
-  type ApproveProposalOptions,
   type TroopControllerOptions,
 } from "../src/controller.ts";
 import {
@@ -32,8 +31,6 @@ import {
 } from "../src/extension/configure-ui.ts";
 import { registerTroopOrchestratorHooksAndTools } from "../src/extension/orchestrator-tools.ts";
 import {
-  approveProposalAndNotify,
-  rejectProposalAndNotify,
   runContractAmendmentGate,
   runContractReviewGate,
   runProposalsInteractiveLoop,
@@ -46,7 +43,6 @@ import {
   type ApplyIntegrationResultLike,
   type ExtensionFlowHooks,
   type PiTroopExtensionDeps,
-  type SteerTaskResultLike,
   type TroopControllerLike,
 } from "../src/extension/types.ts";
 import { buildCleanGitEnv } from "../src/io.ts";
@@ -59,8 +55,11 @@ import {
   type RuntimeRolesRegistrationResult,
 } from "../src/runner/pi-subagents.ts";
 import { listRuns } from "../src/store.ts";
-import type { RunnerAdapter, ScoutDraft } from "../src/types.ts";
-import { DEFAULT_RUN_CONFIG } from "../src/user-config.ts";
+import type { RunConfig, RunnerAdapter, ScoutDraft } from "../src/types.ts";
+import {
+  DEFAULT_RUN_CONFIG,
+  profilePlansByDefault,
+} from "../src/user-config.ts";
 import type { DiffStatAndPatchResult } from "../src/worktree.ts";
 
 export type { PiTroopExtensionDeps, TroopControllerLike };
@@ -175,6 +174,31 @@ function requireContractReviewDraft(
     return null;
   }
   return draft;
+}
+
+/**
+ * Auto-selects the worker execution mode from runner capability (RFC-0003:
+ * the `workerExecutionMode` knob is retired): `rpc_detached` when pi-subagents
+ * advertises `suppressNotify`, otherwise the controller default (delegation).
+ */
+function withAutoWorkerExecutionMode(
+  config: Partial<RunConfig>,
+  runner: RunnerAdapter,
+): Partial<RunConfig> {
+  if (config.workerExecutionMode !== undefined) return config;
+  const caps = runner as RunnerAdapter & {
+    supportsRpcSuppressNotify?: () => boolean;
+  };
+  let supportsSuppressNotify = false;
+  try {
+    supportsSuppressNotify = caps.supportsRpcSuppressNotify?.() === true;
+  } catch {
+    supportsSuppressNotify = false;
+  }
+  const mode = resolvePreferredWorkerExecutionMode({ supportsSuppressNotify });
+  return mode === "rpc_detached"
+    ? { ...config, workerExecutionMode: mode }
+    : config;
 }
 
 export function createPiTroopExtension(
@@ -754,7 +778,7 @@ export function createPiTroopExtension(
         repoRoot,
         cwd: ctx.cwd,
         runner,
-        config: mergedConfig,
+        config: withAutoWorkerExecutionMode(mergedConfig, runner),
         ...makeControllerCallbacks(),
       });
       clearPendingStartupReconcile();
@@ -810,6 +834,28 @@ export function createPiTroopExtension(
         lifecycle.emitUndoMilestone(runId, res),
     });
 
+    async function resumeIfStillPaused(
+      ctx: ExtensionCommandContext,
+      ctrl: TroopControllerLike,
+    ): Promise<void> {
+      const snap = ctrl.getSnapshot();
+      if (snap.run.status !== "paused") {
+        refreshWidget(ctx, snap);
+        return;
+      }
+      try {
+        await ctrl.resume({});
+        refreshWidget(ctx, ctrl.getSnapshot());
+        ctx.ui.notify(`Resumed run ${snap.run.id}.`, "info");
+      } catch (err) {
+        refreshWidget(ctx, ctrl.getSnapshot());
+        ctx.ui.notify(
+          `Run ${snap.run.id} is still paused: ${formatError(err)}`,
+          "warning",
+        );
+      }
+    }
+
     async function runBareTroopHub(ctx: ExtensionCommandContext): Promise<void> {
       if (!ctx.hasUI) {
         ctx.ui.notify(formatHelpText(), "info");
@@ -825,81 +871,187 @@ export function createPiTroopExtension(
       }
 
       const snap = ctrl.getSnapshot();
+      const { run } = snap;
       const landing = lifecycle.getLandingState();
-      const options: string[] = ["Status", "Diff"];
-      if (snap.run.status === "paused") {
-        options.push("Resume");
+      const pendingProposals = snap.pendingProposalsCount ?? 0;
+      const pendingBlockers = snap.pendingContractBlockersCount ?? 0;
+      const failedTask = snap.tasks.find((t) => t.status === "failed");
+      const actions = new Map<string, () => Promise<void>>();
+      const add = (label: string, fn: () => Promise<void>) => {
+        actions.set(label, fn);
+      };
+
+      if (run.status === "contract_review") {
+        add("Review contracts", async () => {
+          const draft = requireContractReviewDraft(ctx, ctrl, "review");
+          if (!draft) return;
+          await runContractReviewGate(
+            ctx,
+            ctrl,
+            draft,
+            { mode: "plan", yes: false, autoApply: run.config.autoApply },
+            flowHooks,
+          );
+        });
+      }
+
+      if (run.status === "paused") {
+        const reason = run.pauseReason;
+        if (reason === "budget_exceeded") {
+          const cap = run.config.maxBudgetUsd ?? run.budget.estimatedCostUsd;
+          for (const inc of [5, 10]) {
+            add(`+$${inc} & Resume`, async () => {
+              await ctrl.resume({
+                maxBudgetUsd: Math.round((cap + inc) * 100) / 100,
+              });
+              refreshWidget(ctx, ctrl.getSnapshot());
+              ctx.ui.notify(
+                `Raised budget cap to $${(cap + inc).toFixed(2)} and resumed run ${run.id}.`,
+                "info",
+              );
+            });
+          }
+        }
+        if (reason === "proposal_review" || pendingProposals > 0) {
+          add("Review proposals", async () => {
+            await runProposalsInteractiveLoop(ctx, ctrl, flowHooks);
+            const after = ctrl.getSnapshot();
+            if ((after.pendingProposalsCount ?? 0) === 0) {
+              await resumeIfStillPaused(ctx, ctrl);
+            }
+          });
+        }
+        if (reason === "contract_amendment" || pendingBlockers > 0) {
+          add("Review contract amendment", async () => {
+            await runContractAmendmentGate(
+              ctx,
+              ctrl,
+              { manual: false },
+              flowHooks,
+            );
+            const after = ctrl.getSnapshot();
+            if ((after.pendingContractBlockersCount ?? 0) === 0) {
+              await resumeIfStillPaused(ctx, ctrl);
+            }
+          });
+        }
+        if (failedTask && reason !== "integrity_error") {
+          add(`Retry ${failedTask.id} with hint`, async () => {
+            const hint = await ctx.ui.input(
+              `Hint for retrying ${failedTask.id} (optional)`,
+              "What should the worker do differently?",
+            );
+            if (hint === undefined) return;
+            const trimmed = hint.trim();
+            await ctrl.retryTask(
+              failedTask.id,
+              trimmed.length > 0 ? { hint: trimmed } : undefined,
+            );
+            ctx.ui.notify(
+              `Task ${failedTask.id} reset and queued for retry.`,
+              "info",
+            );
+            await resumeIfStillPaused(ctx, ctrl);
+          });
+          add(`Skip ${failedTask.id} & continue`, async () => {
+            await ctrl.skipTask(failedTask.id, { unblockDependents: false });
+            ctx.ui.notify(`Skipped task ${failedTask.id}.`, "info");
+            await resumeIfStillPaused(ctx, ctrl);
+          });
+        }
+        if (
+          reason === "final_verify_failed" ||
+          reason === "verifier_escalation"
+        ) {
+          add("Diagnose & remediate", async () => {
+            ctx.ui.notify("Running read-only scout diagnosis...", "info");
+            const draft = await ctrl.diagnose();
+            ctx.ui.notify(formatContractReviewSummary(draft), "info");
+            const ok = await ctx.ui.confirm(
+              "Apply remediation tasks & resume?",
+              `Add ${draft.tasks.length} remediation task(s) from diagnosis and resume the run?`,
+            );
+            if (!ok) return;
+            const added = await ctrl.applyDiagnosis(draft);
+            ctx.ui.notify(
+              `Added ${added.length} remediation task(s).`,
+              "info",
+            );
+            await resumeIfStillPaused(ctx, ctrl);
+          });
+        }
+      }
+
+      add("Status", async () => {
+        refreshWidget(ctx, snap);
+        ctx.ui.notify(formatStatusReport(snap), "info");
+      });
+      add("Diff", async () => {
+        const diffOut = await ctrl.diff();
+        ctx.ui.notify(formatDiffResult(diffOut), "info");
+      });
+      if (run.status === "paused") {
+        add("Logs", async () => {
+          const events = ctrl.getRecentAuditEvents(20);
+          ctx.ui.notify(formatAuditLogs(events, { runId: run.id }), "info");
+        });
+        if (run.pauseReason !== "integrity_error") {
+          add("Resume", async () => {
+            await ctrl.resume({});
+            refreshWidget(ctx, ctrl.getSnapshot());
+            ctx.ui.notify(`Resumed run ${run.id}.`, "info");
+          });
+        }
       } else if (
-        snap.run.status === "running" ||
-        snap.run.status === "verifying_final"
+        run.status === "running" ||
+        run.status === "verifying_final"
       ) {
-        options.push("Pause");
-      }
-      if (snap.run.status === "completed") {
-        const isApplied =
-          (landing?.runId === snap.run.id && landing.status === "applied") ||
-          Boolean(snap.run.appliedHeadSha);
-        if (isApplied) {
-          options.push("Undo");
-        } else {
-          options.push("Apply");
+        if (pendingProposals > 0) {
+          add("Review proposals", async () => {
+            await runProposalsInteractiveLoop(ctx, ctrl, flowHooks);
+          });
         }
-      }
-      if (snap.run.status !== "aborted") {
-        options.push("Stop");
-      }
-      options.push("Configure", "Help");
-
-      const choice = await ctx.ui.select(
-        `pi-troop [${snap.run.id}: ${snap.run.status}]`,
-        options,
-      );
-      if (!choice) return;
-
-      switch (choice) {
-        case "Status":
-          refreshWidget(ctx, snap);
-          ctx.ui.notify(formatStatusReport(snap), "info");
-          return;
-        case "Diff": {
-          const diffOut = await ctrl.diff();
-          ctx.ui.notify(formatDiffResult(diffOut), "info");
-          return;
-        }
-        case "Pause":
+        add("Pause", async () => {
           await ctrl.pause({ stopActive: false, reason: "user" });
           refreshWidget(ctx, ctrl.getSnapshot());
           ctx.ui.notify(
-            `Pausing run ${snap.run.id} (draining active workers).`,
+            `Pausing run ${run.id} (draining active workers).`,
             "info",
           );
-          return;
-        case "Resume":
-          await ctrl.resume({});
-          refreshWidget(ctx, ctrl.getSnapshot());
-          ctx.ui.notify(`Resumed run ${snap.run.id}.`, "info");
-          return;
-        case "Apply":
-          await executeApply(ctx, ctrl, "auto");
-          return;
-        case "Undo":
-          await executeUndo(ctx, ctrl);
-          return;
-        case "Stop":
-          await executeStop(ctx, ctrl, false);
-          return;
-        case "Configure":
-          await handleConfigureCommand(
-            ctx,
-            { kind: "configure", action: "wizard" },
-            deps.resolveRepoRoot(ctx.cwd),
-            deps.userConfigOpts,
-          );
-          return;
-        case "Help":
-          ctx.ui.notify(formatHelpText(), "info");
-          return;
+        });
       }
+      if (run.status === "completed") {
+        const isApplied =
+          (landing?.runId === run.id && landing.status === "applied") ||
+          Boolean(run.appliedHeadSha);
+        if (isApplied) {
+          add("Undo", () => executeUndo(ctx, ctrl));
+        } else {
+          add("Apply", () => executeApply(ctx, ctrl, "auto"));
+        }
+      }
+      if (run.status !== "aborted") {
+        add("Stop", () => executeStop(ctx, ctrl, false));
+      }
+      add("Configure", () =>
+        handleConfigureCommand(
+          ctx,
+          { kind: "configure", action: "wizard" },
+          deps.resolveRepoRoot(ctx.cwd),
+          deps.userConfigOpts,
+        ),
+      );
+      add("Help", async () => {
+        ctx.ui.notify(formatHelpText(), "info");
+      });
+
+      const title =
+        run.status === "paused"
+          ? `pi-troop [${run.id}] ${formatPauseReasonMessage(run.pauseReason, snap)}`
+          : `pi-troop [${run.id}: ${run.status}]`;
+      const choice = await ctx.ui.select(title, [...actions.keys()]);
+      if (!choice) return;
+      await actions.get(choice)?.();
     }
 
     pi.on("session_start", async (_event, ctx: ExtensionContext) => {
@@ -1030,7 +1182,19 @@ export function createPiTroopExtension(
               repoRoot,
               cmd.configOverrides,
               deps.userConfigOpts,
+              { trustProjectCommands: cmd.trustProjectCommands === true },
             );
+
+            // `thorough` (planByDefault) gates interactive goal runs on contract
+            // review unless --yes was passed explicitly. Headless runs never gate.
+            const mode: "plan" | "run" =
+              cmd.kind === "run" &&
+              ctx.hasUI &&
+              cmd.yes &&
+              cmd.explicitYes !== true &&
+              profilePlansByDefault(mergedConfig.profile)
+                ? "plan"
+                : cmd.kind;
 
             ctx.ui.notify("Scouting repository...", "info");
             const { controller: startedCtrl, draft } = await deps.startScout(
@@ -1039,7 +1203,7 @@ export function createPiTroopExtension(
                 repoRoot,
                 cwd: ctx.cwd,
                 runner,
-                config: mergedConfig,
+                config: withAutoWorkerExecutionMode(mergedConfig, runner),
                 ...makeControllerCallbacks(),
               },
             );
@@ -1058,8 +1222,8 @@ export function createPiTroopExtension(
               startedCtrl,
               draft,
               {
-                mode: cmd.kind,
-                yes: cmd.kind === "run" ? cmd.yes : false,
+                mode,
+                yes: mode === "run" && cmd.kind === "run" ? cmd.yes : false,
                 autoApply:
                   mergedConfig.autoApply ?? DEFAULT_RUN_CONFIG.autoApply,
               },
@@ -1070,8 +1234,6 @@ export function createPiTroopExtension(
 
           const allowTerminal =
             cmd.kind === "status" ||
-            cmd.kind === "inspect" ||
-            cmd.kind === "logs" ||
             cmd.kind === "diff" ||
             cmd.kind === "apply" ||
             cmd.kind === "undo" ||
@@ -1081,23 +1243,6 @@ export function createPiTroopExtension(
           if (!ctrl) return;
 
           switch (cmd.kind) {
-            case "review": {
-              const draft = requireContractReviewDraft(ctx, ctrl, "review");
-              if (!draft) break;
-              await runContractReviewGate(
-                ctx,
-                ctrl,
-                draft,
-                {
-                  mode: "plan",
-                  yes: false,
-                  autoApply: ctrl.getSnapshot().run.config.autoApply,
-                },
-                flowHooks,
-              );
-              break;
-            }
-
             case "approve": {
               const draft = requireContractReviewDraft(ctx, ctrl, "approve");
               if (!draft) break;
@@ -1106,7 +1251,7 @@ export function createPiTroopExtension(
               } catch (err) {
                 refreshWidget(ctx, ctrl.getSnapshot());
                 ctx.ui.notify(
-                  `Contract freeze failed: ${formatError(err)}. Run /troop review to inspect/edit the draft, or /troop abort.`,
+                  `Contract freeze failed: ${formatError(err)}. Run bare /troop to review/edit the draft, or /troop abort.`,
                   "error",
                 );
                 break;
@@ -1121,25 +1266,25 @@ export function createPiTroopExtension(
             }
 
             case "status": {
+              if (cmd.taskId !== undefined) {
+                const inspection = ctrl.inspectTask(cmd.taskId);
+                ctx.ui.notify(formatTaskInspection(inspection), "info");
+                break;
+              }
               const snap = ctrl.getSnapshot();
+              if (cmd.logs) {
+                const events = ctrl.getRecentAuditEvents(cmd.limit);
+                ctx.ui.notify(
+                  formatAuditLogs(events, {
+                    runId: snap.run.id,
+                    limit: cmd.limit,
+                  }),
+                  "info",
+                );
+                break;
+              }
               refreshWidget(ctx, snap);
               ctx.ui.notify(formatStatusReport(snap), "info");
-              break;
-            }
-
-            case "inspect": {
-              const inspection = ctrl.inspectTask(cmd.taskId);
-              ctx.ui.notify(formatTaskInspection(inspection), "info");
-              break;
-            }
-
-            case "logs": {
-              const snap = ctrl.getSnapshot();
-              const events = ctrl.getRecentAuditEvents(cmd.limit);
-              ctx.ui.notify(
-                formatAuditLogs(events, { runId: snap.run.id, limit: cmd.limit }),
-                "info",
-              );
               break;
             }
 
@@ -1188,149 +1333,6 @@ export function createPiTroopExtension(
               const snap = ctrl.getSnapshot();
               refreshWidget(ctx, snap);
               ctx.ui.notify(`Resumed run ${snap.run.id}.`, "info");
-              break;
-            }
-
-            case "retry": {
-              await ctrl.retryTask(cmd.taskId);
-              refreshWidget(ctx, ctrl.getSnapshot());
-              ctx.ui.notify(
-                `Task ${cmd.taskId} reset and queued for retry.`,
-                "info",
-              );
-              break;
-            }
-
-            case "skip": {
-              await ctrl.skipTask(cmd.taskId, {
-                unblockDependents: cmd.unblockDependents,
-              });
-              refreshWidget(ctx, ctrl.getSnapshot());
-              ctx.ui.notify(
-                `Skipped task ${cmd.taskId}${cmd.unblockDependents ? " (dependents unblocked)" : ""}.`,
-                "info",
-              );
-              break;
-            }
-
-            case "add-task": {
-              const created = await ctrl.addTask({
-                id: cmd.id,
-                beforeTaskId: cmd.beforeTaskId,
-                title: cmd.title,
-                description: cmd.description,
-                ownedPaths: cmd.ownedPaths,
-                dependsOn: cmd.dependsOn,
-                acceptanceCriteria: cmd.acceptanceCriteria,
-              });
-              refreshWidget(ctx, ctrl.getSnapshot());
-              ctx.ui.notify(
-                `Added task ${created.id} (${created.status}): ${created.title}`,
-                "info",
-              );
-              break;
-            }
-
-            case "diagnose": {
-              ctx.ui.notify("Running read-only scout diagnosis...", "info");
-              const draft = await ctrl.diagnose();
-              ctx.ui.notify(formatContractReviewSummary(draft), "info");
-              if (ctx.hasUI) {
-                const ok = await ctx.ui.confirm(
-                  "Apply remediation tasks?",
-                  `Add ${draft.tasks.length} remediation task(s) from diagnosis?`,
-                );
-                if (ok) {
-                  const added = await ctrl.applyDiagnosis(draft);
-                  refreshWidget(ctx, ctrl.getSnapshot());
-                  ctx.ui.notify(
-                    `Added ${added.length} remediation task(s). Run /troop resume to execute.`,
-                    "info",
-                  );
-                }
-              } else {
-                ctx.ui.notify(
-                  "Diagnosis drafted. Apply interactively or inject tasks via /troop add-task, then /troop resume.",
-                  "info",
-                );
-              }
-              break;
-            }
-
-            case "proposals": {
-              if (cmd.action === "list") {
-                const diagnostics = ctrl.listProposals();
-                ctx.ui.notify(formatProposalsList(diagnostics), "info");
-                if (
-                  ctx.hasUI &&
-                  diagnostics.some((d) => d.proposal.status === "pending")
-                ) {
-                  await runProposalsInteractiveLoop(ctx, ctrl, flowHooks);
-                }
-                break;
-              }
-
-              if (cmd.action === "approve") {
-                const approveOpts: ApproveProposalOptions = {};
-                if (cmd.dependsOn !== undefined) {
-                  approveOpts.dependsOn = cmd.dependsOn;
-                }
-                if (cmd.blocks !== undefined) {
-                  approveOpts.blocks = cmd.blocks;
-                }
-                if (cmd.ownedPaths !== undefined) {
-                  approveOpts.ownedPaths = cmd.ownedPaths;
-                }
-                await approveProposalAndNotify(
-                  ctx,
-                  ctrl,
-                  cmd.proposalId,
-                  approveOpts,
-                  flowHooks,
-                );
-                break;
-              }
-
-              await rejectProposalAndNotify(
-                ctx,
-                ctrl,
-                cmd.proposalId,
-                cmd.reason,
-                flowHooks,
-              );
-              break;
-            }
-
-            case "amend": {
-              await runContractAmendmentGate(ctx, ctrl, cmd, flowHooks);
-              break;
-            }
-
-            case "steer": {
-              const steerRes = (await ctrl.steerTask(
-                cmd.taskId,
-                cmd.message,
-              )) as SteerTaskResultLike | void;
-              flowHooks.syncAndRefresh(ctx, ctrl.getSnapshot());
-              const mode = steerRes?.mode ?? "live";
-              const msg =
-                mode === "retry_with_note"
-                  ? `Scheduled retry with steering note for task ${cmd.taskId}.`
-                  : mode === "queued_note"
-                    ? `Queued steering note for task ${cmd.taskId}.`
-                    : `Sent live steer message to running task ${cmd.taskId}.`;
-              ctx.ui.notify(msg, "info");
-              break;
-            }
-
-            case "fail": {
-              await ctrl.failRun(cmd.reason);
-              const snap = ctrl.getSnapshot();
-              refreshWidget(ctx, snap);
-              ctx.ui.notify(
-                `Marked run ${snap.run.id} as failed${cmd.reason ? `: ${cmd.reason}` : "."}`,
-                "warning",
-              );
               break;
             }
 

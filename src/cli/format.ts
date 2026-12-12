@@ -1,4 +1,5 @@
-import { formatToolBudget } from "../config.ts";
+import { PROFILE_PRESETS, formatToolBudget } from "../config.ts";
+import { formatDurationMs, formatUsd, shortSha } from "../format-utils.ts";
 import type {
   ActiveWorkerActivity,
   ApplyAmendmentResult,
@@ -39,17 +40,6 @@ export interface TroopStatusSnapshotLike {
 
 const MAX_WIDGET_LIVE_LINES = 4;
 
-function formatDurationMs(ms: number): string {
-  const totalSec = Math.max(0, Math.floor(ms / 1000));
-  if (totalSec < 60) return `${totalSec}s`;
-  const mins = Math.floor(totalSec / 60);
-  const secs = totalSec % 60;
-  if (mins < 60) return `${mins}m${String(secs).padStart(2, "0")}s`;
-  const hours = Math.floor(mins / 60);
-  const remMins = mins % 60;
-  return `${hours}h${String(remMins).padStart(2, "0")}m`;
-}
-
 function truncateSingleLine(raw: string, maxLen: number): string {
   const collapsed = raw.replace(/\s+/g, " ").trim();
   if (collapsed.length <= maxLen) return collapsed;
@@ -88,12 +78,6 @@ function pluralize(count: number, singular: string, plural = `${singular}s`): st
   return `${count} ${count === 1 ? singular : plural}`;
 }
 
-function formatUsd(cost: number): string {
-  if (!Number.isFinite(cost) || cost <= 0) return "$0.00";
-  if (cost < 0.01) return `$${cost.toFixed(4)}`;
-  return `$${cost.toFixed(2)}`;
-}
-
 function formatBudgetCost(budget: SwarmRun["budget"]): string {
   if (
     budget.estimatedCostUsd === 0 &&
@@ -102,10 +86,6 @@ function formatBudgetCost(budget: SwarmRun["budget"]): string {
     return "n/a";
   }
   return formatUsd(budget.estimatedCostUsd);
-}
-
-function shortSha(sha: string): string {
-  return sha.length > 8 ? sha.slice(0, 8) : sha;
 }
 
 function countTasksByStatus(tasks: readonly TaskNode[]): {
@@ -178,109 +158,95 @@ export function formatPauseReasonMessage(
         failedTasks.length > 0
           ? ` (${pluralize(failedTasks.length, "failed task")})`
           : "";
-      return `paused (proposal_review) — ${propLabel}${failedSuffix}; run /troop proposals, then /troop resume`;
+      return `paused (proposal_review) — ${propLabel}${failedSuffix}; run bare /troop to review them, or ask Pi to approve/reject`;
     }
     case "contract_amendment": {
       const blockerLabel =
         pendingBlockers > 0
           ? pluralize(pendingBlockers, "contract blocker")
           : "contract amendment needed";
-      return `paused (contract_amendment) — ${blockerLabel}; run /troop amend, then /troop resume`;
+      return `paused (contract_amendment) — ${blockerLabel}; run bare /troop to review the amendment, or ask Pi`;
     }
     case "budget_exceeded":
-      return "paused (budget_exceeded) — run /troop resume --max-budget <usd|none>";
+      return "paused (budget_exceeded) — run bare /troop to add budget & resume, or /troop resume --max-budget <usd|none>";
     case "spawn_ceiling":
       return "paused (spawn_ceiling) — run /troop resume --max-spawns <n|none>";
     case "final_verify_failed":
-      return "paused (final_verify_failed) — run /troop diagnose or /troop add-task, then /troop resume";
+      return "paused (final_verify_failed) — run bare /troop to diagnose & remediate, or ask Pi; /troop stop to end";
     case "verifier_escalation":
-      return "paused (verifier_escalation) — run /troop diagnose or /troop add-task --before <taskId>, then /troop resume";
+      return "paused (verifier_escalation) — run bare /troop to diagnose & remediate, or ask Pi; /troop stop to end";
     case "task_failed": {
       const target = failedTasks[0]?.id ?? "<taskId>";
-      return `paused (task_failed) — run /troop retry ${target} or /troop skip ${target}, then /troop resume`;
+      return `paused (task_failed) — run bare /troop to retry or skip ${target}, or ask Pi; /troop status ${target} for details`;
     }
     case "verifier_error":
       return "paused (verifier_error) — run /troop status or /troop resume";
     case "recovered":
       return "paused (recovered) — run /troop status or /troop resume";
+    case "integrity_error":
+      return "paused (integrity_error) — the integration branch changed outside pi-troop (ref CAS mismatch); inspect with /troop diff and /troop status --logs, then /troop stop (resuming is unsafe)";
     case "setup_required":
-      return 'paused (setup_required) — run /troop resume --worktree-setup "<cmd>", or /troop logs for details';
+      return 'paused (setup_required) — run /troop resume --worktree-setup "<cmd>", or /troop status --logs for details';
     default:
       return `paused (${reason}) — /troop status or /troop resume`;
   }
 }
 
 function buildNextCommandHints(snapshot: TroopStatusSnapshotLike): string[] {
-  const { run, tasks, activeWorkers } = snapshot;
+  const { run } = snapshot;
   const pendingProposals = snapshot.pendingProposalsCount ?? 0;
   const pendingBlockers = snapshot.pendingContractBlockersCount ?? 0;
   const hints: string[] = [];
 
   if (run.status === "completed") {
-    hints.push("/troop diff", "/troop apply [ff|merge|cherry-pick|branch]", "/troop clean");
+    hints.push(
+      "/troop diff",
+      run.appliedHeadSha ? "/troop undo" : "/troop apply",
+      "/troop clean",
+    );
     return hints;
   }
   if (run.status === "contract_review") {
-    hints.push("/troop review", "/troop approve", "/troop abort");
+    hints.push("/troop (review contracts)", "/troop approve", "/troop stop");
     return hints;
   }
   if (run.status === "running") {
-    if (pendingProposals > 0) hints.push("/troop proposals");
-    if (pendingBlockers > 0) hints.push("/troop amend");
-    if (run.config.workerExecutionMode === "rpc_detached" && activeWorkers > 0) {
-      const runningTask = tasks.find((t) => t.status === "running");
-      hints.push(`/troop steer ${runningTask ? runningTask.id : "<taskId>"} <message>`);
+    if (pendingProposals > 0 || pendingBlockers > 0) {
+      hints.push("/troop (review pending items)");
     }
-    hints.push("/troop pause", "/troop diff", "/troop abort");
+    hints.push("/troop pause", "/troop diff", "/troop stop");
     return hints;
   }
   if (run.status === "paused") {
     switch (run.pauseReason) {
-      case "proposal_review": {
-        hints.push(
-          "/troop proposals",
-          "/troop proposals approve <id>",
-          "/troop proposals reject <id> [reason]",
-        );
-        const firstFailed = tasks.find((t) => t.status === "failed");
-        if (firstFailed) hints.push(`/troop retry ${firstFailed.id}`);
-        hints.push("/troop resume");
-        break;
-      }
+      case "proposal_review":
       case "contract_amendment":
-        hints.push("/troop amend", "/troop amend --manual", "/troop resume");
-        break;
-      case "budget_exceeded":
-        hints.push("/troop resume --max-budget <usd|none>");
-        break;
-      case "spawn_ceiling":
-        hints.push("/troop resume --max-spawns <n|none>");
-        break;
       case "final_verify_failed":
       case "verifier_escalation":
-        hints.push("/troop diagnose", "/troop add-task --before <taskId> ...", "/troop resume");
+      case "task_failed":
+        hints.push("/troop (recovery actions)", "/troop resume", "/troop stop");
         break;
-      case "task_failed": {
-        const firstFailed = tasks.find((t) => t.status === "failed");
-        if (firstFailed) {
-          hints.push(`/troop retry ${firstFailed.id}`, `/troop skip ${firstFailed.id}`);
-        }
-        if (pendingProposals > 0) hints.push("/troop proposals");
-        if (pendingBlockers > 0) hints.push("/troop amend");
-        hints.push("/troop resume");
+      case "budget_exceeded":
+        hints.push("/troop resume --max-budget <usd|none>", "/troop stop");
         break;
-      }
+      case "spawn_ceiling":
+        hints.push("/troop resume --max-spawns <n|none>", "/troop stop");
+        break;
       case "setup_required":
         hints.push(
           '/troop resume --worktree-setup "<cmd>"',
-          "/troop logs",
-          "/troop abort",
+          "/troop status --logs",
+          "/troop stop",
         );
         break;
+      case "integrity_error":
+        hints.push("/troop diff", "/troop status --logs", "/troop stop");
+        break;
       default:
-        if (pendingProposals > 0) hints.push("/troop proposals");
-        if (pendingBlockers > 0) hints.push("/troop amend");
-        hints.push("/troop resume", "/troop diff", "/troop abort");
+        if (pendingProposals > 0 || pendingBlockers > 0) {
+          hints.push("/troop (review pending items)");
+        }
+        hints.push("/troop resume", "/troop diff", "/troop stop");
         break;
     }
   }
@@ -387,12 +353,12 @@ export function formatStatusReport(
   const attentionItems: string[] = [];
   if (pendingProposals > 0) {
     attentionItems.push(
-      `${pluralize(pendingProposals, "pending proposal")} (/troop proposals)`,
+      `${pluralize(pendingProposals, "pending proposal")} (bare /troop)`,
     );
   }
   if (pendingBlockers > 0) {
     attentionItems.push(
-      `${pluralize(pendingBlockers, "contract blocker")} (/troop amend)`,
+      `${pluralize(pendingBlockers, "contract blocker")} (bare /troop)`,
     );
   }
   if (counts.failed > 0 && pendingProposals > 0) {
@@ -456,7 +422,7 @@ export function formatStatusReport(
   if (hints.length > 0) {
     lines.push("", `Next: ${hints.join("  |  ")}`);
   }
-  lines.push("Inspect: /troop inspect <taskId>  |  /troop logs");
+  lines.push("Inspect: /troop status <taskId>  |  /troop status --logs");
 
   return lines.join("\n");
 }
@@ -548,23 +514,27 @@ export function formatWidgetLines(
         tasks.find((t) => t.status === "failed" || t.status === "blocked")
           ?.id ?? "<taskId>";
       lines.push(
-        `  Run /troop inspect ${inspectTarget} or /troop logs for details`,
+        `  Run /troop status ${inspectTarget} or /troop status --logs for details`,
       );
     }
   } else if (run.status === "completed") {
-    lines.push("completed — /troop diff or /troop apply");
+    lines.push(
+      run.appliedHeadSha
+        ? "completed — /troop diff or /troop undo"
+        : "completed — /troop diff or /troop apply",
+    );
   } else if (run.status === "running") {
     if (pendingBlockers > 0 && pendingProposals > 0) {
       lines.push(
-        `attention: ${pendingBlockers} contract blocker(s) (/troop amend) · ${pendingProposals} proposal(s) (/troop proposals)`,
+        `attention: ${pendingBlockers} contract blocker(s) · ${pendingProposals} proposal(s) — bare /troop`,
       );
     } else if (pendingBlockers > 0) {
       lines.push(
-        `${pluralize(pendingBlockers, "contract blocker")} — /troop amend`,
+        `${pluralize(pendingBlockers, "contract blocker")} — bare /troop`,
       );
     } else if (pendingProposals > 0) {
       lines.push(
-        `${pluralize(pendingProposals, "pending proposal")} — /troop proposals`,
+        `${pluralize(pendingProposals, "pending proposal")} — bare /troop`,
       );
     }
 
@@ -761,9 +731,102 @@ export function formatContractReviewSummary(draft: ScoutDraft): string {
   appendCappedBulletSection(lines, "Risks", draft.risks);
 
   const contractBytes = Buffer.byteLength(draft.contractsMarkdown, "utf8");
-  lines.push("", `contracts.md: ${contractBytes} bytes`);
+  const contractLineCount = draft.contractsMarkdown
+    .replace(/\r\n/g, "\n")
+    .trimEnd()
+    .split("\n").length;
+  const excerpt = formatContractsExcerpt(draft.contractsMarkdown);
+  lines.push(
+    "",
+    `contracts.md (${pluralize(contractLineCount, "line")}, ${contractBytes} bytes):`,
+  );
+  if (excerpt.text.length === 0) {
+    lines.push("  (empty)");
+  } else {
+    for (const l of excerpt.text.split("\n")) {
+      lines.push(l.length > 0 ? `  ${l}` : "");
+    }
+  }
+  if (excerpt.abridged) {
+    lines.push("  (excerpt — choose [View full contracts.md] to read everything)");
+  }
 
   return lines.join("\n");
+}
+
+const CONTRACTS_EXCERPT_MAX_LINES = 40;
+const CONTRACTS_EXCERPT_SECTION_LINES = 4;
+
+/**
+ * Builds a readable excerpt of `contracts.md`. Short contracts are shown in
+ * full (blank runs collapsed); long ones are condensed to every heading plus
+ * the first few content lines of each section, capped at `maxLines`.
+ */
+export function formatContractsExcerpt(
+  markdown: string,
+  opts?: { maxLines?: number; sectionLines?: number },
+): { text: string; abridged: boolean } {
+  const maxLines = opts?.maxLines ?? CONTRACTS_EXCERPT_MAX_LINES;
+  const sectionLines = opts?.sectionLines ?? CONTRACTS_EXCERPT_SECTION_LINES;
+  const lines = markdown
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((l) => l.replace(/\s+$/, ""));
+  const nonBlank = lines.filter((l) => l.trim().length > 0).length;
+
+  let out: string[] = [];
+  let abridged = false;
+  if (nonBlank <= maxLines) {
+    let prevBlank = true;
+    for (const l of lines) {
+      if (l.trim().length === 0) {
+        if (!prevBlank) out.push("");
+        prevBlank = true;
+        continue;
+      }
+      out.push(l);
+      prevBlank = false;
+    }
+    while (out.length > 0 && out[out.length - 1] === "") out.pop();
+  } else {
+    abridged = true;
+    let inFence = false;
+    let shownInSection = 0;
+    let elided = false;
+    const flushElided = () => {
+      if (elided) out.push("  …");
+      elided = false;
+    };
+    for (const l of lines) {
+      const t = l.trim();
+      if (/^(```|~~~)/.test(t)) {
+        inFence = !inFence;
+        continue;
+      }
+      if (!inFence && /^#{1,6}\s/.test(t)) {
+        flushElided();
+        out.push(t);
+        shownInSection = 0;
+        continue;
+      }
+      if (t.length === 0) continue;
+      if (shownInSection < sectionLines) {
+        out.push(inFence ? `    ${t}` : l);
+        shownInSection++;
+      } else {
+        elided = true;
+      }
+    }
+    flushElided();
+  }
+
+  if (out.length > maxLines) {
+    const hidden = out.length - maxLines;
+    out = out.slice(0, maxLines);
+    out.push(`… (+${pluralize(hidden, "more line", "more lines")})`);
+    abridged = true;
+  }
+  return { text: out.join("\n"), abridged };
 }
 
 export function formatProposalsList(
@@ -836,7 +899,7 @@ export function formatProposalsList(
   if (pendingCount > 0) {
     lines.push(
       "",
-      "Actions: /troop proposals approve <id> [--deps <csv>] [--blocks <csv>] [--paths <csv>]  |  /troop proposals reject <id> [reason...]",
+      "Actions: run bare /troop to review pending proposals, or ask Pi to approve/reject them (e.g. \"approve proposal <id>\")",
     );
   }
 
@@ -922,13 +985,13 @@ export function formatAmendmentApplied(result: ApplyAmendmentResult): string {
 }
 
 function formatConfigDisplayValue(key: ConfigurableKey, value: unknown): string {
-  if (key.endsWith(".model") || key.endsWith(".thinking")) {
+  if (key.endsWith(".model")) {
     return typeof value === "string" && value.length > 0 ? value : "(inherit)";
   }
   if (key === "maxBudgetUsd") {
     return typeof value === "number" ? formatUsd(value) : "(unlimited)";
   }
-  if (key === "maxTotalSpawns" || key === "subagentTimeoutMs") {
+  if (key === "subagentTimeoutMs") {
     return typeof value === "number" ? String(value) : "(unlimited)";
   }
   if (key === "scoutToolBudget" || key === "verifierToolBudget") {
@@ -986,46 +1049,49 @@ function formatConfigRow(
   return `  ${key}: ${formatConfigDisplayValue(key, value)} [${source}]`;
 }
 
+const TIER1_CONFIG_KEYS: readonly ConfigurableKey[] = [
+  "profile",
+  "scout.model",
+  "worker.model",
+  "verifier.model",
+  "maxBudgetUsd",
+  "maxConcurrency",
+  "autoApply",
+  "finalVerifyCommands",
+];
+
 const EFFECTIVE_CONFIG_SECTIONS: ReadonlyArray<{
   title: string;
   keys: readonly ConfigurableKey[];
 }> = [
   {
-    title: "Models & Thinking",
-    keys: [
-      "scout.model",
-      "scout.thinking",
-      "worker.model",
-      "worker.thinking",
-      "verifier.model",
-      "verifier.thinking",
-    ],
+    title: "Essentials (Tier 1: /troop configure)",
+    keys: TIER1_CONFIG_KEYS,
   },
   {
-    title: "Execution & Guardrails",
-    keys: CONFIG_FIELD_SPECS.filter((s) => s.section === "execution").map(
-      (s) => s.key,
-    ),
-  },
-  {
-    title: "Worktree & Verification",
-    keys: CONFIG_FIELD_SPECS.filter((s) => s.section === "worktree").map(
-      (s) => s.key,
+    title: "Advanced (Tier 2: JSON / CLI overrides)",
+    keys: CONFIG_FIELD_SPECS.map((s) => s.key).filter(
+      (k) => !TIER1_CONFIG_KEYS.includes(k),
     ),
   },
 ];
 
 export function formatEffectiveConfig(effective: EffectiveConfigResult): string {
   const { config, sources } = effective;
+  const preset = PROFILE_PRESETS[effective.profile];
   const lines: string[] = [
     "pi-troop effective configuration",
     `Global config:  ${effective.globalConfigPath} (${effective.globalConfigExists ? "exists" : "not created"})`,
     `Project config: ${effective.projectConfigPath ? `${effective.projectConfigPath} (${effective.projectConfigExists ? "exists" : "not created"})` : "(not in a Git repository)"}`,
+    "",
+    `Profile: ${effective.profile} [${sources.profile}]`,
+    `  implies: thinking ${preset.defaultThinking} (when a model has no :thinking) · requireFreshVerifier ${preset.requireFreshVerifier} · proposalPolicy ${preset.proposalPolicy} · plan gate ${preset.planByDefault ? "on" : "off"} · maxAutoRemediations ${preset.maxAutoRemediations} · maxAutoAmendments ${preset.maxAutoAmendments}`,
   ];
 
   for (const section of EFFECTIVE_CONFIG_SECTIONS) {
     lines.push("", `${section.title}:`);
     for (const key of section.keys) {
+      if (key === "profile") continue;
       lines.push(
         formatConfigRow(
           key,
@@ -1036,6 +1102,13 @@ export function formatEffectiveConfig(effective: EffectiveConfigResult): string 
     }
   }
 
+  if (effective.deprecationWarnings.length > 0) {
+    lines.push("", "[WARNING] Deprecated config (non-fatal):");
+    for (const w of effective.deprecationWarnings) {
+      lines.push(`  - ${w}`);
+    }
+  }
+
   if (effective.untrustedProjectShellCommands) {
     lines.push(
       "",
@@ -1043,7 +1116,7 @@ export function formatEffectiveConfig(effective: EffectiveConfigResult): string 
       formatUntrustedProjectCommandsDetails(
         effective.untrustedProjectShellCommands,
       ),
-      "These commands will prompt for confirmation on /troop plan or /troop run (ignored in headless mode).",
+      'Interactive runs prompt once to trust them; headless runs fail unless /troop "<goal>" --trust-project-commands is passed.',
     );
   }
 
