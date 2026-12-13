@@ -19,6 +19,7 @@ import {
   buildProposalDiagnostics,
   type ProposalArbitrationResult,
 } from "../proposals.ts";
+import { updateRepoMemoryFromRun } from "../repo-memory.ts";
 import { TroopStore, findActiveRun, isRunTerminal } from "../store.ts";
 import type {
   ApplyAmendmentResult,
@@ -90,6 +91,7 @@ import {
   type ResumeOptions,
   type RetryTaskOptions,
   type SkipTaskOptions,
+  type StartScoutOptions,
   type TroopControllerOptions,
 } from "./types.ts";
 import {
@@ -120,6 +122,7 @@ export class TroopController {
   ) => void;
   private readonly verifierRetryBackoffMs: number;
   private readonly autoResumeOnRecover: boolean;
+  private readonly sessionContext?: string;
 
   private readonly sessions: RunnerSessionTracker;
   private readonly bridgeHost: WorkerBridgeHost;
@@ -162,6 +165,7 @@ export class TroopController {
         ? opts.verifierRetryBackoffMs
         : DEFAULT_VERIFIER_RETRY_BACKOFF_MS;
     this.autoResumeOnRecover = opts.autoResumeOnRecover !== false;
+    this.sessionContext = opts.sessionContext;
 
     this.sessions = new RunnerSessionTracker({
       runner: opts.runner,
@@ -277,6 +281,7 @@ export class TroopController {
       getInitialTaskCount: () => this.getInitialTaskCount(),
       getVerifierRetryBackoffMs: () => this.verifierRetryBackoffMs,
       shouldAutoResumeOnRecover: () => this.autoResumeOnRecover,
+      getSessionContext: () => this.sessionContext,
       getPinned: () => this.pinned,
       pinFromStore: (run, tasks) => this.pinFromStore(run, tasks),
       pinTaskFlags: (task) => this.pinTaskFlags(task),
@@ -332,7 +337,7 @@ export class TroopController {
 
   static async startScout(
     goal: string,
-    opts: TroopControllerOptions & { config?: Partial<RunConfig> },
+    opts: StartScoutOptions,
   ): Promise<{ controller: TroopController; draft: ScoutDraft }> {
     const trimmedGoal = goal.trim();
     if (!trimmedGoal) {
@@ -387,6 +392,7 @@ export class TroopController {
         commitSha: run.baseCommit,
         goal: trimmedGoal,
         mode: "initial",
+        sessionContext: opts.sessionContext,
       });
       persistDraft(controller.host, draft);
       store.writeContracts(draft.contractsMarkdown);
@@ -1101,6 +1107,8 @@ export class TroopController {
               : undefined,
             skipPerMergeVerify: input.skipPerMergeVerify,
             skipVerifier: input.skipVerifier,
+            complexity: input.complexity,
+            risk: input.risk,
             status: "pending",
             leaseHeld: false,
             worktreeBranch: taskBranch(this.runId, taskId!),
@@ -2018,6 +2026,16 @@ export class TroopController {
       from: current.status,
       to: "completed",
     });
+    try {
+      updateRepoMemoryFromRun(this.repoRoot, {
+        run: updated,
+        tasks: this.store.listTasks(),
+        blackboard: this.store.readBlackboard({ includeProvisional: false }),
+        events: this.store.readEvents(),
+      });
+    } catch {
+      // Best-effort cross-run repository memory persistence must never fail a completed run.
+    }
     this.emitStateChange();
     this.maybeResolveSettled(updated);
   }
