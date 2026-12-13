@@ -694,6 +694,8 @@ export function formatContractReviewSummary(draft: ScoutDraft): string {
       );
       for (const t of group.tasks) {
         const flags: string[] = [];
+        if (t.complexity) flags.push(`complexity=${t.complexity}`);
+        if (t.risk) flags.push(`risk=${t.risk}`);
         if (t.skipPerMergeVerify) flags.push("skipPerMergeVerify");
         if (t.skipVerifier) flags.push("skipVerifier");
         const flagStr = flags.length > 0 ? ` [${flags.join(", ")}]` : "";
@@ -1000,6 +1002,24 @@ function formatConfigDisplayValue(key: ConfigurableKey, value: unknown): string 
     }
     return "(unlimited)";
   }
+  if (key === "complexityModels") {
+    if (typeof value === "string") {
+      return value.trim().length > 0 ? value : "(none)";
+    }
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      const entries = Object.entries(
+        value as Record<string, { model?: string; thinking?: string } | undefined>,
+      )
+        .filter(([, spec]) => spec && (spec.model || spec.thinking))
+        .map(([tier, spec]) => {
+          const m = spec?.model ?? "(inherit)";
+          const t = spec?.thinking ? `:${spec.thinking}` : "";
+          return `${tier}=${m}${t}`;
+        });
+      return entries.length > 0 ? entries.join(", ") : "(none)";
+    }
+    return "(none)";
+  }
   if (key === "worktreeSetupCommand") {
     return typeof value === "string" && value.length > 0 ? value : "(none)";
   }
@@ -1150,6 +1170,8 @@ export function formatTaskInspection(
   ];
 
   const metaFlags: string[] = [];
+  if (task.complexity) metaFlags.push(`complexity=${task.complexity}`);
+  if (task.risk) metaFlags.push(`risk=${task.risk}`);
   if (task.leaseHeld) metaFlags.push("leaseHeld");
   if (task.skipPerMergeVerify) metaFlags.push("skipPerMergeVerify");
   if (task.skipVerifier) metaFlags.push("skipVerifier");
@@ -1338,7 +1360,16 @@ function summarizeAuditEvent(ev: TroopEvent): {
     case "verifier_verdict":
       return {
         taskId: ev.taskId,
-        summary: `attempt #${ev.attempt} ${ev.verdict.pass ? "PASS" : `REJECT (${ev.verdict.blockers.length} blocker(s))`}${ev.verdict.escalation ? ` escalation=${ev.verdict.escalation.kind}` : ""}`,
+        summary: `attempt #${ev.attempt} ${ev.verdict.pass ? "PASS" : `REJECT (${ev.verdict.blockers.length} blocker(s))`}${ev.lenses && ev.lenses.length > 0 ? ` [${ev.lenses.join(",")}]` : ""}${ev.verdict.escalation ? ` escalation=${ev.verdict.escalation.kind}` : ""}`,
+      };
+    case "verifier_skipped":
+      return {
+        taskId: ev.taskId,
+        summary: `attempt #${ev.attempt} skipped (policy=${ev.policy}${ev.reasons.length > 0 ? `: ${truncateSingleLine(ev.reasons.join("; "), 120)}` : ""})`,
+      };
+    case "final_verifier_verdict":
+      return {
+        summary: `${ev.verdict.pass ? "PASS" : `REJECT (${ev.verdict.blockers.length} blocker(s))`}${ev.lenses.length > 0 ? ` [${ev.lenses.join(",")}]` : ""}${ev.verdict.escalation ? ` escalation=${ev.verdict.escalation.kind}` : ""}`,
       };
     case "integration_advanced":
       return {

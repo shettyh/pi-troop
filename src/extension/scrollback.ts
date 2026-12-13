@@ -13,6 +13,7 @@ export const TROOP_WAKEUP_MESSAGE_TYPE = "pi-troop-wakeup";
 
 export type TroopMilestoneKind =
   | "plan_started"
+  | "single_agent_routed"
   | "task_integrated"
   | "task_failed"
   | "proposal_pending"
@@ -98,6 +99,7 @@ function milestoneGlyphAndTone(kind: TroopMilestoneKind): {
 } {
   switch (kind) {
     case "plan_started":
+    case "single_agent_routed":
     case "final_verify_started":
       return { glyph: "◆", tone: "accent" };
     case "task_integrated":
@@ -177,6 +179,10 @@ export function renderWakeupLines(
     glyph = "✗";
     tone = "error";
     summaryText = `Run ${details?.runId ?? ""} failed — summarizing diagnostics`;
+  } else if (status === "single_agent_routed") {
+    glyph = "◆";
+    tone = "accent";
+    summaryText = "Swarm skipped (single-agent fast-path) — handing off to Pi";
   }
 
   const badge = styleFg(theme, tone, `${glyph} [troop]`);

@@ -6,6 +6,7 @@ import {
 } from "@earendil-works/pi-tui";
 import type { TroopStatusSnapshotLike } from "../cli-format.ts";
 import { formatDurationMs, formatUsd } from "../format-utils.ts";
+import { formatShortRoleLabel } from "../task-lookup.ts";
 import type {
   ActiveWorkerActivity,
   PauseReason,
@@ -972,13 +973,17 @@ function renderActiveAgentTreeLine(
     row.attempt !== undefined && row.attempt > 1 ? ` #${row.attempt}` : "";
 
   const cleanTaskId = sanitizeInline(row.taskId);
+  const rolePrefix =
+    row.kind === "verifier"
+      ? `${formatShortRoleLabel("troop-verifier")} `
+      : "";
   const showTitle =
     width >= 96 && Boolean(row.taskTitle && row.taskTitle.trim().length > 0);
   const titleBudget = Math.min(24, Math.max(10, Math.floor(contentWidth * 0.25)));
   const titlePart = showTitle
     ? ` · ${clipText(row.taskTitle ?? "", titleBudget)}`
     : "";
-  const labelPlain = `${cleanTaskId}${titlePart}`;
+  const labelPlain = `${rolePrefix}${cleanTaskId}${titlePart}`;
 
   // Trailing meta (stalled tag + elapsed time)
   const trailingSegments: StyledSegment[] = [];

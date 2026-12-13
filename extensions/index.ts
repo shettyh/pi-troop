@@ -35,7 +35,13 @@ import {
   runContractReviewGate,
   runProposalsInteractiveLoop,
 } from "../src/extension/review-flows.ts";
-import { registerTroopScrollbackRenderers } from "../src/extension/scrollback.ts";
+import {
+  emitTroopMilestone,
+  emitTroopWakeup,
+  registerTroopScrollbackRenderers,
+} from "../src/extension/scrollback.ts";
+import { extractSessionContextForScout } from "../src/extension/session-context.ts";
+import { buildSingleAgentHandoffMessage } from "../src/extension/single-agent.ts";
 import { createTroopWidgetFactory } from "../src/extension/widget.ts";
 import {
   formatError,
@@ -55,6 +61,7 @@ import {
   type RuntimeRolesRegistrationResult,
 } from "../src/runner/pi-subagents.ts";
 import { listRuns } from "../src/store.ts";
+import { resolveTaskByRef } from "../src/task-lookup.ts";
 import type { RunConfig, RunnerAdapter, ScoutDraft } from "../src/types.ts";
 import {
   DEFAULT_RUN_CONFIG,
@@ -298,6 +305,27 @@ export function createPiTroopExtension(
         }
         refreshWidget(ctx, finalSnap);
         ctx.ui.notify(formatStatusReport(finalSnap), "warning");
+      },
+      handoffToSingleAgent: (ctx, { runId, goal, draft, automatic }) => {
+        const rationale = draft.swarmRecommendation.rationale.trim();
+        emitTroopMilestone(pi, {
+          runId,
+          kind: "single_agent_routed",
+          title: automatic
+            ? "Routed to single-agent fast-path"
+            : "Switched to single-agent mode",
+          ...(rationale ? { detail: rationale } : {}),
+          integratedCount: 0,
+          totalTasks: draft.tasks.length,
+        });
+        emitTroopWakeup(pi, ctx, buildSingleAgentHandoffMessage(goal, draft), {
+          runId,
+          goal,
+          status: "single_agent_routed",
+          integratedCount: 0,
+          totalTasks: draft.tasks.length,
+          failedCount: 0,
+        });
       },
     };
 
@@ -774,11 +802,36 @@ export function createPiTroopExtension(
           ? `Follow-up to "${prevWarm.run.goal}": ${message}`
           : message;
 
+      const followupContextParts: string[] = [];
+      if (prevWarm) {
+        const taskSummary = prevWarm.tasks
+          .slice(0, 12)
+          .map((t) => `${t.id} [${t.status}] ${t.title}`)
+          .join("; ");
+        followupContextParts.push(
+          `Prior run (${prevWarm.run.id}, ${prevWarm.run.status}): ${prevWarm.run.goal}${taskSummary ? `\nPrior tasks: ${taskSummary}` : ""}`,
+        );
+      }
+      const recentChatContext = extractSessionContextForScout(ctx, {
+        maxChars: 1800,
+        maxMessages: 6,
+      });
+      if (recentChatContext) {
+        followupContextParts.push(recentChatContext);
+      }
+      const followupSessionContext =
+        followupContextParts.length > 0
+          ? followupContextParts.join("\n\n").slice(0, 3500)
+          : undefined;
+
       const { controller: startedCtrl, draft } = await deps.startScout(goal, {
         repoRoot,
         cwd: ctx.cwd,
         runner,
         config: withAutoWorkerExecutionMode(mergedConfig, runner),
+        ...(followupSessionContext
+          ? { sessionContext: followupSessionContext }
+          : {}),
         ...makeControllerCallbacks(),
       });
       clearPendingStartupReconcile();
@@ -1197,6 +1250,7 @@ export function createPiTroopExtension(
                 : cmd.kind;
 
             ctx.ui.notify("Scouting repository...", "info");
+            const sessionContext = extractSessionContextForScout(ctx);
             const { controller: startedCtrl, draft } = await deps.startScout(
               cmd.goal,
               {
@@ -1204,6 +1258,7 @@ export function createPiTroopExtension(
                 cwd: ctx.cwd,
                 runner,
                 config: withAutoWorkerExecutionMode(mergedConfig, runner),
+                ...(sessionContext ? { sessionContext } : {}),
                 ...makeControllerCallbacks(),
               },
             );
@@ -1226,6 +1281,7 @@ export function createPiTroopExtension(
                 yes: mode === "run" && cmd.kind === "run" ? cmd.yes : false,
                 autoApply:
                   mergedConfig.autoApply ?? DEFAULT_RUN_CONFIG.autoApply,
+                forceSwarm: cmd.forceSwarm === true,
               },
               flowHooks,
             );
@@ -1266,12 +1322,17 @@ export function createPiTroopExtension(
             }
 
             case "status": {
+              const snap = ctrl.getSnapshot();
               if (cmd.taskId !== undefined) {
-                const inspection = ctrl.inspectTask(cmd.taskId);
+                const resolved = resolveTaskByRef(snap.tasks, cmd.taskId);
+                if (!resolved.ok) {
+                  ctx.ui.notify(resolved.error, "error");
+                  break;
+                }
+                const inspection = ctrl.inspectTask(resolved.task.id);
                 ctx.ui.notify(formatTaskInspection(inspection), "info");
                 break;
               }
-              const snap = ctrl.getSnapshot();
               if (cmd.logs) {
                 const events = ctrl.getRecentAuditEvents(cmd.limit);
                 ctx.ui.notify(
@@ -1289,7 +1350,19 @@ export function createPiTroopExtension(
             }
 
             case "diff": {
-              const diffOut = await ctrl.diff(cmd.taskId);
+              let resolvedTaskId: string | undefined;
+              if (cmd.taskId !== undefined) {
+                const resolved = resolveTaskByRef(
+                  ctrl.getSnapshot().tasks,
+                  cmd.taskId,
+                );
+                if (!resolved.ok) {
+                  ctx.ui.notify(resolved.error, "error");
+                  break;
+                }
+                resolvedTaskId = resolved.task.id;
+              }
+              const diffOut = await ctrl.diff(resolvedTaskId);
               ctx.ui.notify(formatDiffResult(diffOut), "info");
               break;
             }

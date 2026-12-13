@@ -156,7 +156,7 @@ describe("below-editor Troop widget renderer", () => {
     // Tree structure aligned under bullet
     assert.match(lines[1], /^ ├─ ● t1 · SyncRepo implementation.*editing SyncRepo\.kt.*42s$/);
     assert.match(lines[2], /^ ├─ ● t2 · Offline queue tests #2.*running \.\/gradlew test.*18s$/);
-    assert.match(lines[3], /^ └─ ◆ t3 · Auth token refresh.*verifying…$/);
+    assert.match(lines[3], /^ └─ ◆ review t3 · Auth token refresh.*verifying…$/);
     assert.equal(lines[4], "─".repeat(110));
   });
 
@@ -737,7 +737,7 @@ describe("below-editor Troop widget renderer", () => {
     );
     assert.ok(lines.some((l) => /● t2.*wrote migration 002\.sql/.test(l)));
     assert.ok(lines.some((l) => /● t3.*starting….*10s$/.test(l)));
-    assert.ok(lines.some((l) => /◆ t1.*verifying…/.test(l)));
+    assert.ok(lines.some((l) => /◆ review t1.*verifying…/.test(l)));
 
     // mergeQueueDepth fallback when 0 active and 0 verifying
     const queuedSnap = makeSnapshot({
@@ -830,7 +830,7 @@ describe("below-editor Troop widget renderer", () => {
     // Root + 2 prioritized agents (t5 stalled, t6 verifier) + overflow (+4 more) + 2 attention + divider = 7
     assert.equal(lines.length, 7);
     assert.match(lines[1], /^ ├─ ⚠ t5.*\[stalled\?\]/);
-    assert.match(lines[2], /^ ├─ ◆ t6.*verifying…/);
+    assert.match(lines[2], /^ ├─ ◆ review t6.*verifying…/);
     assert.match(lines[3], /^ ├─ … \+4 more active$/);
     assert.match(lines[4], /^ ├─ ⚠ 1 contract blocker/);
     assert.match(lines[5], /^ └─ ⚠ 1 pending proposal/);

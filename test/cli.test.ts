@@ -1750,10 +1750,12 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
 
     // 1. Single-agent exit when swarm is not recommended
     const ctx1 = makeFakeCtx({
-      selects: ["Run single-agent instead (abort swarm)"],
+      selects: ["Run single-agent instead (Recommended)"],
     });
     await troopCmd.handler("plan Small tweak", ctx1.ctx);
-    assert.equal(calls[calls.length - 1].method, "abort");
+    assert.equal(ctx1.selectCalls[0]?.options[0], "Run single-agent instead (Recommended)");
+    assert.ok(calls.some((c) => c.method === "abort"));
+    assert.ok(calls.some((c) => c.method === "clean"));
     assert.ok(
       ctx1.notifications.some((n) => /single-agent path selected/.test(n.message)),
     );
@@ -3400,7 +3402,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       c1.widgets[c1.widgets.length - 1],
     );
     assert.match(verifyingLines[0], /1\/3.*1 active.*1 verifying/);
-    assert.ok(verifyingLines.some((l) => /◆ t2.*verifying…/.test(l)));
+    assert.ok(verifyingLines.some((l) => /◆ review t2.*verifying…/.test(l)));
 
     const integratedSnap = makeSnapshot({
       run: makeRun({ status: "running" }),

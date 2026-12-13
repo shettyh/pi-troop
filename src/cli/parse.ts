@@ -26,7 +26,7 @@ const PLAN_RUN_PRIMARY_FLAGS =
   "[--plan] [--no-apply] [--yes] [--profile <fast|balanced|thorough>] [--max-budget <usd|none>] [--concurrency <n>] [--trust-project-commands]";
 
 const PLAN_RUN_COMMON_FLAGS =
-  "[--profile <fast|balanced|thorough>] [--concurrency <n>] [--max-budget <usd|none>] [--trust-project-commands] [--subagent-timeout <ms|none>] [--scout-tool-budget <soft/hard|hard|none>] [--verifier-tool-budget <soft/hard|hard|none>] [--no-verifier] [--proposal-policy <human_gate|auto_admit>] [--scout-model <m[:t]>] [--worker-model <m[:t]>] [--verifier-model <m[:t]>]";
+  "[--profile <fast|balanced|thorough>] [--concurrency <n>] [--max-budget <usd|none>] [--force-swarm] [--trust-project-commands] [--subagent-timeout <ms|none>] [--scout-tool-budget <soft/hard|hard|none>] [--verifier-tool-budget <soft/hard|hard|none>] [--no-verifier] [--proposal-policy <human_gate|auto_admit>] [--scout-model <m[:t]>] [--worker-model <m[:t]>] [--verifier-model <m[:t]>]";
 
 export const TROOP_SUBCOMMAND_SPECS: readonly SubcommandSpec[] = Object.freeze([
   {
@@ -176,6 +176,7 @@ export type TroopCommand =
       goal: string;
       configOverrides: Partial<RunConfig>;
       trustProjectCommands?: true;
+      forceSwarm?: true;
     }
   | {
       kind: "run";
@@ -183,6 +184,7 @@ export type TroopCommand =
       yes: boolean;
       configOverrides: Partial<RunConfig>;
       trustProjectCommands?: true;
+      forceSwarm?: true;
       /** True when --yes/-y was passed explicitly (suppresses profile plan gate). */
       explicitYes?: true;
     }
@@ -489,6 +491,7 @@ function parsePlanOrRun(
   let yes = sub === "default";
   let explicitYes = false;
   let trustProjectCommands = false;
+  let forceSwarm = false;
   let forcePlan = sub === "plan";
 
   for (let i = 0; i < rest.length; i++) {
@@ -523,6 +526,8 @@ function parsePlanOrRun(
       configOverrides.profile = parsed.value;
     } else if (tok === "--trust-project-commands") {
       trustProjectCommands = true;
+    } else if (tok === "--force-swarm") {
+      forceSwarm = true;
     } else if (flag === "--max-budget") {
       const parsed = parseClearablePositiveNumber(
         readInlineOrNext(),
@@ -593,9 +598,14 @@ function parsePlanOrRun(
   }
 
   if (forcePlan) {
-    return trustProjectCommands
-      ? { kind: "plan", goal, configOverrides, trustProjectCommands: true }
-      : { kind: "plan", goal, configOverrides };
+    const planCmd: Extract<TroopCommand, { kind: "plan" }> = {
+      kind: "plan",
+      goal,
+      configOverrides,
+    };
+    if (trustProjectCommands) planCmd.trustProjectCommands = true;
+    if (forceSwarm) planCmd.forceSwarm = true;
+    return planCmd;
   }
   const cmd: Extract<TroopCommand, { kind: "run" }> = {
     kind: "run",
@@ -604,6 +614,7 @@ function parsePlanOrRun(
     configOverrides,
   };
   if (trustProjectCommands) cmd.trustProjectCommands = true;
+  if (forceSwarm) cmd.forceSwarm = true;
   if (explicitYes) cmd.explicitYes = true;
   return cmd;
 }

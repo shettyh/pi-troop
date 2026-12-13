@@ -23,6 +23,7 @@ import {
   type ExtensionFlowHooks,
   type TroopControllerLike,
 } from "./types.ts";
+import { collapseDraftToSingleTask } from "./single-agent.ts";
 
 function formatProposalApprovedMessage(
   proposal: ProposedTask,
@@ -88,7 +89,7 @@ export const CONTRACT_REVIEW_ACTIONS = Object.freeze({
   view: "View full contracts.md",
   edit: "Edit contracts.md in $EDITOR",
   revise: "Revise with feedback",
-  singleAgent: "Run single-agent instead (abort swarm)",
+  singleAgent: "Run single-agent instead (Recommended)",
   proceedSwarm: "Proceed with swarm (review contracts)",
   abort: "Abort",
   keepPaused: "Keep draft paused",
@@ -101,15 +102,31 @@ const LEFT_IN_REVIEW_MESSAGE =
 async function exitToSingleAgent(
   ctx: ExtensionCommandContext,
   ctrl: TroopControllerLike,
+  draft: ScoutDraft,
   hooks: ExtensionFlowHooks,
+  automatic: boolean,
 ): Promise<void> {
-  const goal = ctrl.getSnapshot().run.goal;
+  const { id: runId, goal } = ctrl.getSnapshot().run;
   await ctrl.abort();
+  try {
+    await ctrl.clean({ deleteBranches: true });
+  } catch {
+    // Best-effort cleanup of aborted scout draft artifacts.
+  }
   hooks.clearController(ctx);
-  ctx.ui.notify(
-    `Swarm aborted (single-agent path selected). Ask Pi directly in chat to do it:\n  ${goal}`,
-    "info",
-  );
+  hooks.handoffToSingleAgent?.(ctx, { runId, goal, draft, automatic });
+  if (automatic) {
+    const rationale = draft.swarmRecommendation.rationale.trim();
+    ctx.ui.notify(
+      `Scout recommends single-agent${rationale ? ` (${rationale})` : ""}. Handing off directly to Pi (pass --force-swarm to override).`,
+      "info",
+    );
+  } else {
+    ctx.ui.notify(
+      `Swarm aborted (single-agent path selected). Handing off to Pi directly:\n  ${goal}`,
+      "info",
+    );
+  }
 }
 
 /**
@@ -140,13 +157,35 @@ export async function runContractReviewGate(
   ctx: ExtensionCommandContext,
   ctrl: TroopControllerLike,
   initialDraft: ScoutDraft,
-  opts: { mode: "plan" | "run"; yes: boolean; autoApply?: boolean },
+  opts: {
+    mode: "plan" | "run";
+    yes: boolean;
+    autoApply?: boolean;
+    forceSwarm?: boolean;
+  },
   hooks: ExtensionFlowHooks,
 ): Promise<void> {
   let draft = initialDraft;
+  const forceSwarm = opts.forceSwarm === true;
   ctx.ui.notify(formatContractReviewSummary(draft), "info");
 
   if (opts.mode === "run" && opts.yes) {
+    const notRecommended = !draft.swarmRecommendation.recommended;
+    if (notRecommended && !forceSwarm) {
+      if (ctx.hasUI) {
+        await exitToSingleAgent(ctx, ctrl, draft, hooks, true);
+        return;
+      }
+      if (draft.tasks.length > 1) {
+        const originalCount = draft.tasks.length;
+        const rationale = draft.swarmRecommendation.rationale.trim();
+        draft = collapseDraftToSingleTask(draft, ctrl.getSnapshot().run.goal);
+        ctx.ui.notify(
+          `Scout recommends single-agent${rationale ? ` (${rationale})` : ""}. Collapsed ${originalCount} tasks into 1 scoped task for headless execution (pass --force-swarm to keep multi-task plan).`,
+          "info",
+        );
+      }
+    }
     try {
       await ctrl.approveAndFreeze(draft);
     } catch (err) {
@@ -170,8 +209,7 @@ export async function runContractReviewGate(
     return;
   }
 
-  const notRecommended = !draft.swarmRecommendation.recommended;
-  if (notRecommended) {
+  if (!draft.swarmRecommendation.recommended && !forceSwarm) {
     const recChoice = await ctx.ui.select(
       `Swarm not recommended: ${draft.swarmRecommendation.rationale}`,
       [
@@ -185,7 +223,7 @@ export async function runContractReviewGate(
       return;
     }
     if (recChoice === CONTRACT_REVIEW_ACTIONS.singleAgent) {
-      await exitToSingleAgent(ctx, ctrl, hooks);
+      await exitToSingleAgent(ctx, ctrl, draft, hooks, false);
       return;
     }
     if (recChoice === CONTRACT_REVIEW_ACTIONS.abort) {
@@ -197,6 +235,7 @@ export async function runContractReviewGate(
   }
 
   while (true) {
+    const notRecommended = !draft.swarmRecommendation.recommended;
     const choice = await ctx.ui.select("pi-troop Contract Review", [
       CONTRACT_REVIEW_ACTIONS.approve,
       CONTRACT_REVIEW_ACTIONS.view,
@@ -273,7 +312,7 @@ export async function runContractReviewGate(
     }
 
     if (choice === CONTRACT_REVIEW_ACTIONS.singleAgent) {
-      await exitToSingleAgent(ctx, ctrl, hooks);
+      await exitToSingleAgent(ctx, ctrl, draft, hooks, false);
       return;
     }
 
