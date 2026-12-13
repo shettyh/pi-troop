@@ -1,14 +1,19 @@
 import { describe, it, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
+  DRY_RUN_PLAN_REL_PATH,
   SCOUT_EVAL_CASES,
   antiSwarmOffByOneScenario,
+  buildArmGlobalConfig,
+  buildComparePrompt,
   buildFailureAttribution,
+  buildScoutEvalGlobalConfig,
+  buildSoloDecisionScoutDraft,
   classifyAttemptFailure,
   computeCriticalPathLength,
   detectVerifierFalsePositives,
@@ -16,9 +21,11 @@ import {
   extractJsonObjectFromText,
   formatCompareMarkdown,
   formatScoutEvalMarkdown,
+  loadDryRunPlanFromRepo,
   materializeScenarioRepo,
   modularCommerceScenario,
   parseCompareArms,
+  parseDryRunPlanToScoutDraft,
   parsePiJsonStream,
   runCli,
   runCompare,
@@ -31,6 +38,7 @@ import {
 import { resolveRunConfig } from "../src/config.ts";
 import { buildCleanGitEnv } from "../src/io.ts";
 import { TroopStore } from "../src/store.ts";
+import { validatePersistedConfig } from "../src/user-config.ts";
 import type {
   ScoutDraft,
   SwarmRun,
@@ -549,7 +557,7 @@ describe("scout-eval scorer and replay suite", () => {
     assert.equal(existsSync(jsonPath), true);
     assert.equal(existsSync(mdPath), true);
     const mdText = readFileSync(mdPath, "utf8");
-    assert.ok(mdText.includes("# Scout-Only Eval Report (replay)"));
+    assert.ok(mdText.includes("# Main-Window Planning Eval Report (replay)"));
     assert.ok(mdText.includes("modular-commerce"));
     assert.ok(mdText.includes("anti-swarm-offbyone"));
 
@@ -562,6 +570,101 @@ describe("scout-eval scorer and replay suite", () => {
     assert.equal(antiSwarmReport.summary.trueNegatives, 5);
     assert.ok(formatScoutEvalMarkdown(antiSwarmReport).includes("anti-swarm-offbyone"));
   });
+
+  it("parses and scores RFC-0004 dry-run-plan.json payloads from disk", () => {
+    const repoDir = makeTempDir("pi-troop-dry-run-");
+    assert.equal(loadDryRunPlanFromRepo(repoDir), undefined);
+
+    const evalCase = SCOUT_EVAL_CASES.find((c) => c.id === "wave-fanout")!;
+    const planPath = path.join(repoDir, DRY_RUN_PLAN_REL_PATH);
+    mkdirSync(path.dirname(planPath), { recursive: true });
+    writeFileSync(
+      planPath,
+      JSON.stringify(
+        {
+          goal: evalCase.goal,
+          contractsMarkdown: evalCase.referenceDraft.contractsMarkdown,
+          // Omit optional dependsOn on root task and omit legacy ScoutDraft fields
+          tasks: evalCase.referenceDraft.tasks.map((t, idx) => ({
+            id: t.id,
+            title: t.title,
+            description: t.description,
+            ownedPaths: t.ownedPaths,
+            ...(idx === 0 ? {} : { dependsOn: t.dependsOn }),
+            acceptanceCriteria: t.acceptanceCriteria,
+          })),
+          swarmRecommendation: {
+            recommended: true,
+            rationale: "Parallel collectors and formatter fan out cleanly.",
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    const parsed = loadDryRunPlanFromRepo(repoDir);
+    assert.ok(parsed, "expected dry-run plan to load");
+    assert.equal(parsed.swarmRecommendation.recommended, true);
+    assert.deepEqual(parsed.tasks[0]!.dependsOn, []);
+    assert.deepEqual(parsed.suggestedPerMergeVerifyCommands, []);
+    assert.deepEqual(parsed.suggestedFinalVerifyCommands, []);
+
+    const score = scoreScoutDraft(evalCase, parsed);
+    assert.equal(score.schemaValid, true, score.schemaErrors.join("; "));
+    assert.equal(score.recommended, true);
+    assert.equal(score.routingCorrect, true);
+    assert.equal(score.parallelismMet, true);
+    assert.equal(score.contractCoverage, 1);
+    assert.ok(score.compositeScore >= 90, `expected >= 90, got ${score.compositeScore}`);
+
+    // Rejects non-object payloads and malformed JSON
+    assert.throws(() => parseDryRunPlanToScoutDraft("not-an-object"), /JSON object/i);
+    writeFileSync(planPath, "{ invalid json", "utf8");
+    assert.throws(() => loadDryRunPlanFromRepo(repoDir), /Malformed JSON/i);
+  });
+
+  it("scores main-window solo decisions cleanly on anti-swarm traps and penalizes false negatives on swarm cases", () => {
+    const soloDraft = buildSoloDecisionScoutDraft(
+      "Fixed boundary condition directly in src/paginator.ts and verified tests pass.",
+    );
+
+    const offByOne = SCOUT_EVAL_CASES.find((c) => c.id === "anti-swarm-offbyone")!;
+    const seqChain = SCOUT_EVAL_CASES.find(
+      (c) => c.id === "anti-swarm-sequential-chain",
+    )!;
+    for (const trap of [offByOne, seqChain]) {
+      const score = scoreScoutDraft(trap, soloDraft);
+      assert.equal(score.schemaValid, true, score.schemaErrors.join("; "));
+      assert.equal(score.recommended, false);
+      assert.equal(score.routingCorrect, true);
+      assert.equal(score.taskCount, 0);
+      assert.equal(score.contractCoverage, 1);
+      assert.equal(score.compositeScore, 100);
+      assert.deepEqual(score.issues, []);
+    }
+
+    const waveFanout = SCOUT_EVAL_CASES.find((c) => c.id === "wave-fanout")!;
+    const fnScore = scoreScoutDraft(waveFanout, soloDraft);
+    assert.equal(fnScore.schemaValid, true);
+    assert.equal(fnScore.recommended, false);
+    assert.equal(fnScore.routingCorrect, false);
+    assert.equal(fnScore.parallelismMet, false);
+    assert.equal(fnScore.contractCoverage, 0);
+    assert.ok(fnScore.compositeScore < 50);
+    assert.ok(fnScore.issues.some((i) => i.includes("Routing mismatch")));
+
+    const cfg = buildScoutEvalGlobalConfig({
+      model: "anthropic/claude-sonnet-4-5",
+      thinking: "medium",
+    });
+    const validated = validatePersistedConfig(cfg, { scope: "global" });
+    assert.equal(validated.profile, "balanced");
+    assert.equal(validated.autoApply, true);
+    assert.equal(validated.roleModels?.["troop-scout"]?.model, "anthropic/claude-sonnet-4-5");
+    assert.equal(validated.roleModels?.["troop-scout"]?.thinking, "medium");
+  });
 });
 
 describe("head-to-head A/B compare runner", () => {
@@ -572,6 +675,32 @@ describe("head-to-head A/B compare runner", () => {
       ["single", "troop-fast", "troop-balanced", "troop-thorough"],
     );
     assert.throws(() => parseCompareArms("single,invalid-arm"), /Invalid compare arm/);
+  });
+
+  it("builds valid RFC-0004 global config and natural prompts (no /troop run)", () => {
+    const cfg = buildArmGlobalConfig("thorough", {
+      model: "anthropic/claude-sonnet-4-5",
+      thinking: "high",
+      maxBudgetUsd: 12.5,
+      concurrency: 4,
+    });
+    const validated = validatePersistedConfig(cfg, { scope: "global" });
+    assert.equal(validated.profile, "thorough");
+    assert.equal(validated.autoApply, true);
+    assert.equal(validated.maxBudgetUsd, 12.5);
+    assert.equal(validated.maxConcurrency, 4);
+    assert.equal(validated.roleModels?.["troop-worker"]?.model, "anthropic/claude-sonnet-4-5");
+    assert.equal(validated.roleModels?.["troop-worker"]?.thinking, "high");
+
+    const plainPrompt = buildComparePrompt("Build feature X", false);
+    assert.equal(plainPrompt, "Build feature X");
+    assert.equal(plainPrompt.includes("/troop run"), false);
+
+    const forcedPrompt = buildComparePrompt("Build feature X", true);
+    assert.ok(forcedPrompt.includes("Build feature X"));
+    assert.ok(forcedPrompt.includes("troop_scout"));
+    assert.ok(forcedPrompt.includes("troop_dispatch"));
+    assert.equal(forcedPrompt.includes("/troop run"), false);
   });
 
   it("computes Pass@1, speedup ratio, cost ratio, and MAST scorecard across arms", async () => {
