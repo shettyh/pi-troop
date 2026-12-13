@@ -16,6 +16,10 @@ import {
   parseAndValidateContractAmendmentDraft,
   validateScoutDraft,
 } from "../prompts.ts";
+import {
+  formatRepoMemoryForScoutPrompt,
+  readRepoMemory,
+} from "../repo-memory.ts";
 import type {
   ApplyAmendmentResult,
   ContractAmendmentDraft,
@@ -174,9 +178,20 @@ export async function runScoutSession(
     priorDraft?: ScoutDraft;
     diagnosticOutput?: string;
     existingTasks?: readonly TaskNode[];
+    sessionContext?: string;
+    label?: string;
   },
 ): Promise<ScoutDraft> {
   const run = host.requireRun();
+  let repoMemoryMarkdown: string | undefined;
+  try {
+    repoMemoryMarkdown = formatRepoMemoryForScoutPrompt(
+      readRepoMemory(host.repoRoot),
+    );
+  } catch {
+    repoMemoryMarkdown = undefined;
+  }
+
   const prompt = buildScoutPrompt({
     goal: args.goal,
     subdirPrefix: host.worktree.subdirPrefix,
@@ -186,12 +201,17 @@ export async function runScoutSession(
     diagnosticOutput: args.diagnosticOutput,
     existingTasks: args.existingTasks,
     protectedPaths: run.config.protectedPaths,
+    sessionContext: args.sessionContext,
+    repoMemoryMarkdown,
   });
+
+  const scoutLabel =
+    args.label ?? (args.mode === "diagnose" ? "scout (diagnose)" : "scout");
 
   const structuredOutput = await runScoutDelegation(host, {
     commitSha: args.commitSha,
     nodePrefix: args.mode,
-    label: args.mode === "diagnose" ? "troop diagnose scout" : "troop scout",
+    label: scoutLabel,
     prompt,
     outputSchema: SCOUT_DRAFT_JSON_SCHEMA,
     errorPrefix: "troop-scout",
@@ -242,6 +262,8 @@ export async function rescoutContract(
         mode: "initial",
         feedback,
         priorDraft,
+        sessionContext: host.getSessionContext(),
+        label: "scout (revise)",
       });
       persistDraft(host, draft);
       host.store.writeContracts(draft.contractsMarkdown);
@@ -445,6 +467,8 @@ export async function approveAndFreezeContract(
           verifyCommands: t.verifyCommands ? [...t.verifyCommands] : undefined,
           skipPerMergeVerify: t.skipPerMergeVerify,
           skipVerifier: t.skipVerifier,
+          complexity: t.complexity,
+          risk: t.risk,
           proposalDepth: 0,
           leaseHeld: false,
           status: "pending",
@@ -669,6 +693,8 @@ export async function applyDiagnosisDraft(
               ? false
               : t.skipPerMergeVerify,
             skipVerifier: opts?.isAutoRemediation ? false : t.skipVerifier,
+            complexity: t.complexity,
+            risk: t.risk,
             status: "pending",
             leaseHeld: false,
             worktreeBranch: taskBranch(host.runId, t.id),
@@ -872,7 +898,7 @@ async function draftContractAmendmentCore(
   const structuredOutput = await runScoutDelegation(host, {
     commitSha: prep.integrationSha,
     nodePrefix: "amend",
-    label: "troop amend scout",
+    label: "scout (amend)",
     prompt: prep.prompt,
     outputSchema: CONTRACT_AMENDMENT_DRAFT_JSON_SCHEMA,
     errorPrefix: "troop-scout (amend)",
@@ -1020,6 +1046,8 @@ async function applyContractAmendmentCore(
               : undefined,
             skipPerMergeVerify: t.skipPerMergeVerify,
             skipVerifier: t.skipVerifier,
+            complexity: t.complexity,
+            risk: t.risk,
             proposalDepth: 0,
             leaseHeld: false,
             status: "pending",

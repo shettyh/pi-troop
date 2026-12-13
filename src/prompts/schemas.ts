@@ -30,6 +30,8 @@ const SCOUT_TASK_DRAFT_ITEM_SCHEMA: Record<string, unknown> = {
     },
     skipPerMergeVerify: { type: "boolean" },
     skipVerifier: { type: "boolean" },
+    complexity: { type: "string", enum: ["low", "medium", "high"] },
+    risk: { type: "string", enum: ["low", "medium", "high"] },
   },
 };
 
@@ -168,7 +170,7 @@ Swarm recommendation:
 - Set swarmRecommendation.recommended = false (with clear rationale) if the goal is <= 2 tightly coupled tasks or swarm overhead exceeds parallelism benefit.
 
 Wave-0 compiler-verified contracts:
-- Whenever introducing or reshaping shared cross-module types, interfaces, or public signatures, create a Wave-0 foundation task (e.g., "t0" with dependsOn: []) that lands compiling shared type/interface/stub files first. Parallel Wave-1 tasks then depend on it so the compiler enforces exact signatures rather than relying solely on markdown prose.
+- Whenever introducing or reshaping shared cross-module types, interfaces, or public signatures, create a Wave-0 foundation task (e.g., "types" with dependsOn: []) that lands compiling shared type/interface/stub files first. Parallel Wave-1 tasks then depend on it so the compiler enforces exact signatures rather than relying solely on markdown prose.
 
 Required contractsMarkdown structure (target <= 16 KB):
 1. Goal & Non-Goals
@@ -186,7 +188,10 @@ ownedPaths grammar & decomposition rules:
 - Prefer "src/*.ts" or explicit file lists over bare "src/*" (which collides with subdirectories like "src/auth/**").
 - Never overlap protectedPaths (e.g. ".pi/**", ".git/**", ".github/**", ".githooks/**", ".husky/**", ".gitignore", ".gitmodules", ".gitattributes").
 - Isolate high-contention wiring files (barrel index.ts, central registries, package.json) into downstream tasks that dependsOn the parallel module tasks.
-- Task IDs must match /^[a-z0-9][a-z0-9_-]*$/, dependencies must exist and be acyclic, and every task must have concrete, observable acceptanceCriteria.
+- Task IDs: use short, human-readable semantic slugs (1–2 lowercase words, max ~16 chars, e.g., "types", "auth", "storage", "cli", "tests") matching /^[a-z0-9][a-z0-9_-]*$/; avoid generic numbered IDs like "t0", "t1", "t2". Dependencies must exist and be acyclic, and every task must have concrete, observable acceptanceCriteria.
+- Task complexity & risk classification (optional but strongly recommended on every task):
+  - complexity: "low" for mechanical edits, tests, docs, or small single-file changes; "medium" for standard module implementation; "high" for core architecture, state machines, or intricate algorithms.
+  - risk: "low" for isolated low-blast-radius changes; "medium" for standard product logic; "high" for security/auth/trust boundaries, concurrency/locks/transactions, migrations, or public contracts.
 
 Verification guidance:
 - Split fast incremental checks into suggestedPerMergeVerifyCommands and full-repo checks into suggestedFinalVerifyCommands.

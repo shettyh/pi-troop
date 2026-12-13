@@ -1,4 +1,11 @@
-import { DEFAULT_PROTECTED_PATHS, VALID_ID_REGEX } from "../config.ts";
+import {
+  DEFAULT_PROTECTED_PATHS,
+  VALID_ID_REGEX,
+  VALID_TASK_COMPLEXITIES,
+  VALID_TASK_RISKS,
+  isValidTaskComplexity,
+  isValidTaskRisk,
+} from "../config.ts";
 import { computeUnifiedDiff } from "../diff-util.ts";
 import { isPlainObject } from "../io.ts";
 import {
@@ -13,6 +20,8 @@ import type {
   ScoutTaskDraft,
   StaleTaskAction,
   StaleTaskDisposition,
+  TaskComplexity,
+  TaskRisk,
   VerifierBlocker,
   VerifierBlockerCategory,
   VerifierEscalation,
@@ -229,6 +238,28 @@ function validateTaskDraftList(
       errors,
     );
 
+    let complexity: TaskComplexity | undefined;
+    if (rawTask.complexity !== undefined) {
+      if (!isValidTaskComplexity(rawTask.complexity)) {
+        errors.push(
+          `${prefix}.complexity must be one of ${VALID_TASK_COMPLEXITIES.join(", ")}`,
+        );
+      } else {
+        complexity = rawTask.complexity;
+      }
+    }
+
+    let risk: TaskRisk | undefined;
+    if (rawTask.risk !== undefined) {
+      if (!isValidTaskRisk(rawTask.risk)) {
+        errors.push(
+          `${prefix}.risk must be one of ${VALID_TASK_RISKS.join(", ")}`,
+        );
+      } else {
+        risk = rawTask.risk;
+      }
+    }
+
     if (id) {
       const taskDraft: ScoutTaskDraft = {
         id,
@@ -243,6 +274,8 @@ function validateTaskDraftList(
         taskDraft.skipPerMergeVerify = skipPerMergeVerify;
       }
       if (skipVerifier !== undefined) taskDraft.skipVerifier = skipVerifier;
+      if (complexity !== undefined) taskDraft.complexity = complexity;
+      if (risk !== undefined) taskDraft.risk = risk;
       parsedTasks.push(taskDraft);
     }
   }
@@ -545,10 +578,31 @@ export function parseAndValidateContractAmendmentDraft(
 export const validateContractAmendmentDraft =
   parseAndValidateContractAmendmentDraft;
 
-export function validateVerifierVerdict(
+const WINDOWS_DRIVE_PREFIX_RE = /^[a-zA-Z]:/;
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+function isCanonicalRepoRelativePosixPath(filePath: string): boolean {
+  if (typeof filePath !== "string" || filePath.length === 0) return false;
+  if (filePath !== filePath.trim()) return false;
+  if (CONTROL_CHAR_RE.test(filePath)) return false;
+  if (filePath.includes("\\")) return false;
+  if (filePath.startsWith("/") || filePath.endsWith("/")) return false;
+  if (filePath.startsWith("~") || WINDOWS_DRIVE_PREFIX_RE.test(filePath)) {
+    return false;
+  }
+  const segments = filePath.split("/");
+  for (const seg of segments) {
+    if (seg.length === 0 || seg === "." || seg === "..") {
+      return false;
+    }
+  }
+  return true;
+}
+
+function validateVerifierVerdictCore(
   value: unknown,
-  taskOwnedPaths: readonly string[],
-  opts?: PathMatchOptions,
+  validateBlockerPath: (pathValue: string, prefix: string, errors: string[]) => void,
 ): ValidationResult<VerifierVerdict> {
   const errors: string[] = [];
   if (!isPlainObject(value)) {
@@ -584,10 +638,8 @@ export function validateVerifierVerdict(
       }
 
       const pathValue = requireNonEmptyString(raw.path, `${prefix}.path`, errors);
-      if (pathValue && !isPathOwned(pathValue, taskOwnedPaths, opts)) {
-        errors.push(
-          `${prefix}.path "${pathValue}" is outside task.ownedPaths (${taskOwnedPaths.join(", ")}); use escalation for contract_gap or upstream_bug`,
-        );
+      if (pathValue) {
+        validateBlockerPath(pathValue, prefix, errors);
       }
 
       let line: number | undefined;
@@ -707,4 +759,30 @@ export function validateVerifierVerdict(
   const verdict: VerifierVerdict = { pass, blockers, nonBlockingNotes };
   if (escalation !== undefined) verdict.escalation = escalation;
   return { ok: true, value: verdict };
+}
+
+export function validateVerifierVerdict(
+  value: unknown,
+  taskOwnedPaths: readonly string[],
+  opts?: PathMatchOptions,
+): ValidationResult<VerifierVerdict> {
+  return validateVerifierVerdictCore(value, (pathValue, prefix, errors) => {
+    if (!isPathOwned(pathValue, taskOwnedPaths, opts)) {
+      errors.push(
+        `${prefix}.path "${pathValue}" is outside task.ownedPaths (${taskOwnedPaths.join(", ")}); use escalation for contract_gap or upstream_bug`,
+      );
+    }
+  });
+}
+
+export function validateFinalVerifierVerdict(
+  value: unknown,
+): ValidationResult<VerifierVerdict> {
+  return validateVerifierVerdictCore(value, (pathValue, prefix, errors) => {
+    if (!isCanonicalRepoRelativePosixPath(pathValue)) {
+      errors.push(
+        `${prefix}.path "${pathValue}" must be a canonical repo-relative POSIX path`,
+      );
+    }
+  });
 }

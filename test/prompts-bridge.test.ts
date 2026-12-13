@@ -25,10 +25,12 @@ import {
   TROOP_WORKER_SYSTEM_PROMPT,
   SCOUT_DRAFT_JSON_SCHEMA,
   VERIFIER_VERDICT_JSON_SCHEMA,
+  buildFinalVerifierPrompt,
   buildScoutPrompt,
   buildVerifierPrompt,
   buildWorkerPrompt,
   selectRetryFailureContext,
+  validateFinalVerifierVerdict,
   validateScoutDraft,
   validateVerifierVerdict,
 } from "../src/prompts.ts";
@@ -226,6 +228,21 @@ describe("JSON schemas & system prompts", () => {
     assert.match(TROOP_WORKER_SYSTEM_PROMPT, /contract_blocker/);
     assert.match(TROOP_VERIFIER_SYSTEM_PROMPT, /escalation/);
     assert.match(TROOP_VERIFIER_SYSTEM_PROMPT, /nonBlockingNotes/);
+    assert.match(TROOP_SCOUT_SYSTEM_PROMPT, /semantic slugs/i);
+    assert.match(TROOP_SCOUT_SYSTEM_PROMPT, /complexity/);
+    assert.match(TROOP_SCOUT_SYSTEM_PROMPT, /risk/);
+    const taskProps = (
+      (SCOUT_DRAFT_JSON_SCHEMA.properties as Record<string, Record<string, unknown>>)
+        .tasks.items as Record<string, Record<string, unknown>>
+    ).properties;
+    assert.deepEqual(taskProps.complexity, {
+      type: "string",
+      enum: ["low", "medium", "high"],
+    });
+    assert.deepEqual(taskProps.risk, {
+      type: "string",
+      enum: ["low", "medium", "high"],
+    });
   });
 });
 
@@ -396,6 +413,62 @@ describe("validateScoutDraft", () => {
       assert.ok(res.errors.some((e) => e.includes("collides")));
     }
   });
+
+  it("validates and preserves optional complexity and risk on tasks and rejects invalid enum values", () => {
+    const validDraft = makeValidScoutDraft({
+      tasks: [
+        {
+          id: "types",
+          title: "Shared types",
+          description: "Define core interfaces",
+          dependsOn: [],
+          ownedPaths: ["src/types.ts"],
+          acceptanceCriteria: ["Types compile"],
+          complexity: "low",
+          risk: "medium",
+        },
+        {
+          id: "auth",
+          title: "Auth middleware",
+          description: "Validate signed JWT tokens",
+          dependsOn: ["types"],
+          ownedPaths: ["src/auth/**"],
+          acceptanceCriteria: ["Rejects invalid signatures"],
+          complexity: "high",
+          risk: "high",
+        },
+      ],
+    });
+    const okRes = validateScoutDraft(validDraft, DEFAULT_PROTECTED_PATHS);
+    assert.equal(okRes.ok, true);
+    if (okRes.ok) {
+      assert.equal(okRes.value.tasks[0].complexity, "low");
+      assert.equal(okRes.value.tasks[0].risk, "medium");
+      assert.equal(okRes.value.tasks[1].complexity, "high");
+      assert.equal(okRes.value.tasks[1].risk, "high");
+    }
+
+    const badDraft = makeValidScoutDraft({
+      tasks: [
+        {
+          id: "auth",
+          title: "Bad metadata",
+          description: "desc",
+          dependsOn: [],
+          ownedPaths: ["src/auth.ts"],
+          acceptanceCriteria: ["ok"],
+          complexity: "extreme" as unknown as "high",
+          risk: "critical" as unknown as "high",
+        },
+      ],
+    });
+    const badRes = validateScoutDraft(badDraft, DEFAULT_PROTECTED_PATHS);
+    assert.equal(badRes.ok, false);
+    if (!badRes.ok) {
+      assert.ok(badRes.errors.some((e) => e.includes("tasks[0].complexity")));
+      assert.ok(badRes.errors.some((e) => e.includes("tasks[0].risk")));
+    }
+  });
 });
 
 describe("validateVerifierVerdict", () => {
@@ -563,6 +636,76 @@ describe("validateVerifierVerdict", () => {
       owned,
     );
     assert.equal(upstreamBug.ok, true);
+  });
+});
+
+describe("validateFinalVerifierVerdict", () => {
+  it("accepts pass: true and cross-module blockers on canonical repo-relative POSIX paths", () => {
+    const passRes = validateFinalVerifierVerdict({
+      pass: true,
+      blockers: [],
+      nonBlockingNotes: ["Clean integration"],
+    });
+    assert.equal(passRes.ok, true);
+
+    const failRes = validateFinalVerifierVerdict({
+      pass: false,
+      blockers: [
+        {
+          category: "contract_violation",
+          path: "src/api/handler.ts",
+          line: 27,
+          description: "Caller passes raw string instead of Token object",
+          requiredFix: "Pass parsed Token returned by parseJwtHeader",
+        },
+        {
+          category: "security_or_regression",
+          path: "app/users/[id]/route.ts",
+          description: "Missing auth guard on dynamic route",
+          requiredFix: "Invoke verifySession before returning user record",
+        },
+      ],
+      nonBlockingNotes: [],
+    });
+    assert.equal(failRes.ok, true);
+    if (failRes.ok) {
+      assert.equal(failRes.value.blockers.length, 2);
+      assert.equal(failRes.value.blockers[0].path, "src/api/handler.ts");
+    }
+  });
+
+  it("rejects non-canonical, absolute, traversal, backslash, and drive-prefixed blocker paths", () => {
+    const badPaths = [
+      "/etc/passwd",
+      "../outside.ts",
+      "src/../secret.ts",
+      "./src/a.ts",
+      "src\\a.ts",
+      "C:src/a.ts",
+      "src/dir/",
+      "~/secret.ts",
+    ];
+    for (const badPath of badPaths) {
+      const res = validateFinalVerifierVerdict({
+        pass: false,
+        blockers: [
+          {
+            category: "correctness_bug",
+            path: badPath,
+            description: "Bad path",
+            requiredFix: "Fix",
+          },
+        ],
+        nonBlockingNotes: [],
+      });
+      assert.equal(res.ok, false, `Expected "${badPath}" to be rejected`);
+      if (!res.ok) {
+        assert.ok(
+          res.errors.some((e) => e.includes("canonical repo-relative POSIX path")),
+          `Unexpected errors for "${badPath}": ${res.errors.join("; ")}`,
+        );
+      }
+    }
   });
 });
 
@@ -911,6 +1054,85 @@ describe("Prompt builders & retry packet preservation", () => {
     assert.doesNotMatch(prompt, /HIDDEN DISCARDED/);
     assert.match(prompt, /Prior VerifierVerdict/);
     assert.match(prompt, /\+export const x = 1;/);
+  });
+
+  it("injects truncated sessionContext and repoMemoryMarkdown into buildScoutPrompt", () => {
+    const longContext = "user-decision ".repeat(400); // > 4000 chars
+    const memoryMd =
+      "## Repository Memory (Prior Runs)\n### Previously Verified Commands (Advisory Hints Only)\n- Final: `npm test`";
+    const prompt = buildScoutPrompt({
+      goal: "Add token refresh",
+      sessionContext: longContext,
+      repoMemoryMarkdown: memoryMd,
+    });
+
+    assert.match(prompt, /## Conversation Context \(From Active Session\)/);
+    assert.match(prompt, /\.\.\. \[truncated\]/);
+    const afterHeading = prompt.split(
+      "## Conversation Context (From Active Session)\n",
+    )[1]!;
+    const injectedContext = afterHeading.split("\n\n## Repository Memory")[0]!;
+    assert.ok(
+      injectedContext.length <= 4000,
+      `Expected sessionContext <= 4000 chars, got ${injectedContext.length}`,
+    );
+    assert.match(prompt, /## Repository Memory \(Prior Runs\)/);
+    assert.match(prompt, /- Final: `npm test`/);
+  });
+
+  it("injects reviewLenses into buildVerifierPrompt and builds holistic buildFinalVerifierPrompt", () => {
+    const run = makeSampleRun();
+    const task = makeSampleTask({ id: "auth" });
+    const perTaskPrompt = buildVerifierPrompt({
+      run,
+      task,
+      contractsMarkdown: "# Contract v1",
+      allTasks: [task],
+      blackboardEntries: [],
+      diffText: "diff --git a/src/auth/parser.ts b/src/auth/parser.ts\n+export const x = 1;",
+      reviewLenses: ["security", "contracts"],
+    });
+    assert.match(perTaskPrompt, /## Adversarial Review Lenses/);
+    assert.match(perTaskPrompt, /\*\*Security \(`security`\)\*\*/);
+    assert.match(perTaskPrompt, /\*\*Contracts \(`contracts`\)\*\*/);
+
+    const finalPrompt = buildFinalVerifierPrompt({
+      run,
+      tasks: [task],
+      contractsMarkdown: "# Contract v1",
+      blackboardEntries: [
+        {
+          id: "bb-1",
+          taskId: "auth",
+          status: "committed",
+          kind: "decision",
+          summary: "Normalized bearer prefix",
+          createdAt: "2026-12-10T12:01:00Z",
+        },
+        {
+          id: "bb-2",
+          taskId: "auth",
+          status: "discarded",
+          kind: "warning",
+          summary: "DISCARDED_FINAL_NOTE",
+          createdAt: "2026-12-10T12:02:00Z",
+        },
+      ],
+      diffText: "diff --git a/src/auth/parser.ts b/src/auth/parser.ts\n+export const ok = true;",
+      subdirPrefix: "packages/core/",
+      reviewLenses: ["contracts", "correctness"],
+      schemaFeedback: "blockers[0].path must be canonical",
+    });
+    assert.match(finalPrompt, /# Schema Validation Retry/);
+    assert.match(finalPrompt, /blockers\[0\]\.path must be canonical/);
+    assert.match(finalPrompt, /# Final Holistic Adversarial Review/);
+    assert.match(finalPrompt, /Integrated Task DAG & Acceptance Criteria/);
+    assert.match(finalPrompt, /Exports parseJwtHeader/);
+    assert.match(finalPrompt, /Normalized bearer prefix/);
+    assert.doesNotMatch(finalPrompt, /DISCARDED_FINAL_NOTE/);
+    assert.match(finalPrompt, /## Adversarial Review Lenses/);
+    assert.match(finalPrompt, /## Complete Integrated Diff/);
+    assert.match(finalPrompt, /packages\/core\//);
   });
 });
 

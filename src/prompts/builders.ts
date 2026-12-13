@@ -1,8 +1,10 @@
 import { DEFAULT_PROTECTED_PATHS } from "../config.ts";
 import { isFailureOutcome } from "../dag.ts";
+import { formatReviewLensesForPrompt } from "../review-policy.ts";
 import type {
   BlackboardEntry,
   ProposedTask,
+  ReviewLens,
   ScoutDraft,
   SwarmRun,
   TaskAttempt,
@@ -15,11 +17,19 @@ const MAX_PROMPT_BLACKBOARD_ENTRIES = 20;
 const MAX_PROMPT_DIFF_CHARS = 64_000;
 const MAX_PROMPT_SNIPPET_CHARS = 8_000;
 const MAX_PROPOSALS_PER_ATTEMPT = 4;
+const MAX_SCOUT_SESSION_CONTEXT_CHARS = 4_000;
 
 function truncateText(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
   const omitted = text.length - maxChars;
   return `${text.slice(0, maxChars)}\n... [truncated ${omitted} chars]`;
+}
+
+function truncateWithinLimit(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const suffix = "\n... [truncated]";
+  if (maxChars <= suffix.length) return text.slice(0, maxChars);
+  return `${text.slice(0, maxChars - suffix.length).trimEnd()}${suffix}`;
 }
 
 function formatTaskSummaryLine(
@@ -85,6 +95,8 @@ export interface ScoutPromptInput {
     "id" | "title" | "status" | "ownedPaths" | "dependsOn"
   >[];
   protectedPaths?: readonly string[];
+  sessionContext?: string;
+  repoMemoryMarkdown?: string;
 }
 
 export function buildScoutPrompt(input: ScoutPromptInput): string {
@@ -103,6 +115,16 @@ export function buildScoutPrompt(input: ScoutPromptInput): string {
   }
 
   sections.push(`## Goal\n${input.goal.trim()}`);
+
+  if (input.sessionContext && input.sessionContext.trim().length > 0) {
+    sections.push(
+      `## Conversation Context (From Active Session)\n${truncateWithinLimit(input.sessionContext.trim(), MAX_SCOUT_SESSION_CONTEXT_CHARS)}`,
+    );
+  }
+
+  if (input.repoMemoryMarkdown && input.repoMemoryMarkdown.trim().length > 0) {
+    sections.push(input.repoMemoryMarkdown.trim());
+  }
 
   const subdirSection = formatScoutSubdirSection(input.subdirPrefix);
   if (subdirSection) sections.push(subdirSection);
@@ -658,6 +680,7 @@ export interface VerifierPromptInput {
   priorVerdict?: VerifierVerdict;
   schemaFeedback?: string;
   pendingProposals?: readonly ProposedTask[];
+  reviewLenses?: readonly ReviewLens[];
 }
 
 function formatProposalForVerifier(proposal: ProposedTask): string {
@@ -733,12 +756,92 @@ export function buildVerifierPrompt(input: VerifierPromptInput): string {
     );
   }
 
+  if (input.reviewLenses && input.reviewLenses.length > 0) {
+    const lensSection = formatReviewLensesForPrompt(input.reviewLenses);
+    if (lensSection) sections.push(lensSection);
+  }
+
   sections.push(
     `## Candidate Diff (expectedIntegrationSha..candidateCommitSha)\n\`\`\`diff\n${truncateText(diffText.trim(), MAX_PROMPT_DIFF_CHARS)}\n\`\`\``,
   );
 
   sections.push(
     `## Verdict Requirements\nReturn a JSON object matching VerifierVerdict:\n- If pass is true: blockers MUST be [] and escalation MUST be omitted.\n- If pass is false: either set escalation ("contract_gap" or "upstream_bug") with blockers: [], OR list non-empty blockers whose path strictly matches this task's ownedPaths.\n- Do not block on downstream wiring owned by other tasks or purely stylistic preferences (put those in nonBlockingNotes).`,
+  );
+
+  return sections.join("\n\n");
+}
+
+export interface FinalVerifierPromptInput {
+  run: SwarmRun;
+  tasks: readonly TaskNode[];
+  contractsMarkdown: string;
+  blackboardEntries: readonly BlackboardEntry[];
+  diffText: string;
+  subdirPrefix?: string;
+  reviewLenses?: readonly ReviewLens[];
+  schemaFeedback?: string;
+}
+
+export function buildFinalVerifierPrompt(
+  input: FinalVerifierPromptInput,
+): string {
+  const { run, tasks, contractsMarkdown, blackboardEntries, diffText } = input;
+  const sections: string[] = [];
+
+  if (input.schemaFeedback?.trim()) {
+    sections.push(
+      `# Schema Validation Retry\nYour previous VerifierVerdict failed validation:\n${input.schemaFeedback.trim()}\n\nReturn a strictly valid VerifierVerdict JSON object.`,
+    );
+  }
+
+  sections.push(
+    `# Final Holistic Adversarial Review\nPerform a cross-module adversarial audit over the complete integrated diff (\`${run.baseCommit}\`..\`${run.expectedIntegrationSha}\`) for this run. Check cross-task seams, end-to-end contract compliance, acceptance criteria across all tasks, security, concurrency hazards, and regressions.`,
+  );
+
+  sections.push(`## Goal\n${run.goal.trim()}`);
+
+  sections.push(
+    `## Frozen Contract (v${run.contractVersion})\n${contractsMarkdown.trim()}`,
+  );
+
+  if (input.subdirPrefix?.trim()) {
+    sections.push(
+      `## Monorepo Subdirectory Context\n- Active subdirectory prefix: \`${input.subdirPrefix.trim()}\`\n- All blocker paths MUST be canonical repo-root-relative POSIX paths.`,
+    );
+  }
+
+  if (tasks.length > 0) {
+    const taskBlocks = tasks.map((t) => {
+      const header = formatTaskSummaryLine(t);
+      const criteria = t.acceptanceCriteria.map((c) => `  - ${c}`).join("\n");
+      return `${header}\n${criteria}`;
+    });
+    sections.push(
+      `## Integrated Task DAG & Acceptance Criteria\n${taskBlocks.join("\n")}`,
+    );
+  }
+
+  const visibleEntries = blackboardEntries
+    .filter((e) => e.status !== "discarded")
+    .slice(-MAX_PROMPT_BLACKBOARD_ENTRIES);
+  if (visibleEntries.length > 0) {
+    sections.push(
+      `## Blackboard Entries\n${formatBlackboardLines(visibleEntries, true).join("\n")}`,
+    );
+  }
+
+  if (input.reviewLenses && input.reviewLenses.length > 0) {
+    const lensSection = formatReviewLensesForPrompt(input.reviewLenses);
+    if (lensSection) sections.push(lensSection);
+  }
+
+  sections.push(
+    `## Complete Integrated Diff (${run.baseCommit}..${run.expectedIntegrationSha})\n\`\`\`diff\n${truncateText(diffText.trim(), MAX_PROMPT_DIFF_CHARS)}\n\`\`\``,
+  );
+
+  sections.push(
+    `## Verdict Requirements\nReturn a JSON object matching VerifierVerdict:\n- If pass is true: blockers MUST be [] and escalation MUST be omitted.\n- If pass is false: list concrete, reproducible blockers (each with a valid canonical repo-relative POSIX \`path\`, optional \`line\`, \`category\`, \`description\`, and actionable \`requiredFix\`) OR set \`escalation\` with \`blockers: []\`.\n- Unlike per-task review, final review blockers may reference any canonical repo-relative file path across the integrated diff.\n- Put style nits or non-blocking suggestions in \`nonBlockingNotes\`.`,
   );
 
   return sections.join("\n\n");
