@@ -1740,6 +1740,47 @@ describe("Dependency provisioning, traps & applyIntegration", () => {
       await assert.rejects(fs.stat(path.join(repo.root, ".git", "MERGE_HEAD")));
       await fs.rm(path.join(repo.root, "src/added-by-troop.ts"));
 
+      //    2c. Directory-vs-file untracked collision (untracked foo/bar.txt exists, branch adds file foo)
+      await wm.initIntegrationBranch("r-dir-collide", repo.baseCommit);
+      const wtDir = await wm.ensureWorkerWorktree("r-dir-collide", "t1", repo.baseCommit);
+      await fs.writeFile(path.join(wtDir, "foo"), "file named foo\n");
+      await git(wtDir, ["add", "foo"]);
+      await git(wtDir, ["commit", "-m", "feat: add file foo"]);
+      const dirCand = await wm.createCandidateCommit({
+        runId: "r-dir-collide",
+        taskId: "t1",
+        workerHeadSha: (await git(wtDir, ["rev-parse", "HEAD"])).trim(),
+        expectedIntegrationSha: repo.baseCommit,
+        ownedPaths: ["foo"],
+        protectedPaths: config.protectedPaths,
+        config,
+      });
+      assert.equal(dirCand.status, "ok");
+      if (dirCand.status !== "ok") throw new Error("expected ok");
+      await wm.advanceIntegrationRefCas(
+        "r-dir-collide",
+        dirCand.candidateCommitSha,
+        repo.baseCommit,
+      );
+      await git(repo.root, ["checkout", "-b", "collide-dir", repo.baseCommit]);
+      await fs.mkdir(path.join(repo.root, "foo"), { recursive: true });
+      await fs.writeFile(path.join(repo.root, "foo/bar.txt"), "precious untracked nested\n");
+      const dirCollideRes = await wm.applyIntegration(
+        integrationRef("r-dir-collide"),
+        "auto",
+      );
+      assert.equal(dirCollideRes.ok, true);
+      assert.equal(dirCollideRes.strategyUsed, "branch");
+      assert.equal(dirCollideRes.branchName, "troop/result-r-dir-collide");
+      assert.match(dirCollideRes.fallbackReason ?? "", /untracked.*overwritten.*foo/i);
+      assert.equal(
+        await fs.readFile(path.join(repo.root, "foo/bar.txt"), "utf8"),
+        "precious untracked nested\n",
+      );
+      assert.equal((await git(repo.root, ["rev-parse", "HEAD"])).trim(), repo.baseCommit);
+      await fs.rm(path.join(repo.root, "foo"), { recursive: true, force: true });
+      await wm.cleanupRunWorktrees("r-dir-collide", true);
+
       // 3. Tracked modified and staged files still refuse direct mutation and fall back cleanly
       await git(repo.root, ["checkout", "-b", "dirty-tracked", repo.baseCommit]);
       await fs.writeFile(path.join(repo.root, "src/b.ts"), "export const b = 1234;\n");

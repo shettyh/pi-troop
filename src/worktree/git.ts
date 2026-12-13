@@ -487,7 +487,11 @@ function detectUntrackedOverwriteCollision(
   stdout: string,
 ): { colliding: boolean; files: string[] } {
   const combined = `${stderr}\n${stdout}`;
-  if (!/untracked working tree files?.*would be overwritten/i.test(combined)) {
+  if (
+    !/untracked working tree files?.*would be overwritten|would lose untracked files in/i.test(
+      combined,
+    )
+  ) {
     return { colliding: false, files: [] };
   }
 
@@ -502,7 +506,11 @@ function detectUntrackedOverwriteCollision(
   const lines = combined.split(/\r?\n/);
   let inList = false;
   for (const line of lines) {
-    if (/The following untracked working tree files would be overwritten/i.test(line)) {
+    if (
+      /The following untracked working tree files would be overwritten|Updating the following directories would lose untracked files in them/i.test(
+        line,
+      )
+    ) {
       inList = true;
       continue;
     }

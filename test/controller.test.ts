@@ -3079,18 +3079,25 @@ describe("TroopController end-to-end & fault-injection suite", () => {
     const { repoRoot, cacheRoot } = initTempGitRepo();
     const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
 
-    // 1. Invalid baseRef rejects cleanly without creating an active run
+    // 1. Invalid baseRef (non-existent, flag-like, or control chars) rejects cleanly without creating an active run
     const invalidRunner = new FakeRunnerAdapter();
-    await assert.rejects(
-      () =>
-        TroopController.startScout("Bad baseRef", {
-          repoRoot,
-          runner: invalidRunner,
-          worktreeManager: wm,
-          baseRef: "refs/heads/does-not-exist",
-        }),
-      /Invalid baseRef "refs\/heads\/does-not-exist"/,
-    );
+    for (const badRef of [
+      "refs/heads/does-not-exist",
+      "--all",
+      "-HEAD",
+      "HEAD\n--all",
+    ]) {
+      await assert.rejects(
+        () =>
+          TroopController.startScout("Bad baseRef", {
+            repoRoot,
+            runner: invalidRunner,
+            worktreeManager: wm,
+            baseRef: badRef,
+          }),
+        /Invalid baseRef/,
+      );
+    }
     assert.equal(await TroopController.openActive({ repoRoot, runner: invalidRunner, worktreeManager: wm }), null);
 
     // 2. Follow-up wave with rescout preserves [PRIOR WAVE CONTEXT] and allows .github/workflows/ci.yml + .gitignore
