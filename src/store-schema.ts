@@ -54,6 +54,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   verify_commands_json TEXT,
   skip_per_merge_verify INTEGER NOT NULL DEFAULT 0,
   skip_verifier INTEGER NOT NULL DEFAULT 0,
+  complexity TEXT,
+  risk TEXT,
   proposal_depth INTEGER NOT NULL DEFAULT 0,
   lease_held INTEGER NOT NULL DEFAULT 0,
   unblock_dependents_on_skip INTEGER NOT NULL DEFAULT 0,
@@ -185,6 +187,8 @@ export interface TaskRow {
   verify_commands_json: string | null;
   skip_per_merge_verify: number;
   skip_verifier: number;
+  complexity?: string | null;
+  risk?: string | null;
   proposal_depth: number;
   lease_held: number;
   unblock_dependents_on_skip: number;
@@ -266,6 +270,8 @@ export function ensureAdditiveColumns(db: DatabaseSync): void {
   ensureColumn("runs", "last_failure_signature", "TEXT");
   ensureColumn("tasks", "retry_context_json", "TEXT");
   ensureColumn("tasks", "steering_notes_json", "TEXT");
+  ensureColumn("tasks", "complexity", "TEXT");
+  ensureColumn("tasks", "risk", "TEXT");
 }
 
 export function rowToSwarmRun(row: RunRow): SwarmRun {
@@ -366,6 +372,16 @@ export function rowToTaskNode(row: TaskRow, attempts: TaskAttempt[]): TaskNode {
   }
   if (row.skip_per_merge_verify !== 0) node.skipPerMergeVerify = true;
   if (row.skip_verifier !== 0) node.skipVerifier = true;
+  if (
+    row.complexity === "low" ||
+    row.complexity === "medium" ||
+    row.complexity === "high"
+  ) {
+    node.complexity = row.complexity;
+  }
+  if (row.risk === "low" || row.risk === "medium" || row.risk === "high") {
+    node.risk = row.risk;
+  }
   if (row.unblock_dependents_on_skip !== 0) node.unblockDependentsOnSkip = true;
   if (row.active_contract_version !== null) {
     node.activeContractVersion = row.active_contract_version;

@@ -10,6 +10,8 @@ import {
   VALID_PROFILES,
   VALID_PROPOSAL_POLICIES,
   VALID_ROLES,
+  VALID_TASK_COMPLEXITIES,
+  VALID_VERIFIER_POLICIES,
   isValidProfile,
   resolveRunConfig,
   sha256,
@@ -20,9 +22,11 @@ import type {
   ProposalPolicy,
   RoleModelOverride,
   RunConfig,
+  TaskComplexity,
   ToolBudget,
   TroopProfile,
   TroopRole,
+  VerifierPolicy,
   WorktreeNodeModulesMode,
 } from "./types.ts";
 
@@ -93,6 +97,12 @@ export type ConfigFieldSpec =
     }
   | {
       key: PersistedFieldKey;
+      kind: "complexityModels";
+      section: ConfigSection;
+      shellCommand?: false;
+    }
+  | {
+      key: PersistedFieldKey;
       kind: "stringList";
       section: ConfigSection;
       delimiter: "," | ";";
@@ -131,6 +141,14 @@ export const CONFIG_FIELD_SPECS: readonly ConfigFieldSpec[] = Object.freeze([
     kind: "toolBudget",
     section: "execution",
   },
+  {
+    key: "verifierPolicy",
+    kind: "enum",
+    section: "execution",
+    choices: VALID_VERIFIER_POLICIES,
+  },
+  { key: "finalAdversarialReview", kind: "boolean", section: "execution" },
+  { key: "complexityModels", kind: "complexityModels", section: "execution" },
   { key: "requireFreshVerifier", kind: "boolean", section: "execution" },
   { key: "autoApply", kind: "boolean", section: "execution" },
   { key: "maxAutoRemediations", kind: "int", section: "execution", min: 0 },
@@ -191,7 +209,10 @@ const FIELD_SPEC_MAP = new Map<string, ConfigFieldSpec>(
 );
 
 const NON_SHELL_SCALAR_KEYS = CONFIG_FIELD_SPECS.filter(
-  (s) => !s.shellCommand && !(s.kind === "stringList" && s.additiveProtectedPaths),
+  (s) =>
+    !s.shellCommand &&
+    !(s.kind === "stringList" && s.additiveProtectedPaths) &&
+    s.kind !== "complexityModels",
 ).map((s) => s.key);
 
 const SHELL_COMMAND_KEYS = CONFIG_FIELD_SPECS.filter(
@@ -207,6 +228,9 @@ export const CONFIGURABLE_KEYS = Object.freeze([
   "maxBudgetUsd",
   "autoApply",
   "proposalPolicy",
+  "verifierPolicy",
+  "finalAdversarialReview",
+  "complexityModels",
   "requireFreshVerifier",
   "maxAutoRemediations",
   "maxAutoAmendments",
@@ -243,6 +267,8 @@ export function isProjectOnlyKey(key: string): boolean {
 /** Profile-derived run settings that `/troop configure show` attributes to the profile. */
 export const PROFILE_DERIVED_KEYS: readonly ConfigurableKey[] = Object.freeze([
   "proposalPolicy",
+  "verifierPolicy",
+  "finalAdversarialReview",
   "requireFreshVerifier",
   "maxAutoRemediations",
   "maxAutoAmendments",
@@ -289,6 +315,9 @@ export interface PersistedTroopConfig {
   maxBudgetUsd?: number | null;
   scoutToolBudget?: ToolBudget | null;
   verifierToolBudget?: ToolBudget | null;
+  verifierPolicy?: VerifierPolicy;
+  finalAdversarialReview?: boolean;
+  complexityModels?: Partial<Record<TaskComplexity, RoleModelOverride>>;
   requireFreshVerifier?: boolean;
   autoApply?: boolean;
   maxAutoRemediations?: number;
@@ -417,6 +446,25 @@ function cloneFieldValue(val: unknown): unknown {
   return val;
 }
 
+function cloneComplexityModels(
+  complexityModels:
+    | Partial<Record<TaskComplexity, RoleModelOverride>>
+    | undefined,
+): Partial<Record<TaskComplexity, RoleModelOverride>> | undefined {
+  if (!complexityModels) return undefined;
+  const cm: Partial<Record<TaskComplexity, RoleModelOverride>> = {};
+  for (const tier of VALID_TASK_COMPLEXITIES) {
+    const entry = complexityModels[tier];
+    if (entry && (entry.model !== undefined || entry.thinking !== undefined)) {
+      const cloned: RoleModelOverride = {};
+      if (entry.model !== undefined) cloned.model = entry.model;
+      if (entry.thinking !== undefined) cloned.thinking = entry.thinking;
+      cm[tier] = cloned;
+    }
+  }
+  return Object.keys(cm).length > 0 ? cm : undefined;
+}
+
 function clonePersistedConfig(cfg: PersistedTroopConfig): PersistedTroopConfig {
   const out: PersistedTroopConfig = {};
   if (cfg.roleModels) {
@@ -438,6 +486,13 @@ function clonePersistedConfig(cfg: PersistedTroopConfig): PersistedTroopConfig {
   for (const spec of CONFIG_FIELD_SPECS) {
     const val = cfg[spec.key];
     if (val === undefined) continue;
+    if (spec.kind === "complexityModels") {
+      const cm = cloneComplexityModels(
+        val as Partial<Record<TaskComplexity, RoleModelOverride>>,
+      );
+      if (cm) out.complexityModels = cm;
+      continue;
+    }
     (out as Record<string, unknown>)[spec.key] = cloneFieldValue(val);
   }
 
@@ -532,6 +587,8 @@ function validateFieldValue(
         );
       }
       return value.trim();
+    case "complexityModels":
+      return validateComplexityModelsField(value, prefix);
     case "stringList":
       try {
         const items = validateStringArray(value, spec.key);
@@ -620,6 +677,97 @@ function validateRoleModelsField(
   return Object.keys(rm).length > 0 ? rm : undefined;
 }
 
+function validateComplexityModelsField(
+  rawComplexityModels: unknown,
+  prefix: string,
+): Partial<Record<TaskComplexity, RoleModelOverride>> | undefined {
+  if (!isPlainObject(rawComplexityModels)) {
+    throw new Error(`${prefix}Invalid "complexityModels": expected an object`);
+  }
+  const cm: Partial<Record<TaskComplexity, RoleModelOverride>> = {};
+  for (const [tierKey, tierVal] of Object.entries(rawComplexityModels)) {
+    if (!(VALID_TASK_COMPLEXITIES as readonly string[]).includes(tierKey)) {
+      throw new Error(
+        `${prefix}Invalid complexity "${tierKey}" in "complexityModels". Expected one of: ${VALID_TASK_COMPLEXITIES.join(", ")}`,
+      );
+    }
+    if (tierVal === undefined) continue;
+
+    const entry: RoleModelOverride = {};
+    if (typeof tierVal === "string") {
+      if (tierVal.trim().length === 0) {
+        throw new Error(
+          `${prefix}Invalid "complexityModels.${tierKey}": expected a non-empty model spec string or object with "model"/"thinking"`,
+        );
+      }
+      let spec: ParsedModelThinkingSpec;
+      try {
+        spec = parseModelThinkingSpec(tierVal);
+      } catch (err) {
+        throw new Error(
+          `${prefix}Invalid "complexityModels.${tierKey}": ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      if (!spec.clear) {
+        entry.model = spec.model;
+        if (spec.thinking !== undefined) entry.thinking = spec.thinking;
+      }
+    } else if (isPlainObject(tierVal)) {
+      for (const field of Object.keys(tierVal)) {
+        if (field !== "model" && field !== "thinking") {
+          throw new Error(
+            `${prefix}Unknown field "${field}" in "complexityModels.${tierKey}" (expected "model" or "thinking")`,
+          );
+        }
+      }
+      if (tierVal.model !== undefined) {
+        if (typeof tierVal.model !== "string" || tierVal.model.trim().length === 0) {
+          throw new Error(
+            `${prefix}Invalid "complexityModels.${tierKey}.model": expected a non-empty string`,
+          );
+        }
+        let spec: ParsedModelThinkingSpec;
+        try {
+          spec = parseModelThinkingSpec(tierVal.model);
+        } catch (err) {
+          throw new Error(
+            `${prefix}Invalid "complexityModels.${tierKey}.model": ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        if (!spec.clear) {
+          entry.model = spec.model;
+          if (spec.thinking !== undefined) entry.thinking = spec.thinking;
+        }
+      }
+      if (tierVal.thinking !== undefined) {
+        if (typeof tierVal.thinking !== "string") {
+          throw new Error(
+            `${prefix}Invalid "complexityModels.${tierKey}.thinking": expected one of ${VALID_THINKING_LEVELS.join(", ")}`,
+          );
+        }
+        const normThinking = tierVal.thinking.trim().toLowerCase();
+        if (!VALID_THINKING_SET.has(normThinking)) {
+          throw new Error(
+            `${prefix}Invalid "complexityModels.${tierKey}.thinking" "${tierVal.thinking}": expected one of ${VALID_THINKING_LEVELS.join(", ")}`,
+          );
+        }
+        if (entry.thinking === undefined) {
+          entry.thinking = normThinking;
+        }
+      }
+    } else {
+      throw new Error(
+        `${prefix}Invalid "complexityModels.${tierKey}": expected a model string (provider/model[:thinking]) or object with "model"/"thinking"`,
+      );
+    }
+
+    if (entry.model !== undefined || entry.thinking !== undefined) {
+      cm[tierKey as TaskComplexity] = entry;
+    }
+  }
+  return Object.keys(cm).length > 0 ? cm : undefined;
+}
+
 export function validatePersistedConfig(
   raw: unknown,
   opts?: {
@@ -663,11 +811,10 @@ export function validatePersistedConfig(
   for (const spec of CONFIG_FIELD_SPECS) {
     const val = raw[spec.key];
     if (val !== undefined) {
-      (out as Record<string, unknown>)[spec.key] = validateFieldValue(
-        spec,
-        val,
-        prefix,
-      );
+      const validated = validateFieldValue(spec, val, prefix);
+      if (validated !== undefined) {
+        (out as Record<string, unknown>)[spec.key] = validated;
+      }
     }
   }
 
@@ -754,6 +901,25 @@ export function serializePersistedConfig(
     }
     if (Object.keys(rm).length > 0) out.roleModels = rm;
     else delete out.roleModels;
+  }
+  if (cfg.complexityModels) {
+    const cm: Record<string, { model?: string; thinking?: string }> = {};
+    for (const tier of VALID_TASK_COMPLEXITIES) {
+      const entry = cfg.complexityModels[tier];
+      if (!entry) continue;
+      if (entry.model !== undefined) {
+        cm[tier] = {
+          model:
+            entry.thinking !== undefined
+              ? `${entry.model}:${entry.thinking}`
+              : entry.model,
+        };
+      } else if (entry.thinking !== undefined) {
+        cm[tier] = { thinking: entry.thinking };
+      }
+    }
+    if (Object.keys(cm).length > 0) out.complexityModels = cm;
+    else delete out.complexityModels;
   }
   return out;
 }
@@ -902,6 +1068,41 @@ function deepMergeRoleModels(
   return Object.keys(merged).length > 0 ? merged : undefined;
 }
 
+function deepMergeComplexityModels(
+  base: Partial<Record<TaskComplexity, RoleModelOverride>> | undefined,
+  override: Partial<Record<TaskComplexity, RoleModelOverride>> | undefined,
+): Partial<Record<TaskComplexity, RoleModelOverride>> | undefined {
+  if (!base && !override) return undefined;
+  const merged: Partial<Record<TaskComplexity, RoleModelOverride>> = {};
+
+  for (const tier of VALID_TASK_COMPLEXITIES) {
+    const b = base?.[tier];
+    const o = override?.[tier];
+    if (!b && !o) continue;
+
+    const nextTier: RoleModelOverride = {};
+    if (b?.model !== undefined) nextTier.model = b.model;
+    if (b?.thinking !== undefined) nextTier.thinking = b.thinking;
+
+    if (o) {
+      if ("model" in o) {
+        if (o.model === undefined) delete nextTier.model;
+        else nextTier.model = o.model;
+      }
+      if ("thinking" in o) {
+        if (o.thinking === undefined) delete nextTier.thinking;
+        else nextTier.thinking = o.thinking;
+      }
+    }
+
+    if (nextTier.model !== undefined || nextTier.thinking !== undefined) {
+      merged[tier] = nextTier;
+    }
+  }
+
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
 const CLEARABLE_CAP_KEYS = new Set<keyof RunConfig>([
   "scoutToolBudget",
   "verifierToolBudget",
@@ -919,7 +1120,7 @@ export function mergeConfigOverrides(
   for (const [k, v] of Object.entries(base) as Array<
     [keyof RunConfig, RunConfig[keyof RunConfig] | undefined]
   >) {
-    if (k === "roleModels" || k === "protectedPaths") {
+    if (k === "roleModels" || k === "complexityModels" || k === "protectedPaths") {
       continue;
     }
     if (v === undefined || v === null) {
@@ -941,15 +1142,36 @@ export function mergeConfigOverrides(
   } else {
     delete merged.roleModels;
   }
+  const baseComplexity = deepMergeComplexityModels(
+    undefined,
+    base.complexityModels,
+  );
+  if (baseComplexity !== undefined) {
+    merged.complexityModels = baseComplexity;
+  } else {
+    delete merged.complexityModels;
+  }
 
   if (!cliOverrides) {
     return merged;
   }
 
+  if (
+    cliOverrides.verifierPolicy !== undefined &&
+    cliOverrides.requireFreshVerifier === undefined
+  ) {
+    delete merged.requireFreshVerifier;
+  } else if (
+    cliOverrides.requireFreshVerifier !== undefined &&
+    cliOverrides.verifierPolicy === undefined
+  ) {
+    delete merged.verifierPolicy;
+  }
+
   for (const [k, v] of Object.entries(cliOverrides) as Array<
     [keyof RunConfig, RunConfig[keyof RunConfig] | undefined]
   >) {
-    if (k === "roleModels" || k === "protectedPaths") {
+    if (k === "roleModels" || k === "complexityModels" || k === "protectedPaths") {
       continue;
     }
     if (v === undefined || v === null) {
@@ -986,6 +1208,18 @@ export function mergeConfigOverrides(
     }
   }
 
+  if (cliOverrides.complexityModels !== undefined) {
+    const mergedComplexity = deepMergeComplexityModels(
+      merged.complexityModels,
+      cliOverrides.complexityModels,
+    );
+    if (mergedComplexity !== undefined) {
+      merged.complexityModels = mergedComplexity;
+    } else {
+      delete merged.complexityModels;
+    }
+  }
+
   return merged;
 }
 
@@ -1009,6 +1243,25 @@ function applyRoleModelsLayer(
     ) {
       sources[`${prefix}.model`] = sourceLabel;
     }
+  }
+}
+
+function applyComplexityModelsLayer(
+  overrides: Partial<RunConfig>,
+  sources: Record<ConfigurableKey, ConfigSource>,
+  complexityModels:
+    | Partial<Record<TaskComplexity, RoleModelOverride>>
+    | undefined,
+  sourceLabel: "global" | "project",
+): void {
+  if (!complexityModels) return;
+  const cm = deepMergeComplexityModels(
+    overrides.complexityModels,
+    complexityModels,
+  );
+  if (cm) {
+    overrides.complexityModels = cm;
+    sources.complexityModels = sourceLabel;
   }
 }
 
@@ -1072,8 +1325,27 @@ export function loadEffectiveConfig(
     sources.protectedPaths = "global";
   }
   applyRoleModelsLayer(overrides, sources, globalConfig.roleModels, "global");
+  applyComplexityModelsLayer(
+    overrides,
+    sources,
+    globalConfig.complexityModels,
+    "global",
+  );
 
   // 2. Apply project layer (safe keys unconditionally; protectedPaths additively; shell commands only if trusted)
+  if (
+    projectConfig.verifierPolicy !== undefined &&
+    projectConfig.requireFreshVerifier === undefined
+  ) {
+    delete overrides.requireFreshVerifier;
+    sources.requireFreshVerifier = "default";
+  } else if (
+    projectConfig.requireFreshVerifier !== undefined &&
+    projectConfig.verifierPolicy === undefined
+  ) {
+    delete overrides.verifierPolicy;
+    sources.verifierPolicy = "default";
+  }
   applyFieldKeys(NON_SHELL_SCALAR_KEYS, projectConfig, "project");
   if (projectConfig.protectedPaths !== undefined) {
     overrides.protectedPaths = mergeAdditiveProtectedPaths(
@@ -1083,6 +1355,12 @@ export function loadEffectiveConfig(
     sources.protectedPaths = "project";
   }
   applyRoleModelsLayer(overrides, sources, projectConfig.roleModels, "project");
+  applyComplexityModelsLayer(
+    overrides,
+    sources,
+    projectConfig.complexityModels,
+    "project",
+  );
 
   let untrustedProjectShellCommands: UntrustedProjectShellCommands | undefined;
   let projectCommandsTrustedViaFlag = false;
@@ -1132,6 +1410,24 @@ export function loadEffectiveConfig(
   const profile: TroopProfile = overrides.profile ?? DEFAULT_PROFILE;
   overrides.profile = profile;
   const config = resolveRunConfig(overrides);
+  if (
+    sources.verifierPolicy === "default" &&
+    sources.requireFreshVerifier !== "default"
+  ) {
+    sources.verifierPolicy = sources.requireFreshVerifier;
+  } else if (
+    sources.requireFreshVerifier === "default" &&
+    sources.verifierPolicy !== "default"
+  ) {
+    sources.requireFreshVerifier = sources.verifierPolicy;
+  }
+  if (
+    sources.finalAdversarialReview === "default" &&
+    config.verifierPolicy === "off" &&
+    sources.verifierPolicy !== "default"
+  ) {
+    sources.finalAdversarialReview = sources.verifierPolicy;
+  }
   for (const key of PROFILE_DERIVED_KEYS) {
     if (sources[key] === "default") sources[key] = "profile";
   }
@@ -1174,8 +1470,20 @@ export function applyProfileDefaults(
     : DEFAULT_PROFILE;
   const preset = PROFILE_PRESETS[profile];
   const out: Partial<RunConfig> = { ...partial, profile };
-  if (out.requireFreshVerifier === undefined) {
-    out.requireFreshVerifier = preset.requireFreshVerifier;
+  if (out.verifierPolicy === undefined) {
+    if (out.requireFreshVerifier === false) {
+      out.verifierPolicy = "off";
+    } else if (out.requireFreshVerifier === true) {
+      out.verifierPolicy =
+        preset.verifierPolicy === "off" ? "always" : preset.verifierPolicy;
+    } else {
+      out.verifierPolicy = preset.verifierPolicy;
+    }
+  }
+  out.requireFreshVerifier = out.verifierPolicy !== "off";
+  if (out.finalAdversarialReview === undefined) {
+    out.finalAdversarialReview =
+      out.verifierPolicy === "off" ? false : preset.finalAdversarialReview;
   }
   if (out.proposalPolicy === undefined) {
     out.proposalPolicy = preset.proposalPolicy;
@@ -1482,6 +1790,61 @@ export function formatRoleModelSpec(
   return undefined;
 }
 
+export function formatComplexityModelsSpec(
+  cm: Partial<Record<TaskComplexity, RoleModelOverride>> | undefined,
+): string | undefined {
+  if (!cm) return undefined;
+  const parts: string[] = [];
+  for (const tier of VALID_TASK_COMPLEXITIES) {
+    const spec = formatRoleModelSpec(cm[tier]);
+    if (spec !== undefined) {
+      parts.push(`${tier}=${spec}`);
+    }
+  }
+  return parts.length > 0 ? parts.join(", ") : undefined;
+}
+
+function parseComplexityModelsValue(
+  raw: string,
+): Partial<Record<TaskComplexity, RoleModelOverride>> | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error(
+      'Invalid "complexityModels": expected JSON object, "tier=model[:thinking]" pairs, or "none"/"inherit"',
+    );
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === "none" || lower === "inherit") {
+    return undefined;
+  }
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (err) {
+      throw new Error(
+        `Invalid JSON object for "complexityModels": ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    return validateComplexityModelsField(parsed, "");
+  }
+  const rawObj: Record<string, string> = {};
+  for (const part of trimmed.split(",")) {
+    const piece = part.trim();
+    if (!piece) continue;
+    const eq = piece.indexOf("=");
+    if (eq === -1) {
+      throw new Error(
+        `Invalid "complexityModels" entry "${piece}": expected "low|medium|high=provider/model[:thinking]" or JSON object`,
+      );
+    }
+    const tier = piece.slice(0, eq).trim();
+    const spec = piece.slice(eq + 1).trim();
+    rawObj[tier] = spec;
+  }
+  return validateComplexityModelsField(rawObj, "");
+}
+
 function cleanEmptyRoleModels(cfg: PersistedTroopConfig): void {
   if (!cfg.roleModels) return;
   for (const role of VALID_ROLES) {
@@ -1578,6 +1941,15 @@ export function setPersistedConfigKey(
       target[spec.key] = trimmed;
       break;
     }
+    case "complexityModels": {
+      const parsed = parseComplexityModelsValue(rawValue);
+      if (parsed === undefined) {
+        delete next.complexityModels;
+      } else {
+        next.complexityModels = parsed;
+      }
+      break;
+    }
     case "stringList":
       target[spec.key] = parseStringListValue(rawValue, validKey, spec.delimiter, {
         dedupe: spec.dedupe,
@@ -1617,6 +1989,9 @@ export function getEffectiveConfigValue(
   if (roleRef) {
     return formatRoleModelSpec(config.roleModels?.[roleRef.role]);
   }
+  if (key === "complexityModels") {
+    return formatComplexityModelsSpec(config.complexityModels);
+  }
   return config[key as keyof RunConfig];
 }
 
@@ -1627,6 +2002,9 @@ export function getPersistedConfigValue(
   const roleRef = parseRoleKey(key);
   if (roleRef) {
     return formatRoleModelSpec(cfg.roleModels?.[roleRef.role]);
+  }
+  if (key === "complexityModels") {
+    return formatComplexityModelsSpec(cfg.complexityModels);
   }
   return cfg[key as keyof PersistedTroopConfig];
 }

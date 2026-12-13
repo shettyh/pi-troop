@@ -7,7 +7,14 @@ import {
   DEFAULT_PROTECTED_PATHS,
   DEFAULT_RUN_CONFIG,
   MAX_SUBAGENT_TIMEOUT_MS,
+  PROFILE_PRESETS,
+  VALID_TASK_COMPLEXITIES,
+  VALID_TASK_RISKS,
+  VALID_VERIFIER_POLICIES,
+  resolveRunConfig,
+  resolveWorkerModelForTask,
 } from "../src/config.ts";
+import { formatEffectiveConfig } from "../src/cli/format.ts";
 import type { RunConfig } from "../src/types.ts";
 import {
   CONFIGURABLE_KEYS,
@@ -447,7 +454,7 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
   });
 
   it("sets and unsets all supported CONFIGURABLE_KEYS with validation", () => {
-    assert.equal(CONFIGURABLE_KEYS.length, 20);
+    assert.equal(CONFIGURABLE_KEYS.length, 23);
 
     let cfg: PersistedTroopConfig = {};
     cfg = setPersistedConfigKey(cfg, "profile", "thorough");
@@ -455,6 +462,13 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
     cfg = setPersistedConfigKey(cfg, "worker.model", "anthropic/claude-sonnet-4:medium");
     cfg = setPersistedConfigKey(cfg, "verifier.model", "openai/gpt-5:max");
     cfg = setPersistedConfigKey(cfg, "proposalPolicy", "auto_admit");
+    cfg = setPersistedConfigKey(cfg, "verifierPolicy", "adaptive");
+    cfg = setPersistedConfigKey(cfg, "finalAdversarialReview", "true");
+    cfg = setPersistedConfigKey(
+      cfg,
+      "complexityModels",
+      "low=anthropic/claude-haiku-4:low, high=anthropic/claude-opus-4:high",
+    );
     cfg = setPersistedConfigKey(cfg, "maxConcurrency", "6");
     cfg = setPersistedConfigKey(cfg, "maxBudgetUsd", "15.5");
     cfg = setPersistedConfigKey(cfg, "scoutToolBudget", "25/40");
@@ -491,6 +505,12 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
         "troop-verifier": { model: "openai/gpt-5", thinking: "max" },
       },
       proposalPolicy: "auto_admit",
+      verifierPolicy: "adaptive",
+      finalAdversarialReview: true,
+      complexityModels: {
+        low: { model: "anthropic/claude-haiku-4", thinking: "low" },
+        high: { model: "anthropic/claude-opus-4", thinking: "high" },
+      },
       maxConcurrency: 6,
       maxBudgetUsd: 15.5,
       scoutToolBudget: { soft: 25, hard: 40 },
@@ -611,6 +631,22 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
       /Unknown field "extra"/,
     );
     assert.throws(() => setPersistedConfigKey(cfg, "requireFreshVerifier", "maybe"), /boolean/);
+    assert.throws(() => setPersistedConfigKey(cfg, "verifierPolicy", "sometimes"), /Invalid verifierPolicy/);
+    assert.throws(() => setPersistedConfigKey(cfg, "finalAdversarialReview", "maybe"), /boolean/);
+    assert.throws(
+      () => setPersistedConfigKey(cfg, "complexityModels", "extreme=anthropic/claude-opus-4"),
+      /Invalid complexity "extreme"/,
+    );
+
+    // Clear complexityModels via inherit/none and unset
+    cfg = setPersistedConfigKey(cfg, "complexityModels", '{"medium": {"thinking": "medium"}}');
+    assert.deepEqual(cfg.complexityModels, { medium: { thinking: "medium" } });
+    cfg = setPersistedConfigKey(cfg, "complexityModels", "none");
+    assert.equal("complexityModels" in cfg, false);
+    cfg = unsetPersistedConfigKey(cfg, "verifierPolicy");
+    cfg = unsetPersistedConfigKey(cfg, "finalAdversarialReview");
+    assert.equal("verifierPolicy" in cfg, false);
+    assert.equal("finalAdversarialReview" in cfg, false);
 
     // Retired keys fail with an actionable replacement hint
     assert.throws(
@@ -1040,5 +1076,230 @@ describe("RFC-0003 Phase B: profiles, deprecated keys, trust flag & verify detec
     for (const key of ["profile", "maxBudgetUsd", "scout.model", "autoApply"]) {
       assert.equal(isProjectOnlyKey(key), false, key);
     }
+  });
+});
+
+describe("Adaptive review policy, final adversarial review, and complexity-based worker routing", () => {
+  it("resolves verifierPolicy, requireFreshVerifier, and finalAdversarialReview with full backwards compatibility", () => {
+    assert.deepEqual(VALID_VERIFIER_POLICIES, ["off", "adaptive", "always"]);
+    assert.deepEqual(VALID_TASK_COMPLEXITIES, ["low", "medium", "high"]);
+    assert.deepEqual(VALID_TASK_RISKS, ["low", "medium", "high"]);
+
+    assert.equal(PROFILE_PRESETS.fast.verifierPolicy, "off");
+    assert.equal(PROFILE_PRESETS.fast.finalAdversarialReview, false);
+    assert.equal(PROFILE_PRESETS.balanced.verifierPolicy, "adaptive");
+    assert.equal(PROFILE_PRESETS.balanced.finalAdversarialReview, true);
+    assert.equal(PROFILE_PRESETS.thorough.verifierPolicy, "always");
+    assert.equal(PROFILE_PRESETS.thorough.finalAdversarialReview, true);
+
+    // Legacy direct callers without profile stay on per-task "always" and finalAdversarialReview=false
+    const bare = resolveRunConfig();
+    assert.equal(bare.verifierPolicy, "always");
+    assert.equal(bare.requireFreshVerifier, true);
+    assert.equal(bare.finalAdversarialReview, false);
+
+    // Legacy requireFreshVerifier=false maps to verifierPolicy="off"
+    const legacyOff = resolveRunConfig({ requireFreshVerifier: false });
+    assert.equal(legacyOff.verifierPolicy, "off");
+    assert.equal(legacyOff.requireFreshVerifier, false);
+    assert.equal(legacyOff.finalAdversarialReview, false);
+
+    // Profile defaults
+    const fast = resolveRunConfig({ profile: "fast" });
+    assert.equal(fast.verifierPolicy, "off");
+    assert.equal(fast.requireFreshVerifier, false);
+    assert.equal(fast.finalAdversarialReview, false);
+
+    const balanced = resolveRunConfig({ profile: "balanced" });
+    assert.equal(balanced.verifierPolicy, "adaptive");
+    assert.equal(balanced.requireFreshVerifier, true);
+    assert.equal(balanced.finalAdversarialReview, true);
+
+    const thorough = resolveRunConfig({ profile: "thorough" });
+    assert.equal(thorough.verifierPolicy, "always");
+    assert.equal(thorough.requireFreshVerifier, true);
+    assert.equal(thorough.finalAdversarialReview, true);
+
+    // requireFreshVerifier=true on fast -> "always"; on balanced -> keeps "adaptive"
+    const fastRequire = resolveRunConfig({ profile: "fast", requireFreshVerifier: true });
+    assert.equal(fastRequire.verifierPolicy, "always");
+    assert.equal(fastRequire.requireFreshVerifier, true);
+    assert.equal(fastRequire.finalAdversarialReview, false);
+
+    const balancedRequire = resolveRunConfig({ profile: "balanced", requireFreshVerifier: true });
+    assert.equal(balancedRequire.verifierPolicy, "adaptive");
+    assert.equal(balancedRequire.requireFreshVerifier, true);
+    assert.equal(balancedRequire.finalAdversarialReview, true);
+
+    // verifierPolicy="off" coerces finalAdversarialReview=false unless explicitly true
+    const balancedOff = resolveRunConfig({ profile: "balanced", verifierPolicy: "off" });
+    assert.equal(balancedOff.verifierPolicy, "off");
+    assert.equal(balancedOff.requireFreshVerifier, false);
+    assert.equal(balancedOff.finalAdversarialReview, false);
+
+    const offButFinalOn = resolveRunConfig({
+      profile: "balanced",
+      verifierPolicy: "off",
+      finalAdversarialReview: true,
+    });
+    assert.equal(offButFinalOn.verifierPolicy, "off");
+    assert.equal(offButFinalOn.requireFreshVerifier, false);
+    assert.equal(offButFinalOn.finalAdversarialReview, true);
+
+    // Validation errors
+    assert.throws(
+      () => resolveRunConfig({ verifierPolicy: "nope" as never }),
+      /Invalid verifierPolicy/,
+    );
+    assert.throws(
+      () => resolveRunConfig({ finalAdversarialReview: "yes" as never }),
+      /Invalid finalAdversarialReview/,
+    );
+    assert.throws(
+      () => resolveRunConfig({ complexityModels: { huge: { model: "x" } } as never }),
+      /Invalid complexity "huge"/,
+    );
+  });
+
+  it("merges complexityModels over roleModels['troop-worker'] in resolveWorkerModelForTask", () => {
+    const cfg = resolveRunConfig({
+      roleModels: {
+        "troop-worker": { model: "anthropic/claude-sonnet-4", thinking: "medium" },
+      },
+      complexityModels: {
+        low: { model: "anthropic/claude-haiku-4" },
+        high: { model: "anthropic/claude-opus-4", thinking: "high" },
+        medium: { thinking: "low" },
+      },
+    });
+
+    // Inherits worker thinking when complexityModels only overrides model
+    assert.deepEqual(resolveWorkerModelForTask(cfg, { complexity: "low" }), {
+      model: "anthropic/claude-haiku-4",
+      thinking: "medium",
+    });
+    // Inherits worker model when complexityModels only overrides thinking
+    assert.deepEqual(resolveWorkerModelForTask(cfg, { complexity: "medium" }), {
+      model: "anthropic/claude-sonnet-4",
+      thinking: "low",
+    });
+    // Overrides both fields
+    assert.deepEqual(resolveWorkerModelForTask(cfg, { complexity: "high" }), {
+      model: "anthropic/claude-opus-4",
+      thinking: "high",
+    });
+    // Unset task complexity falls back to default worker model
+    assert.deepEqual(resolveWorkerModelForTask(cfg, {}), {
+      model: "anthropic/claude-sonnet-4",
+      thinking: "medium",
+    });
+    // No roleModels at all
+    assert.deepEqual(
+      resolveWorkerModelForTask(
+        { complexityModels: { low: { model: "haiku", thinking: "low" } } },
+        { complexity: "low" },
+      ),
+      { model: "haiku", thinking: "low" },
+    );
+    assert.equal(
+      resolveWorkerModelForTask(
+        { complexityModels: { low: { model: "haiku" } } },
+        { complexity: "high" },
+      ),
+      undefined,
+    );
+  });
+
+  it("parses, merges, persists, and formats verifierPolicy, finalAdversarialReview, and complexityModels cleanly", () => {
+    const tmp = makeTempDir();
+    const homeDir = path.join(tmp, "home");
+    const repoRoot = path.join(tmp, "repo");
+    fs.mkdirSync(repoRoot, { recursive: true });
+    const opts = { homeDir, env: {} };
+
+    // Shorthand string AND object forms in JSON files
+    const gPath = resolveGlobalConfigPath(opts);
+    fs.mkdirSync(path.dirname(gPath), { recursive: true });
+    fs.writeFileSync(
+      gPath,
+      JSON.stringify({
+        verifierPolicy: "always",
+        complexityModels: {
+          low: "anthropic/claude-haiku-4:low",
+          high: { model: "anthropic/claude-opus-4", thinking: "high" },
+        },
+      }),
+      "utf8",
+    );
+
+    const pPath = resolveProjectConfigPath(repoRoot);
+    fs.mkdirSync(path.dirname(pPath), { recursive: true });
+    fs.writeFileSync(
+      pPath,
+      JSON.stringify({
+        finalAdversarialReview: false,
+        complexityModels: {
+          high: { thinking: "xhigh" },
+          medium: "openai/gpt-5:medium",
+        },
+      }),
+      "utf8",
+    );
+
+    const eff = loadEffectiveConfig(repoRoot, opts);
+    assert.equal(eff.config.verifierPolicy, "always");
+    assert.equal(eff.config.requireFreshVerifier, true);
+    assert.equal(eff.config.finalAdversarialReview, false);
+    assert.equal(eff.sources.verifierPolicy, "global");
+    assert.equal(eff.sources.requireFreshVerifier, "global");
+    assert.equal(eff.sources.finalAdversarialReview, "project");
+    assert.equal(eff.sources.complexityModels, "project");
+    assert.deepEqual(eff.config.complexityModels, {
+      low: { model: "anthropic/claude-haiku-4", thinking: "low" },
+      medium: { model: "openai/gpt-5", thinking: "medium" },
+      high: { model: "anthropic/claude-opus-4", thinking: "xhigh" },
+    });
+
+    // formatEffectiveConfig (/troop configure show) renders all 3 cleanly with no [object Object]
+    const shown = formatEffectiveConfig(eff);
+    assert.equal(shown.includes("[object Object]"), false);
+    assert.match(shown, /verifierPolicy: always \[global\]/);
+    assert.match(shown, /finalAdversarialReview: false \[project\]/);
+    assert.match(
+      shown,
+      /complexityModels: low=anthropic\/claude-haiku-4:low, medium=openai\/gpt-5:medium, high=anthropic\/claude-opus-4:xhigh \[project\]/,
+    );
+
+    // Project requireFreshVerifier=false overrides global verifierPolicy="always"
+    saveProjectConfig(repoRoot, { requireFreshVerifier: false });
+    const projOff = loadEffectiveConfig(repoRoot, opts);
+    assert.equal(projOff.config.verifierPolicy, "off");
+    assert.equal(projOff.config.requireFreshVerifier, false);
+    assert.equal(projOff.config.finalAdversarialReview, false);
+    assert.equal(projOff.sources.verifierPolicy, "project");
+    assert.equal(projOff.sources.requireFreshVerifier, "project");
+    assert.equal(projOff.sources.finalAdversarialReview, "project");
+
+    // Round-trip saveGlobalConfig serializes inline ":thinking" cleanly
+    saveGlobalConfig(
+      {
+        verifierPolicy: "adaptive",
+        finalAdversarialReview: true,
+        complexityModels: {
+          low: { model: "anthropic/claude-haiku-4", thinking: "low" },
+          high: { thinking: "xhigh" },
+        },
+      },
+      opts,
+    );
+    const rawSaved = JSON.parse(fs.readFileSync(gPath, "utf8"));
+    assert.deepEqual(rawSaved.complexityModels, {
+      low: { model: "anthropic/claude-haiku-4:low" },
+      high: { thinking: "xhigh" },
+    });
+    assert.deepEqual(loadGlobalConfig(opts).complexityModels, {
+      low: { model: "anthropic/claude-haiku-4", thinking: "low" },
+      high: { thinking: "xhigh" },
+    });
   });
 });
