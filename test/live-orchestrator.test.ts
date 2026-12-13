@@ -2393,4 +2393,240 @@ describe("Live Pi Orchestrator UX & Controller-Level Completion", () => {
     assert.equal(ctxBounded.stackedOnUnappliedBranch, "troop/result-x");
     assert.ok((ctxBounded.previousContractsExcerpt?.length ?? 0) <= 4000);
   });
+
+  it("integrates end-to-end with real TroopController: fallback_branch Wave 1 -> stacked Wave 2 with followupContext -> apply with unrelated untracked file -> undo -> stop restores tools", async () => {
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "pi-troop-e2e-stack-"));
+    try {
+      const gitEnv = {
+        ...buildCleanGitEnv(),
+        GIT_AUTHOR_NAME: "Test",
+        GIT_AUTHOR_EMAIL: "test@example.com",
+        GIT_COMMITTER_NAME: "Test",
+        GIT_COMMITTER_EMAIL: "test@example.com",
+      };
+      const git = (...args: string[]) =>
+        execFileSync("git", args, {
+          cwd: tmpRepo,
+          env: gitEnv,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        }).trim();
+
+      git("init", "-b", "main");
+      fs.writeFileSync(path.join(tmpRepo, "README.md"), "# Demo\n", "utf8");
+      git("add", ".");
+      git("commit", "-m", "initial commit");
+      const initialHead = git("rev-parse", "HEAD");
+
+      // Tracked dirty edit forces Wave 1 auto-apply onto a non-destructive fallback branch
+      fs.writeFileSync(path.join(tmpRepo, "README.md"), "# Demo (dirty)\n", "utf8");
+
+      const fakeRunner = new FakeRunnerAdapter();
+      const wave1Draft: ScoutDraft = {
+        swarmRecommendation: { recommended: true, rationale: "Wave 1" },
+        contractsMarkdown: "# Wave 1 Contract\nExport wave1(): string",
+        tasks: [
+          {
+            id: "t1",
+            title: "Add wave1 helper",
+            description: "Create src/wave1.ts",
+            dependsOn: [],
+            ownedPaths: ["src/wave1.ts"],
+            acceptanceCriteria: ["Exports wave1"],
+            skipPerMergeVerify: true,
+            skipVerifier: true,
+          },
+        ],
+        suggestedPerMergeVerifyCommands: [],
+        suggestedFinalVerifyCommands: [],
+        assumptions: [],
+        risks: [],
+      };
+      const wave2Draft: ScoutDraft = {
+        swarmRecommendation: { recommended: true, rationale: "Wave 2 follow-up" },
+        contractsMarkdown: "# Wave 2 Contract\nExport wave2(): string using wave1",
+        tasks: [
+          {
+            id: "t1",
+            title: "Add wave2 helper",
+            description: "Create src/wave2.ts using src/wave1.ts",
+            dependsOn: [],
+            ownedPaths: ["src/wave2.ts"],
+            acceptanceCriteria: ["Exports wave2"],
+            skipPerMergeVerify: true,
+            skipVerifier: true,
+          },
+        ],
+        suggestedPerMergeVerifyCommands: [],
+        suggestedFinalVerifyCommands: [],
+        assumptions: [],
+        risks: [],
+      };
+
+      let wave2ScoutPrompt = "";
+      let wave2WorkerSawWave1 = false;
+
+      // Wave 1 scout & worker
+      fakeRunner.enqueueScript(
+        { kind: "complete", structuredOutput: wave1Draft },
+        "troop-scout",
+      );
+      fakeRunner.enqueueScript(
+        {
+          kind: "custom",
+          run: async (req, handle) => {
+            handle.emitStarted();
+            fs.mkdirSync(path.join(req.cwd, "src"), { recursive: true });
+            fs.writeFileSync(
+              path.join(req.cwd, "src/wave1.ts"),
+              'export const wave1 = () => "w1";\n',
+              "utf8",
+            );
+            handle.complete({ output: "Implemented src/wave1.ts" });
+          },
+        },
+        "troop-worker",
+      );
+
+      // Wave 2 scout & worker
+      fakeRunner.enqueueScript(
+        {
+          kind: "custom",
+          run: async (req, handle) => {
+            handle.emitStarted();
+            wave2ScoutPrompt = req.task;
+            handle.complete({
+              output: "Scouted wave 2",
+              structuredOutput: wave2Draft,
+            });
+          },
+        },
+        "troop-scout",
+      );
+      fakeRunner.enqueueScript(
+        {
+          kind: "custom",
+          run: async (req, handle) => {
+            handle.emitStarted();
+            wave2WorkerSawWave1 = fs.existsSync(
+              path.join(req.cwd, "src/wave1.ts"),
+            );
+            fs.mkdirSync(path.join(req.cwd, "src"), { recursive: true });
+            fs.writeFileSync(
+              path.join(req.cwd, "src/wave2.ts"),
+              'import { wave1 } from "./wave1.ts";\nexport const wave2 = () => `${wave1()}+w2`;\n',
+              "utf8",
+            );
+            handle.complete({ output: "Implemented src/wave2.ts" });
+          },
+        },
+        "troop-worker",
+      );
+
+      const initialTools = [
+        "read",
+        "bash",
+        "edit",
+        "write",
+        "grep",
+        "troop_inspect",
+        "troop_steer",
+        "troop_control",
+      ];
+      const rich = makeRichFakePi({ initialActiveTools: initialTools });
+      const controllers: TroopController[] = [];
+
+      createPiTroopExtension({
+        resolveRepoRoot: () => tmpRepo,
+        registerRoles: () => ({ ok: true, dispose() {} }),
+        createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+        createRunner: () => fakeRunner,
+        startScout: async (goal, opts) => {
+          const res = await TroopController.startScout(goal, {
+            ...opts,
+            config: {
+              ...(opts.config ?? {}),
+              workerExecutionMode: "delegation",
+              requireFreshVerifier: false,
+            },
+          });
+          controllers.push(res.controller);
+          return {
+            controller: res.controller as unknown as TroopControllerLike,
+            draft: res.draft,
+          };
+        },
+        openActive: async () => null,
+        openLatestRun: async () => null,
+      })(rich.pi);
+
+      const ui = makeFakeCtx({ hasUI: true, cwd: tmpRepo });
+      await rich.commands.get("troop")!.handler('"Build Wave 1"', ui.ctx);
+      assert.equal(controllers.length, 1);
+      await controllers[0].waitUntilSettled();
+      const deadline1 = Date.now() + 3000;
+      while (Date.now() < deadline1 && rich.sentMessages.length < 1) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      // Wave 1 landed on fallback branch because README.md had tracked dirty edits; tools remain locked
+      assert.equal(fs.existsSync(path.join(tmpRepo, "src/wave1.ts")), false);
+      assert.match(rich.sentMessages[0].message.content, /SAVED ON REVIEW BRANCH/);
+      assert.equal(rich.getActiveTools().includes("edit"), false);
+      assert.equal(rich.getActiveTools().includes("bash"), false);
+
+      // Revert tracked dirty edit and create an unrelated untracked file
+      git("checkout", "--", "README.md");
+      const untrackedPath = path.join(tmpRepo, "local.properties");
+      fs.writeFileSync(untrackedPath, "sdk.dir=/tmp/sdk\n", "utf8");
+
+      // Launch Wave 2 via troop_steer(followup) -> stacks on Wave 1's fallback branch
+      const fupRes = await rich.tools
+        .get("troop_steer")!
+        .execute(
+          "e2e-fup",
+          { action: "followup", message: "Build Wave 2 on top of Wave 1" },
+          undefined,
+          undefined,
+          ui.ctx as any,
+        );
+      assert.match(
+        (fupRes.content[0] as any).text,
+        /Stacked on top of unapplied branch `troop\/result-/,
+      );
+      assert.equal(controllers.length, 2);
+      await controllers[1].waitUntilSettled();
+      const deadline2 = Date.now() + 3000;
+      while (Date.now() < deadline2 && rich.sentMessages.length < 2) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      // Verify Wave 2 scout received prior wave context and Wave 2 worker saw Wave 1's file!
+      assert.match(wave2ScoutPrompt, /\[PRIOR WAVE CONTEXT\]/);
+      assert.match(wave2ScoutPrompt, /Wave 1 Contract/);
+      assert.equal(wave2WorkerSawWave1, true);
+
+      // Both Wave 1 + Wave 2 auto-applied cleanly onto main despite unrelated untracked file!
+      assert.equal(fs.existsSync(path.join(tmpRepo, "src/wave1.ts")), true);
+      assert.equal(fs.existsSync(path.join(tmpRepo, "src/wave2.ts")), true);
+      assert.equal(fs.readFileSync(untrackedPath, "utf8"), "sdk.dir=/tmp/sdk\n");
+
+      // /troop undo reverts cleanly back to initialHead while preserving unrelated untracked file!
+      await rich.commands.get("troop")!.handler("undo", ui.ctx);
+      assert.equal(git("rev-parse", "HEAD"), initialHead);
+      assert.equal(fs.existsSync(path.join(tmpRepo, "src/wave1.ts")), false);
+      assert.equal(fs.existsSync(path.join(tmpRepo, "src/wave2.ts")), false);
+      assert.equal(fs.readFileSync(untrackedPath, "utf8"), "sdk.dir=/tmp/sdk\n");
+
+      // /troop stop exits Troop mode and restores exact original tools
+      await rich.commands.get("troop")!.handler("stop", ui.ctx);
+      assert.deepEqual(rich.getActiveTools(), initialTools);
+
+      for (const c of controllers) {
+        await c.shutdown();
+      }
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
 });

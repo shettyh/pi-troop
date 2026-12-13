@@ -26,6 +26,7 @@ import type {
   TaskInspection,
   TaskNode,
   TroopEvent,
+  TroopFollowupContext,
 } from "../types.ts";
 import type { UserConfigOptions } from "../user-config.ts";
 import type {
@@ -103,25 +104,7 @@ export interface TroopCompletionSummaryLike {
   appliedHeadSha?: string;
 }
 
-export interface TroopFollowupContextLike {
-  previousRunId: string;
-  previousGoal: string;
-  previousContractsExcerpt?: string;
-  previousDiffStat?: string;
-  previousBlackboardHighlights?: Array<{
-    authorTaskId?: string;
-    category?: string;
-    title?: string;
-    body?: string;
-  }>;
-  previousTaskSummaries?: Array<{
-    id: string;
-    title: string;
-    status: string;
-    summary?: string;
-  }>;
-  stackedOnUnappliedBranch?: string;
-}
+export type TroopFollowupContextLike = TroopFollowupContext;
 
 export interface TroopLandingState {
   runId: string;
