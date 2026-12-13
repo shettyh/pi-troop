@@ -2023,7 +2023,7 @@ describe("Live Pi Orchestrator UX & Controller-Level Completion", () => {
     })(crPi.pi);
     const crCtx = makeFakeCtx({
       hasUI: true,
-      selects: ["Run single-agent instead (abort swarm)"],
+      selects: ["Run single-agent instead (Recommended)"],
     });
     await crPi.commands.get("troop")!.handler('"Small fix" --plan', crCtx.ctx);
     assert.deepEqual(crPi.getActiveTools(), initialTools);

@@ -777,19 +777,28 @@ describe("Extension wiring: chat handoff, single-agent fast-path, --force-swarm,
     assert.equal(rich.sentMessages.length, 1, "No extra single-agent wakeup");
 
     // 3. Headless (`!hasUI`) collapses multi-task draft to 1 task and NEVER calls sendMessage
-    currentMock = makeMockController(
+    const headlessRich = makeRichFakePi();
+    let headlessMock = makeMockController(
       makeSnapshot({ run: makeRun({ status: "contract_review" }) }),
     );
+    createPiTroopExtension({
+      ...deps,
+      startScout: async (_goal, opts) => {
+        seenSessionContexts.push(opts.sessionContext);
+        return { controller: headlessMock.ctrl, draft: makeNotRecommendedDraft() };
+      },
+    })(headlessRich.pi);
+    const headlessTroopCmd = headlessRich.commands.get("troop")!;
     const headlessUi = makeFakeCtx({ hasUI: false });
-    await troopCmd.handler('"Update token expiry"', headlessUi.ctx);
-    const freezeCall = currentMock.calls.find(
+    await headlessTroopCmd.handler('"Update token expiry"', headlessUi.ctx);
+    const freezeCall = headlessMock.calls.find(
       (c) => c.method === "approveAndFreeze",
     );
     assert.ok(freezeCall);
     const frozenDraft = freezeCall.args[0] as ScoutDraft;
     assert.equal(frozenDraft.tasks.length, 1);
     assert.equal(frozenDraft.tasks[0]!.id, "auth-token");
-    assert.equal(rich.sentMessages.length, 1, "Headless must never triggerTurn");
+    assert.equal(headlessRich.sentMessages.length, 0, "Headless must never triggerTurn");
     assert.ok(
       headlessUi.notifications.some((n) =>
         /Collapsed 2 tasks into 1 scoped task/.test(n.message),
@@ -797,16 +806,20 @@ describe("Extension wiring: chat handoff, single-agent fast-path, --force-swarm,
     );
 
     // 4. Headless `--force-swarm` keeps all tasks uncollapsed
-    currentMock = makeMockController(
+    headlessMock = makeMockController(
       makeSnapshot({ run: makeRun({ status: "contract_review" }) }),
     );
     const headlessForceUi = makeFakeCtx({ hasUI: false });
-    await troopCmd.handler('"Update token expiry" --force-swarm', headlessForceUi.ctx);
-    const forcedFreeze = currentMock.calls.find(
+    await headlessTroopCmd.handler(
+      '"Update token expiry" --force-swarm',
+      headlessForceUi.ctx,
+    );
+    const forcedFreeze = headlessMock.calls.find(
       (c) => c.method === "approveAndFreeze",
     );
     assert.ok(forcedFreeze);
     assert.equal((forcedFreeze.args[0] as ScoutDraft).tasks.length, 2);
+    assert.equal(headlessRich.sentMessages.length, 0, "Headless --force-swarm must never triggerTurn");
   });
 
   it("resolves short task prefixes & title keywords in /troop status/diff and orchestrator tools, and passes context on followup", async () => {
