@@ -1,0 +1,932 @@
+export type VerifierPolicy = "off" | "adaptive" | "always";
+
+export type TaskComplexity = "low" | "medium" | "high";
+
+export type TaskRisk = "low" | "medium" | "high";
+
+export type ReviewLens =
+  | "security"
+  | "contracts"
+  | "test_gaps"
+  | "concurrency"
+  | "correctness";
+
+export interface DiffReviewMetrics {
+  changedFiles: string[];
+  addedLines: number;
+  deletedLines: number;
+  totalChangedLines: number;
+  hasProdChanges: boolean;
+  hasTestChanges: boolean;
+}
+
+export interface SelectReviewLensesInput {
+  changedFiles: readonly string[];
+  diffText: string;
+  ownedPaths?: readonly string[];
+  taskRisk?: TaskRisk;
+  taskComplexity?: TaskComplexity;
+  contractsMarkdown?: string;
+  acceptanceCriteria?: readonly string[];
+  hasProdChanges?: boolean;
+  hasTestChanges?: boolean;
+  isFinalReview?: boolean;
+}
+
+export interface PerTaskReviewGateInput {
+  policy: VerifierPolicy;
+  taskSkipVerifier?: boolean;
+  taskSkipPerMergeVerify?: boolean;
+  taskRisk?: TaskRisk;
+  taskComplexity?: TaskComplexity;
+  taskOwnedPaths: readonly string[];
+  taskAcceptanceCriteria?: readonly string[];
+  perMergeVerifyCommandsRan: number;
+  priorFailedAttemptCount: number;
+  steeringNotesCount: number;
+  contractVersion: number;
+  pendingProposalsCount: number;
+  diffText: string;
+  contractsMarkdown?: string;
+}
+
+export interface PerTaskReviewGateDecision {
+  shouldReview: boolean;
+  reasons: string[];
+  lenses: ReviewLens[];
+  metrics: DiffReviewMetrics;
+}
+
+interface ParsedDiffFileSection {
+  path: string;
+  addedLines: number;
+  deletedLines: number;
+  changedContentLines: string[];
+}
+
+interface ParsedDiffDetails {
+  sections: ParsedDiffFileSection[];
+  orphanAddedLines: number;
+  orphanDeletedLines: number;
+  orphanChangedContentLines: string[];
+}
+
+const MAX_REVIEW_LENSES = 3;
+const TEST_GAP_MIN_CHANGED_LINES = 25;
+const NO_VERIFY_MIN_CHANGED_LINES = 20;
+const LARGE_DIFF_TOTAL_LINES = 120;
+const LARGE_DIFF_FILE_COUNT = 4;
+const LARGE_DIFF_DELETED_LINES = 60;
+const PROD_WITHOUT_TESTS_MIN_LINES = 30;
+
+const LENS_PRIORITY: readonly ReviewLens[] = [
+  "security",
+  "concurrency",
+  "contracts",
+  "test_gaps",
+  "correctness",
+];
+
+const GENERIC_CONTRACT_BASENAMES = new Set([
+  "index.ts",
+  "index.tsx",
+  "index.js",
+  "index.mjs",
+  "index.cjs",
+  "main.ts",
+  "main.js",
+  "mod.ts",
+  "mod.rs",
+  "lib.rs",
+  "init.py",
+  "__init__.py",
+  "readme.md",
+  "package.json",
+]);
+
+const DOCS_DIR_RE = /(?:^|\/)docs\//i;
+const DOCS_EXT_RE = /\.(?:md|mdx|txt)$/i;
+const LICENSE_BASENAME_RE = /^license(?:[._-].*)?$/i;
+
+const TEST_DIR_RE = /(?:^|\/)(?:test|tests|__tests__)\//i;
+const TEST_FILENAME_RE = /(?:\.(?:test|spec)\.[^/]+|_test\.[^/]+)$/i;
+
+const SENSITIVE_PATH_RE =
+  /(?:^|[/_.-])(?:auth|authn|authz|oauth|security|secret|secrets|crypto|cipher|sql|sqlite|migration|migrations|ipc|socket|sockets|exec|shell|spawn|lock|locks|mutex|queue|merge|pipeline|recovery|config|trust|permission|permissions|sandbox|protected)(?:[/_.-]|$)|\.sql$/i;
+
+const SECURITY_PATH_RE =
+  /(?:^|[/_.-])(?:auth|authn|authz|oauth|token|secret|secrets|crypto|cipher|password|passwd|jwt|cookie|cookies|sql|sqlite|migration|migrations|exec|spawn|shell|trust|permission|permissions|protected|sandbox|symlink|ipc|socket|sockets|security)(?:[/_.-]|$)|\.sql$/i;
+
+const SECURITY_CONTENT_RE =
+  /\b(?:auth|authn|authz|oauth|token|secret|secrets|crypto|cipher|hmac|password|passwd|credential|credentials|jwt|cookie|cookies|sql|child_process|execSync|execFile|execFileSync|spawn|spawnSync|shell|trust|trusted|permission|permissions|protected|protectedPaths|sandbox|symlink|lstat|realpath|realpathSync|readlink|ipc|socket|createServer)\b|path[\s_-]*traversal|\/bin\/(?:ba|z)?sh\b|(?<![.\w])exec\s*\(|\beval\s*\)?\s*\(|shell\s*:\s*true/i;
+
+const SECURITY_CONTENT_CASE_SENSITIVE_RE =
+  /\bnew\s+Function\s*\(|(?<![.\w])Function\s*\(/;
+
+const CONTRACTS_PATH_RE =
+  /(?:^|[/_.-])(?:types|schema|schemas|protocol|protocols|contract|contracts|api|public-api|interfaces)(?:[/_.-]|$)/i;
+
+const CONTRACTS_EXPORT_RE =
+  /^\s*export\s+(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:interface|type|function)\b/;
+
+const CONTRACT_SURFACE_EXPORT_RE =
+  /^\s*export\s+(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:interface|type|class|function|const)\b/;
+
+const CONCURRENCY_PATH_RE =
+  /(?:^|[/_.-])(?:lock|locks|mutex|queue|cas|worktree|worker|workers|atomic|transaction|transactions|abort|signal|scheduler|scheduling|parallel|concurrency|merge|pipeline)(?:[/_.-]|$)/i;
+
+const CONCURRENCY_CONTENT_RE =
+  /\b(?:lock|withLock|mutex|semaphore|rwlock|queue|queued|cas|compareAndSwap|compare_and_swap|worktree|worker|workers|race|atomic|atomics|transaction|beginImmediate|AbortController|AbortSignal|abort|aborted|signal|wal|journal_mode|busy_timeout|parallel|concurrency|maxConcurrency|scheduler|scheduling)\b|Promise\.(?:all|race|allSettled)\b|BEGIN\s+IMMEDIATE\b/i;
+
+const EDGE_CASE_CRITERIA_RE =
+  /\b(?:edge[\s-]*cases?|error[\s-]*handling|errors?|failures?|fail(?:s|ed|ing)?|invalid|reject(?:s|ed|ion)?|retr(?:y|ies|ying)|timeouts?|boundar(?:y|ies)|fallback|recover(?:y|ing)?|empty|null|undefined|corrupt(?:ed|ion)?|malformed)\b/i;
+
+const DIFF_METADATA_PREFIXES = [
+  "index ",
+  "old mode ",
+  "new mode ",
+  "new file mode ",
+  "deleted file mode ",
+  "similarity index ",
+  "dissimilarity index ",
+  "rename from ",
+  "rename to ",
+  "copy from ",
+  "copy to ",
+];
+
+function normalizePath(rawPath: string): string {
+  return rawPath
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^\.\//, "")
+    .replace(/\/+/g, "/");
+}
+
+function unquoteGitPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    const inner = trimmed.slice(1, -1);
+    const bytes: number[] = [];
+    for (let i = 0; i < inner.length; i++) {
+      const ch = inner[i];
+      if (ch === "\\" && i + 1 < inner.length) {
+        const next = inner[i + 1];
+        if (next >= "0" && next <= "7") {
+          const oct = inner.slice(i + 1, i + 4);
+          if (/^[0-7]{3}$/.test(oct)) {
+            bytes.push(Number.parseInt(oct, 8));
+            i += 3;
+            continue;
+          }
+        }
+        const escaped =
+          next === "n"
+            ? 0x0a
+            : next === "r"
+              ? 0x0d
+              : next === "t"
+                ? 0x09
+                : next === "\\"
+                  ? 0x5c
+                  : next === '"'
+                    ? 0x22
+                    : next.charCodeAt(0);
+        bytes.push(escaped);
+        i++;
+      } else {
+        const encoded = Buffer.from(ch, "utf8");
+        for (const b of encoded) {
+          bytes.push(b);
+        }
+      }
+    }
+    return Buffer.from(bytes).toString("utf8");
+  }
+  return trimmed;
+}
+
+function cleanDiffHeaderPath(
+  rawHeaderValue: string,
+  expectedPrefix: "a" | "b",
+): string | undefined {
+  // Strip optional GNU diff timestamp suffix separated by tab
+  const withoutTab = rawHeaderValue.split("\t")[0] ?? "";
+  const unquoted = unquoteGitPath(withoutTab);
+  if (!unquoted) return undefined;
+  if (unquoted === "/dev/null") return "/dev/null";
+  const prefix = `${expectedPrefix}/`;
+  const stripped = unquoted.startsWith(prefix)
+    ? unquoted.slice(prefix.length)
+    : unquoted;
+  const normalized = normalizePath(stripped);
+  return normalized.length > 0 ? normalized : undefined;
+}
+
+function parseDiffGitHeader(line: string): {
+  aPath?: string;
+  bPath?: string;
+} {
+  const rest = line.slice("diff --git ".length).trim();
+  if (!rest) return {};
+
+  // Parse first token (quoted or unquoted)
+  if (rest.startsWith('"')) {
+    let endQuote = -1;
+    for (let i = 1; i < rest.length; i++) {
+      if (rest[i] === "\\" && i + 1 < rest.length) {
+        i++;
+        continue;
+      }
+      if (rest[i] === '"') {
+        endQuote = i;
+        break;
+      }
+    }
+    if (endQuote !== -1) {
+      const left = rest.slice(0, endQuote + 1);
+      const right = rest.slice(endQuote + 1).trim();
+      return {
+        aPath: cleanDiffHeaderPath(left, "a"),
+        bPath: cleanDiffHeaderPath(right, "b"),
+      };
+    }
+  }
+
+  // Handle unquoted left + quoted right: a/foo "b/bar baz"
+  const quotedRightIdx = rest.indexOf(' "b/');
+  if (quotedRightIdx !== -1) {
+    return {
+      aPath: cleanDiffHeaderPath(rest.slice(0, quotedRightIdx), "a"),
+      bPath: cleanDiffHeaderPath(rest.slice(quotedRightIdx + 1), "b"),
+    };
+  }
+
+  // Handle unquoted a/... b/... (including paths containing spaces)
+  let splitIdx = -1;
+  let searchFrom = 0;
+  while (searchFrom < rest.length) {
+    const idx = rest.indexOf(" b/", searchFrom);
+    if (idx === -1) break;
+    const leftCandidate = cleanDiffHeaderPath(rest.slice(0, idx), "a");
+    const rightCandidate = cleanDiffHeaderPath(rest.slice(idx + 1), "b");
+    if (leftCandidate && rightCandidate && leftCandidate === rightCandidate) {
+      return { aPath: leftCandidate, bPath: rightCandidate };
+    }
+    splitIdx = idx;
+    searchFrom = idx + 1;
+  }
+
+  if (splitIdx !== -1) {
+    return {
+      aPath: cleanDiffHeaderPath(rest.slice(0, splitIdx), "a"),
+      bPath: cleanDiffHeaderPath(rest.slice(splitIdx + 1), "b"),
+    };
+  }
+
+  return {};
+}
+
+function parseBinaryFilesLine(line: string): {
+  aPath?: string;
+  bPath?: string;
+} {
+  const match = /^Binary files (.+) and (.+) differ$/.exec(line);
+  if (!match) return {};
+  return {
+    aPath: cleanDiffHeaderPath(match[1], "a"),
+    bPath: cleanDiffHeaderPath(match[2], "b"),
+  };
+}
+
+function isLikelyUnifiedFileHeaderPair(
+  currentLine: string,
+  nextLine: string | undefined,
+): boolean {
+  if (!nextLine) return false;
+  if (!currentLine.startsWith("--- ") || !nextLine.startsWith("+++ ")) {
+    return false;
+  }
+  const oldVal = currentLine.slice(4).trim();
+  const newVal = nextLine.slice(4).trim();
+  const oldLooksLikePath =
+    oldVal === "/dev/null" ||
+    oldVal.startsWith("a/") ||
+    oldVal.startsWith('"a/');
+  const newLooksLikePath =
+    newVal === "/dev/null" ||
+    newVal.startsWith("b/") ||
+    newVal.startsWith('"b/');
+  return oldLooksLikePath && newLooksLikePath;
+}
+
+function parseDiffDetails(diffText: string): ParsedDiffDetails {
+  const normalizedText = diffText.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  if (normalizedText.trim().length === 0) {
+    return {
+      sections: [],
+      orphanAddedLines: 0,
+      orphanDeletedLines: 0,
+      orphanChangedContentLines: [],
+    };
+  }
+
+  const lines = normalizedText.split("\n");
+  const sectionMap = new Map<string, ParsedDiffFileSection>();
+  const sections: ParsedDiffFileSection[] = [];
+
+  interface MutableSection {
+    aPath?: string;
+    bPath?: string;
+    renameTo?: string;
+    addedLines: number;
+    deletedLines: number;
+    changedContentLines: string[];
+    inHunk: boolean;
+    inBinaryPatch: boolean;
+    sawMinusHeader: boolean;
+    sawPlusHeader: boolean;
+  }
+
+  let current: MutableSection | null = null;
+  let orphanAddedLines = 0;
+  let orphanDeletedLines = 0;
+  const orphanChangedContentLines: string[] = [];
+
+  const createEmptySection = (): MutableSection => ({
+    addedLines: 0,
+    deletedLines: 0,
+    changedContentLines: [],
+    inHunk: false,
+    inBinaryPatch: false,
+    sawMinusHeader: false,
+    sawPlusHeader: false,
+  });
+
+  const flushCurrent = (): void => {
+    if (!current) return;
+    const resolvedPath =
+      current.renameTo && current.renameTo !== "/dev/null"
+        ? current.renameTo
+        : current.bPath && current.bPath !== "/dev/null"
+          ? current.bPath
+          : current.aPath && current.aPath !== "/dev/null"
+            ? current.aPath
+            : undefined;
+
+    if (resolvedPath) {
+      const existing = sectionMap.get(resolvedPath);
+      if (existing) {
+        existing.addedLines += current.addedLines;
+        existing.deletedLines += current.deletedLines;
+        existing.changedContentLines.push(...current.changedContentLines);
+      } else {
+        const entry: ParsedDiffFileSection = {
+          path: resolvedPath,
+          addedLines: current.addedLines,
+          deletedLines: current.deletedLines,
+          changedContentLines: [...current.changedContentLines],
+        };
+        sectionMap.set(resolvedPath, entry);
+        sections.push(entry);
+      }
+    } else {
+      orphanAddedLines += current.addedLines;
+      orphanDeletedLines += current.deletedLines;
+      orphanChangedContentLines.push(...current.changedContentLines);
+    }
+    current = null;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+
+    if (line.startsWith("diff --git ")) {
+      flushCurrent();
+      current = createEmptySection();
+      const parsed = parseDiffGitHeader(line);
+      current.aPath = parsed.aPath;
+      current.bPath = parsed.bPath;
+      continue;
+    }
+
+    if (line === "GIT binary patch") {
+      if (!current) current = createEmptySection();
+      current.inHunk = false;
+      current.inBinaryPatch = true;
+      continue;
+    }
+
+    if (line.startsWith("Binary files ") && line.endsWith(" differ")) {
+      if (!current) current = createEmptySection();
+      current.inHunk = false;
+      current.inBinaryPatch = true;
+      const parsed = parseBinaryFilesLine(line);
+      if (parsed.aPath) current.aPath = parsed.aPath;
+      if (parsed.bPath) current.bPath = parsed.bPath;
+      continue;
+    }
+
+    if (current?.inBinaryPatch) {
+      continue;
+    }
+
+    if (line.startsWith("@@ ")) {
+      if (!current) current = createEmptySection();
+      current.inHunk = true;
+      continue;
+    }
+
+    if (line === "\\ No newline at end of file") {
+      continue;
+    }
+
+    // Detect a new non-git unified diff file header pair even after a previous hunk
+    if (
+      current?.inHunk &&
+      isLikelyUnifiedFileHeaderPair(line, lines[i + 1])
+    ) {
+      flushCurrent();
+      current = createEmptySection();
+      current.aPath = cleanDiffHeaderPath(line.slice(4), "a");
+      current.sawMinusHeader = true;
+      continue;
+    }
+
+    if (!current || !current.inHunk) {
+      if (line.startsWith("rename from ")) {
+        if (!current) current = createEmptySection();
+        const raw = normalizePath(unquoteGitPath(line.slice("rename from ".length)));
+        if (raw) current.aPath = raw;
+        continue;
+      }
+      if (line.startsWith("rename to ")) {
+        if (!current) current = createEmptySection();
+        const raw = normalizePath(unquoteGitPath(line.slice("rename to ".length)));
+        if (raw) current.renameTo = raw;
+        continue;
+      }
+      if (line.startsWith("copy to ")) {
+        if (!current) current = createEmptySection();
+        const raw = normalizePath(unquoteGitPath(line.slice("copy to ".length)));
+        if (raw) current.renameTo = raw;
+        continue;
+      }
+      if (line.startsWith("--- ")) {
+        if (
+          current &&
+          (current.sawMinusHeader ||
+            current.sawPlusHeader ||
+            current.addedLines > 0 ||
+            current.deletedLines > 0)
+        ) {
+          flushCurrent();
+        }
+        if (!current) current = createEmptySection();
+        current.aPath = cleanDiffHeaderPath(line.slice(4), "a");
+        current.sawMinusHeader = true;
+        continue;
+      }
+      if (line.startsWith("+++ ")) {
+        if (!current) current = createEmptySection();
+        current.bPath = cleanDiffHeaderPath(line.slice(4), "b");
+        current.sawPlusHeader = true;
+        continue;
+      }
+      if (DIFF_METADATA_PREFIXES.some((prefix) => line.startsWith(prefix))) {
+        continue;
+      }
+    }
+
+    if (line.startsWith("+")) {
+      if (!current && line.startsWith("+++ ")) {
+        continue;
+      }
+      if (current) {
+        current.addedLines += 1;
+        current.changedContentLines.push(line.slice(1));
+      } else {
+        orphanAddedLines += 1;
+        orphanChangedContentLines.push(line.slice(1));
+      }
+      continue;
+    }
+
+    if (line.startsWith("-")) {
+      if (!current && line.startsWith("--- ")) {
+        continue;
+      }
+      if (current) {
+        current.deletedLines += 1;
+        current.changedContentLines.push(line.slice(1));
+      } else {
+        orphanDeletedLines += 1;
+        orphanChangedContentLines.push(line.slice(1));
+      }
+    }
+  }
+
+  flushCurrent();
+
+  return {
+    sections,
+    orphanAddedLines,
+    orphanDeletedLines,
+    orphanChangedContentLines,
+  };
+}
+
+export function isDocsOnlyPath(filePath: string): boolean {
+  const normalized = normalizePath(filePath);
+  if (!normalized) return false;
+  if (DOCS_DIR_RE.test(normalized)) return true;
+  if (DOCS_EXT_RE.test(normalized)) return true;
+  const basename = normalized.slice(normalized.lastIndexOf("/") + 1);
+  return LICENSE_BASENAME_RE.test(basename);
+}
+
+export function isTestFilePath(filePath: string): boolean {
+  const normalized = normalizePath(filePath);
+  if (!normalized) return false;
+  if (isDocsOnlyPath(normalized)) return false;
+  if (TEST_DIR_RE.test(normalized)) return true;
+  const basename = normalized.slice(normalized.lastIndexOf("/") + 1);
+  return TEST_FILENAME_RE.test(basename);
+}
+
+export function isProdFilePath(filePath: string): boolean {
+  const normalized = normalizePath(filePath);
+  if (!normalized) return false;
+  return !isDocsOnlyPath(normalized) && !isTestFilePath(normalized);
+}
+
+export function isSensitivePath(filePath: string): boolean {
+  const normalized = normalizePath(filePath);
+  if (!normalized || isDocsOnlyPath(normalized)) return false;
+  // Strip trailing glob syntax for ownedPaths patterns (e.g., "src/auth/**" -> "src/auth")
+  const cleaned = normalized.replace(/\/?\*\*?$/, "");
+  return SENSITIVE_PATH_RE.test(cleaned);
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isFileReferencedInContracts(
+  filePath: string,
+  contractsMarkdown: string | undefined,
+): boolean {
+  if (!contractsMarkdown || contractsMarkdown.trim().length === 0) {
+    return false;
+  }
+  const normalized = normalizePath(filePath);
+  if (!normalized) return false;
+
+  const fullPathRe = new RegExp(
+    `(?:^|[\\s\`"'(\\[])(?:\\.?/)?${escapeRegExp(normalized)}(?=$|[\\s\`"')\\].,:;])`,
+  );
+  if (fullPathRe.test(contractsMarkdown)) {
+    return true;
+  }
+
+  const basename = normalized.slice(normalized.lastIndexOf("/") + 1);
+  if (
+    basename.includes(".") &&
+    !GENERIC_CONTRACT_BASENAMES.has(basename.toLowerCase())
+  ) {
+    const backtickBasenameRe = new RegExp(
+      `\`(?:\\.?/)?${escapeRegExp(basename)}\``,
+    );
+    if (backtickBasenameRe.test(contractsMarkdown)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function metricsFromParsedDiff(details: ParsedDiffDetails): DiffReviewMetrics {
+  const changedFiles = details.sections.map((section) => section.path);
+  let addedLines = details.orphanAddedLines;
+  let deletedLines = details.orphanDeletedLines;
+  let hasProdChanges = false;
+  let hasTestChanges = false;
+
+  for (const section of details.sections) {
+    addedLines += section.addedLines;
+    deletedLines += section.deletedLines;
+    if (isTestFilePath(section.path)) {
+      hasTestChanges = true;
+    } else if (isProdFilePath(section.path)) {
+      hasProdChanges = true;
+    }
+  }
+
+  return {
+    changedFiles,
+    addedLines,
+    deletedLines,
+    totalChangedLines: addedLines + deletedLines,
+    hasProdChanges,
+    hasTestChanges,
+  };
+}
+
+export function parseDiffReviewMetrics(diffText: string): DiffReviewMetrics {
+  return metricsFromParsedDiff(parseDiffDetails(diffText));
+}
+
+function selectReviewLensesWithDetails(
+  input: SelectReviewLensesInput,
+  parsedDetails: ParsedDiffDetails,
+): ReviewLens[] {
+  const parsedMetrics = metricsFromParsedDiff(parsedDetails);
+
+  const allChangedFiles = Array.from(
+    new Set([
+      ...input.changedFiles.map(normalizePath).filter((p) => p.length > 0),
+      ...parsedMetrics.changedFiles,
+    ]),
+  );
+  const ownedPaths = (input.ownedPaths ?? [])
+    .map(normalizePath)
+    .filter((p) => p.length > 0);
+  const allRelevantPaths = [...allChangedFiles, ...ownedPaths];
+
+  const hasProdChanges =
+    input.hasProdChanges ??
+    (allChangedFiles.length > 0
+      ? allChangedFiles.some(isProdFilePath)
+      : parsedMetrics.hasProdChanges);
+  const hasTestChanges =
+    input.hasTestChanges ??
+    (allChangedFiles.length > 0
+      ? allChangedFiles.some(isTestFilePath)
+      : parsedMetrics.hasTestChanges);
+
+  const changedContentLines = [
+    ...parsedDetails.sections.flatMap((s) => s.changedContentLines),
+    ...parsedDetails.orphanChangedContentLines,
+  ];
+  const contentTextForMatching =
+    changedContentLines.length > 0
+      ? changedContentLines.join("\n")
+      : input.diffText;
+  const fullDiffAndChanged =
+    input.diffText.trim().length > 0 ? input.diffText : contentTextForMatching;
+
+  const matched = new Set<ReviewLens>();
+
+  // 1. Security lens
+  const hasSecurityPath = allRelevantPaths.some(
+    (p) => !isDocsOnlyPath(p) && SECURITY_PATH_RE.test(p.replace(/\/?\*\*?$/, "")),
+  );
+  const hasSecurityContent =
+    SECURITY_CONTENT_RE.test(fullDiffAndChanged) ||
+    SECURITY_CONTENT_CASE_SENSITIVE_RE.test(fullDiffAndChanged);
+  if (hasSecurityPath || hasSecurityContent) {
+    matched.add("security");
+  }
+
+  // 2. Contracts lens
+  const hasContractsPath = allRelevantPaths.some(
+    (p) => !isDocsOnlyPath(p) && CONTRACTS_PATH_RE.test(p.replace(/\/?\*\*?$/, "")),
+  );
+  const hasExportChange =
+    changedContentLines.length > 0
+      ? changedContentLines.some((line) => CONTRACTS_EXPORT_RE.test(line))
+      : CONTRACTS_EXPORT_RE.test(input.diffText);
+  const touchesContractMentionedFile = allChangedFiles.some((file) =>
+    isFileReferencedInContracts(file, input.contractsMarkdown),
+  );
+  if (
+    input.isFinalReview === true ||
+    hasContractsPath ||
+    hasExportChange ||
+    touchesContractMentionedFile
+  ) {
+    matched.add("contracts");
+  }
+
+  // 3. Concurrency lens
+  const hasConcurrencyPath = allRelevantPaths.some(
+    (p) =>
+      !isDocsOnlyPath(p) && CONCURRENCY_PATH_RE.test(p.replace(/\/?\*\*?$/, "")),
+  );
+  const hasConcurrencyContent = CONCURRENCY_CONTENT_RE.test(fullDiffAndChanged);
+  if (hasConcurrencyPath || hasConcurrencyContent) {
+    matched.add("concurrency");
+  }
+
+  // 4. Test gaps lens
+  const hasEdgeCaseCriteriaWithoutTests =
+    !hasTestChanges &&
+    (input.acceptanceCriteria ?? []).some((criterion) =>
+      EDGE_CASE_CRITERIA_RE.test(criterion),
+    );
+  const hasNonTrivialProdWithoutTests =
+    hasProdChanges &&
+    !hasTestChanges &&
+    parsedMetrics.totalChangedLines >= TEST_GAP_MIN_CHANGED_LINES;
+  const isRiskyFinalReview =
+    input.isFinalReview === true &&
+    (input.taskRisk === "high" || input.taskRisk === "medium");
+  if (
+    hasNonTrivialProdWithoutTests ||
+    isRiskyFinalReview ||
+    hasEdgeCaseCriteriaWithoutTests
+  ) {
+    matched.add("test_gaps");
+  }
+
+  // 5. Correctness lens (fallback if none fired, or high risk/complexity/final review)
+  if (
+    matched.size === 0 ||
+    input.taskComplexity === "high" ||
+    input.taskRisk === "high" ||
+    input.isFinalReview === true
+  ) {
+    matched.add("correctness");
+  }
+
+  return LENS_PRIORITY.filter((lens) => matched.has(lens)).slice(
+    0,
+    MAX_REVIEW_LENSES,
+  );
+}
+
+export function selectReviewLenses(input: SelectReviewLensesInput): ReviewLens[] {
+  const parsedDetails = parseDiffDetails(input.diffText);
+  return selectReviewLensesWithDetails(input, parsedDetails);
+}
+
+const LENS_PROMPT_GUIDANCE: Record<ReviewLens, string> = {
+  security:
+    "- **Security (`security`)**: Hunt for injection (shell/SQL), unvalidated trust-boundary inputs, path traversal or symlink escapes, auth/permission bypasses, secret leaks, and unsafe dynamic execution (`eval`/`Function`).",
+  contracts:
+    "- **Contracts (`contracts`)**: Verify exported types, signatures, schemas, and protocol invariants match the frozen contract; block on breaking surface drift or caller/callee mismatches.",
+  concurrency:
+    "- **Concurrency (`concurrency`)**: Hunt for race conditions, lock/CAS/transaction hazards, stale-state assumptions, unhandled `AbortSignal` cancellation, and leaked workers or file handles.",
+  test_gaps:
+    "- **Test Gaps (`test_gaps`)**: Flag untested production paths, missing error/boundary/edge-case coverage, or unverified acceptance criteria that can silently regress.",
+  correctness:
+    "- **Correctness (`correctness`)**: Hunt for logic defects, boundary/off-by-one bugs, swallowed errors, invalid state transitions, and unfulfilled acceptance criteria.",
+};
+
+export function formatReviewLensesForPrompt(
+  lenses: readonly ReviewLens[],
+): string {
+  const uniqueLenses = Array.from(new Set(lenses));
+  if (uniqueLenses.length === 0) return "";
+
+  const bullets = uniqueLenses.map((lens) => LENS_PROMPT_GUIDANCE[lens]);
+  return [
+    "## Adversarial Review Lenses",
+    "Focus your audit on the lenses below. Report concrete, reproducible blockers only; put nits or non-blocking suggestions in `nonBlockingNotes`.",
+    ...bullets,
+  ].join("\n");
+}
+
+function hasContractSurfaceChange(
+  details: ParsedDiffDetails,
+  metrics: DiffReviewMetrics,
+  contractsMarkdown: string | undefined,
+): boolean {
+  if (!metrics.hasProdChanges || !contractsMarkdown?.trim()) {
+    return false;
+  }
+  for (const section of details.sections) {
+    if (!isProdFilePath(section.path)) continue;
+    if (!isFileReferencedInContracts(section.path, contractsMarkdown)) {
+      continue;
+    }
+    if (
+      section.changedContentLines.some((line) =>
+        CONTRACT_SURFACE_EXPORT_RE.test(line),
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function evaluatePerTaskReviewGate(
+  input: PerTaskReviewGateInput,
+): PerTaskReviewGateDecision {
+  const parsedDetails = parseDiffDetails(input.diffText);
+  const metrics = metricsFromParsedDiff(parsedDetails);
+
+  if (input.policy === "off" || input.taskSkipVerifier === true) {
+    return {
+      shouldReview: false,
+      reasons: [input.policy === "off" ? "policy_off" : "task_skip_verifier"],
+      lenses: [],
+      metrics,
+    };
+  }
+
+  const lensInput: SelectReviewLensesInput = {
+    changedFiles: metrics.changedFiles,
+    diffText: input.diffText,
+    ownedPaths: input.taskOwnedPaths,
+    taskRisk: input.taskRisk,
+    taskComplexity: input.taskComplexity,
+    contractsMarkdown: input.contractsMarkdown,
+    acceptanceCriteria: input.taskAcceptanceCriteria,
+    hasProdChanges: metrics.hasProdChanges,
+    hasTestChanges: metrics.hasTestChanges,
+    isFinalReview: false,
+  };
+
+  if (input.policy === "always") {
+    return {
+      shouldReview: true,
+      reasons: ["policy_always"],
+      lenses: selectReviewLensesWithDetails(lensInput, parsedDetails),
+      metrics,
+    };
+  }
+
+  // policy === "adaptive"
+  const reasons: string[] = [];
+
+  if (input.taskRisk === "high") {
+    reasons.push("high_risk_task");
+  }
+
+  if (input.taskComplexity === "high") {
+    reasons.push("high_complexity_task");
+  }
+
+  const touchesSensitivePath =
+    metrics.changedFiles.some(isSensitivePath) ||
+    input.taskOwnedPaths.some(isSensitivePath);
+  if (touchesSensitivePath) {
+    reasons.push("sensitive_path");
+  }
+
+  if (input.taskSkipPerMergeVerify === true) {
+    reasons.push("skip_per_merge_verify");
+  }
+
+  if (
+    input.perMergeVerifyCommandsRan === 0 &&
+    metrics.hasProdChanges &&
+    metrics.totalChangedLines > NO_VERIFY_MIN_CHANGED_LINES
+  ) {
+    reasons.push("no_deterministic_verify");
+  }
+
+  if (
+    metrics.totalChangedLines > LARGE_DIFF_TOTAL_LINES ||
+    metrics.changedFiles.length > LARGE_DIFF_FILE_COUNT ||
+    metrics.deletedLines > LARGE_DIFF_DELETED_LINES
+  ) {
+    reasons.push("large_diff");
+  }
+
+  if (
+    metrics.hasProdChanges &&
+    !metrics.hasTestChanges &&
+    metrics.totalChangedLines > PROD_WITHOUT_TESTS_MIN_LINES
+  ) {
+    reasons.push("prod_without_tests");
+  }
+
+  if (input.priorFailedAttemptCount > 0) {
+    reasons.push("prior_failure_history");
+  }
+
+  if (input.steeringNotesCount > 0) {
+    reasons.push("steered_mid_flight");
+  }
+
+  if (input.contractVersion > 1) {
+    reasons.push("amended_contract");
+  }
+
+  if (input.pendingProposalsCount > 0) {
+    reasons.push("pending_proposals");
+  }
+
+  if (hasContractSurfaceChange(parsedDetails, metrics, input.contractsMarkdown)) {
+    reasons.push("contract_surface_change");
+  }
+
+  if (reasons.length > 0) {
+    return {
+      shouldReview: true,
+      reasons,
+      lenses: selectReviewLensesWithDetails(lensInput, parsedDetails),
+      metrics,
+    };
+  }
+
+  return {
+    shouldReview: false,
+    reasons: ["low_risk_clean_pass"],
+    lenses: [],
+    metrics,
+  };
+}
