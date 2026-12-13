@@ -1106,25 +1106,28 @@ async function runFreshVerifierStep(
     const verifierToolBudget = forceStructuredOutputOnlyTurn
       ? { hard: 1, block: "*" as const }
       : toDelegationToolBudget(preCheck.run!.config.verifierToolBudget);
-    const event = await host.sessions.runDelegation({
-      ownerRunId: host.runId,
-      nodeId: `${task.id}:verify:${attemptNum}:${retry}`,
-      requestId: randomUUID(),
-      agent: "troop-verifier",
-      task: prompt,
-      cwd: verifyWt,
-      context: "fresh",
-      label: formatVerifierSpawnLabel(task.id, attemptNum, retry),
-      model: roleModel?.model,
-      thinking: roleModel?.thinking,
-      ...(preCheck.run!.config.subagentTimeoutMs !== undefined
-        ? { timeoutMs: preCheck.run!.config.subagentTimeoutMs }
-        : {}),
-      outputSchema: VERIFIER_VERDICT_JSON_SCHEMA,
-      ...(verifierToolBudget !== undefined
-        ? { toolBudget: verifierToolBudget }
-        : {}),
-    });
+    const event = await host.sessions.runDelegation(
+      {
+        ownerRunId: host.runId,
+        nodeId: `${task.id}:verify:${attemptNum}:${retry}`,
+        requestId: randomUUID(),
+        agent: "troop-verifier",
+        task: prompt,
+        cwd: verifyWt,
+        context: "fresh",
+        label: formatVerifierSpawnLabel(task.id, attemptNum, retry),
+        model: roleModel?.model,
+        thinking: roleModel?.thinking,
+        ...(preCheck.run!.config.subagentTimeoutMs !== undefined
+          ? { timeoutMs: preCheck.run!.config.subagentTimeoutMs }
+          : {}),
+        outputSchema: VERIFIER_VERDICT_JSON_SCHEMA,
+        ...(verifierToolBudget !== undefined
+          ? { toolBudget: verifierToolBudget }
+          : {}),
+      },
+      { signal: stepAbortSignal },
+    );
 
     if (event.usage) {
       await host.withLock(async () => {
@@ -1314,7 +1317,7 @@ async function runFinalVerifierStep(
     host.isClosed() ||
     stepAbortSignal.aborted ||
     host.getPendingDrainPauseReason() !== null ||
-    isRunTerminal(host.requireRun().status);
+    host.requireRun().status !== "verifying_final";
 
   for (let retry = 0; retry <= maxRetries; retry++) {
     if (isInterrupted()) {
@@ -1385,28 +1388,32 @@ async function runFinalVerifierStep(
     const verifierToolBudget = forceStructuredOutputOnlyTurn
       ? { hard: 1, block: "*" as const }
       : toDelegationToolBudget(preCheck.run!.config.verifierToolBudget);
-    const event = await host.sessions.runDelegation({
-      ownerRunId: host.runId,
-      nodeId: `final:verify:${retry}`,
-      requestId: randomUUID(),
-      agent: "troop-verifier",
-      task: prompt,
-      cwd: verifyWt,
-      context: "fresh",
-      label: formatFinalReviewSpawnLabel(retry),
-      model: roleModel?.model,
-      thinking: roleModel?.thinking,
-      ...(preCheck.run!.config.subagentTimeoutMs !== undefined
-        ? { timeoutMs: preCheck.run!.config.subagentTimeoutMs }
-        : {}),
-      outputSchema: VERIFIER_VERDICT_JSON_SCHEMA,
-      ...(verifierToolBudget !== undefined
-        ? { toolBudget: verifierToolBudget }
-        : {}),
-    });
+    const event = await host.sessions.runDelegation(
+      {
+        ownerRunId: host.runId,
+        nodeId: `final:verify:${retry}`,
+        requestId: randomUUID(),
+        agent: "troop-verifier",
+        task: prompt,
+        cwd: verifyWt,
+        context: "fresh",
+        label: formatFinalReviewSpawnLabel(retry),
+        model: roleModel?.model,
+        thinking: roleModel?.thinking,
+        ...(preCheck.run!.config.subagentTimeoutMs !== undefined
+          ? { timeoutMs: preCheck.run!.config.subagentTimeoutMs }
+          : {}),
+        outputSchema: VERIFIER_VERDICT_JSON_SCHEMA,
+        ...(verifierToolBudget !== undefined
+          ? { toolBudget: verifierToolBudget }
+          : {}),
+      },
+      { signal: stepAbortSignal },
+    );
 
-    if (event.usage) {
+    if (event.usage && !host.isClosed()) {
       await host.withLock(async () => {
+        if (host.isClosed()) return;
         const totalBudget = host.store.addBudgetUsage(event.usage, false);
         host.appendAudit({
           type: "budget_updated",
@@ -1418,10 +1425,11 @@ async function runFinalVerifierStep(
       });
     }
 
+    if (isInterrupted()) {
+      return { kind: "aborted" };
+    }
+
     if (event.type !== "completed") {
-      if (isInterrupted()) {
-        return { kind: "aborted" };
-      }
       const errText = event.error ?? "unknown error";
       const hitToolBudget = /tool\s*budget|max\s*tool/i.test(errText);
       forceStructuredOutputOnlyTurn = hitToolBudget;
@@ -1465,6 +1473,10 @@ async function runFinalVerifierStep(
       };
     }
 
+    if (isInterrupted()) {
+      return { kind: "aborted" };
+    }
+
     const verdict = validated.value;
     host.appendAudit({
       type: "final_verifier_verdict",
@@ -1488,7 +1500,12 @@ async function runFinalVerifierStep(
         .filter(Boolean)
         .join("\n");
 
+      let abortedDuringLock = false;
       await host.withLock(async () => {
+        if (isInterrupted()) {
+          abortedDuringLock = true;
+          return;
+        }
         host.store.postBlackboardEntry({
           taskId: "controller",
           kind: "warning",
@@ -1496,6 +1513,9 @@ async function runFinalVerifierStep(
           paths: esc.affectedPaths,
         });
       });
+      if (abortedDuringLock) {
+        return { kind: "aborted" };
+      }
 
       return {
         kind: "contract_gap_escalation",
@@ -1575,7 +1595,13 @@ export async function runFinalVerification(
     if (execRes.kind === "blocked") {
       await resetVerifyClean();
       await host.withLock(async () => {
-        if (host.isClosed()) return;
+        if (
+          host.isClosed() ||
+          verifySignal.aborted ||
+          host.requireRun().status !== "verifying_final"
+        ) {
+          return;
+        }
         const msg = execRes.error.includes("/troop resume --worktree-setup")
           ? `Final verification: ${execRes.error}`
           : `Final verification: ${execRes.error}. Run /troop resume --worktree-setup "<cmd>" or configure worktreeSetupCommand to continue.`;
@@ -1586,9 +1612,7 @@ export async function runFinalVerification(
           message: msg,
         });
         host.emitAlert(msg, "warning");
-        if (host.requireRun().status === "verifying_final") {
-          host.transitionToPausedLocked("setup_required");
-        }
+        host.transitionToPausedLocked("setup_required");
       });
       return;
     }
@@ -1608,7 +1632,13 @@ export async function runFinalVerification(
         : `Final verification left unexpected dirty paths: ${verifyRes.dirtyPaths.join(", ")}`;
       await resetVerifyClean();
       await host.withLock(async () => {
-        if (host.isClosed()) return;
+        if (
+          host.isClosed() ||
+          verifySignal.aborted ||
+          host.requireRun().status !== "verifying_final"
+        ) {
+          return;
+        }
         host.handleFinalVerifyFailedLocked(
           diag,
           failed?.command ?? "dirty_worktree",
@@ -1666,12 +1696,16 @@ export async function runFinalVerification(
       if (finalOutcome.kind === "ceiling_blocked") {
         await resetVerifyClean();
         await host.withLock(async () => {
-          if (host.isClosed()) return;
+          if (
+            host.isClosed() ||
+            verifySignal.aborted ||
+            host.requireRun().status !== "verifying_final"
+          ) {
+            return;
+          }
           host.setLastDiagnostic(finalOutcome.diagnostic);
           host.emitAlert(finalOutcome.diagnostic, "warning");
-          if (host.requireRun().status === "verifying_final") {
-            host.transitionToPausedLocked(finalOutcome.pauseReason);
-          }
+          host.transitionToPausedLocked(finalOutcome.pauseReason);
         });
         return;
       }
@@ -1679,12 +1713,16 @@ export async function runFinalVerification(
       if (finalOutcome.kind === "verifier_error") {
         await resetVerifyClean();
         await host.withLock(async () => {
-          if (host.isClosed()) return;
+          if (
+            host.isClosed() ||
+            verifySignal.aborted ||
+            host.requireRun().status !== "verifying_final"
+          ) {
+            return;
+          }
           host.setLastDiagnostic(finalOutcome.diagnostic);
           host.emitAlert(finalOutcome.diagnostic, "warning");
-          if (host.requireRun().status === "verifying_final") {
-            host.transitionToPausedLocked("verifier_error");
-          }
+          host.transitionToPausedLocked("verifier_error");
         });
         return;
       }
@@ -1692,12 +1730,16 @@ export async function runFinalVerification(
       if (finalOutcome.kind === "contract_gap_escalation") {
         await resetVerifyClean();
         await host.withLock(async () => {
-          if (host.isClosed()) return;
+          if (
+            host.isClosed() ||
+            verifySignal.aborted ||
+            host.requireRun().status !== "verifying_final"
+          ) {
+            return;
+          }
           host.setLastDiagnostic(finalOutcome.diagnostic);
           host.emitAlert(finalOutcome.diagnostic, "warning");
-          if (host.requireRun().status === "verifying_final") {
-            host.transitionToPausedLocked("contract_amendment");
-          }
+          host.transitionToPausedLocked("contract_amendment");
         });
         return;
       }
@@ -1709,7 +1751,13 @@ export async function runFinalVerification(
         );
         await resetVerifyClean();
         await host.withLock(async () => {
-          if (host.isClosed()) return;
+          if (
+            host.isClosed() ||
+            verifySignal.aborted ||
+            host.requireRun().status !== "verifying_final"
+          ) {
+            return;
+          }
           host.handleFinalVerifyFailedLocked(
             diagnostic,
             "final_adversarial_review",

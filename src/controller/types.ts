@@ -174,6 +174,8 @@ export interface MutateDagResult {
   retriedTaskIds?: string[];
   skippedTaskIds?: string[];
   steeredResults?: SteerTaskResult[];
+  steerFailures?: Array<{ taskId: string; error: string }>;
+  warnings?: string[];
   approvedProposals?: Array<{ proposalId: string; taskId: string }>;
   rejectedProposalIds?: string[];
   resetTaskIds?: string[];
@@ -207,6 +209,7 @@ export interface ResumeOptions {
   maxBudgetUsd?: number | null;
   maxTotalSpawns?: number | null;
   worktreeSetupCommand?: string;
+  isAutonomousTurn?: boolean;
 }
 
 export interface SkipTaskOptions {

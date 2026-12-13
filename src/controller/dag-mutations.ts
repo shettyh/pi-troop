@@ -380,11 +380,11 @@ export async function mutateDagImpl(
   }
 
   let finalVerifyRunIdsToStop: string[] = [];
-  const resetRunningTasksToStop: Array<{
+  const postCommitWorktreeOps: Array<{
     taskId: string;
     runnerRunId?: string;
+    rollbackSha: string;
   }> = [];
-  let expectedIntegrationShaForReset = "";
   let resolvedSteerTasks: Array<{ taskId: string; message: string }> = [];
 
   type LockOutcome =
@@ -419,7 +419,6 @@ export async function mutateDagImpl(
     };
     const expectedIntegrationSha =
       host.getPinned()?.expectedIntegrationSha ?? run.expectedIntegrationSha;
-    expectedIntegrationShaForReset = expectedIntegrationSha;
 
     const isTriageablePause =
       run.status === "paused" &&
@@ -489,6 +488,20 @@ export async function mutateDagImpl(
               ok: false,
               humanDecisionRequired: true,
               reason: `Auto-amendment limit reached (${triage.amendmentsUsed}/${triage.maxAutoAmendments}).`,
+            },
+          };
+        }
+        if (triage?.humanDecisionRequired === true) {
+          const reason =
+            run.pauseReason === "contract_amendment" &&
+            triage.amendmentsRemaining <= 0
+              ? `Auto-amendment limit reached (${triage.amendmentsUsed}/${triage.maxAutoAmendments}); human decision required before modifying or resuming.`
+              : `Triage context requires a human decision for pause reason "${run.pauseReason ?? "unknown"}".`;
+          return {
+            earlyReturn: {
+              ok: false,
+              humanDecisionRequired: true,
+              reason,
             },
           };
         }
@@ -584,11 +597,21 @@ export async function mutateDagImpl(
         );
       }
 
-      if (isBreaking && amend.allowBreaking !== true) {
+      if (
+        isBreaking &&
+        (amend.allowBreaking !== true || mutation.isAutonomousTurn === true)
+      ) {
         return {
           earlyReturn: {
             ok: false,
             requiresConfirmation: true,
+            humanDecisionRequired: true,
+            ...(mutation.isAutonomousTurn === true
+              ? {
+                  reason:
+                    "Breaking contract amendment affecting integrated tasks cannot be self-approved during an autonomous turn; operator confirmation required.",
+                }
+              : {}),
             affectedIntegratedTasks: integratedTasks.map((t) => t.id),
             contractsUnifiedDiff,
           },
@@ -1273,7 +1296,15 @@ export async function mutateDagImpl(
       throw new Error(formatConcurrentConflictsError(conflicts));
     }
 
-    validateIntermediateSkipPerMergeVerify(normalizedAddTasks, simulatedList);
+    validateIntermediateSkipPerMergeVerify(
+      simulatedList.filter(
+        (t) =>
+          t.skipPerMergeVerify &&
+          t.status !== "integrated" &&
+          t.status !== "skipped",
+      ),
+      simulatedList,
+    );
 
     // Transitive lease-deadlock guard: no leased task Q may depend (directly or
     // transitively) on a non-terminal task whose ownedPaths overlap Q's ownedPaths.
@@ -1296,7 +1327,9 @@ export async function mutateDagImpl(
       }
     }
 
-    // 6. verifying_final cancel-and-requeue (deadlock-free: NEVER await finalVerifyPromise inside withLock).
+    // 6. Determine verifying_final cancel-and-requeue & read-only attempt numbers for tx.
+    //    NEVER mutate worktrees, abort verify, detach workers, or revoke tokens outside
+    //    store.transaction() before the SQLite transaction commits!
     const introducesOrAltersWork =
       amendPlan !== undefined ||
       normalizedAddTasks.length > 0 ||
@@ -1305,40 +1338,17 @@ export async function mutateDagImpl(
       resolvedUpdates.length > 0;
     const cancelFinalVerify =
       run.status === "verifying_final" && introducesOrAltersWork;
-    if (cancelFinalVerify) {
-      finalVerifyRunIdsToStop = host.abortVerifyForMutation();
-    }
 
-    // 7. Pre-commit worktree rollbacks & running-worker detaches (after ALL validation passed).
-    for (const r of resolvedRetries) {
-      await host.worktree.rollbackWorkerWorktree(
-        host.runId,
-        r.task.id,
-        r.targetSha,
-      );
-    }
-
-    const detachedResetAttempts = new Map<string, number>();
+    const resetAttemptNumbers = new Map<string, number>();
     if (amendPlan) {
+      const activeActivities = host.sessions.getActiveWorkerActivities();
       for (const resetTask of amendPlan.resetTasks) {
-        if (resetTask.status === "running") {
-          const detached = host.sessions.detachActiveWorkerForTask(resetTask.id);
-          const attemptNum = detached?.attempt ?? nextAttemptNumber(resetTask);
-          detachedResetAttempts.set(resetTask.id, attemptNum);
-          host.store.revokeAttemptTokens(resetTask.id, attemptNum);
-          const runnerRunId = resetTask.activeRunId ?? detached?.runnerRunId;
-          resetRunningTasksToStop.push({
-            taskId: resetTask.id,
-            runnerRunId,
-          });
-          host.markTaskStopping(resetTask.id);
-        } else {
-          await host.worktree.rollbackWorkerWorktree(
-            host.runId,
-            resetTask.id,
-            expectedIntegrationSha,
-          );
-        }
+        const attemptNum =
+          resetTask.status === "running"
+            ? (activeActivities[resetTask.id]?.attempt ??
+              nextAttemptNumber(resetTask))
+            : nextAttemptNumber(resetTask);
+        resetAttemptNumbers.set(resetTask.id, attemptNum);
       }
     }
 
@@ -1410,7 +1420,10 @@ export async function mutateDagImpl(
 
           for (const task of amendPlan.resetTasks) {
             const attemptNum =
-              detachedResetAttempts.get(task.id) ?? nextAttemptNumber(task);
+              resetAttemptNumbers.get(task.id) ?? nextAttemptNumber(task);
+            if (task.status === "running") {
+              host.store.revokeAttemptTokens(task.id, attemptNum);
+            }
             resetStaleContractTaskInTx(
               host.store,
               task,
@@ -1590,17 +1603,17 @@ export async function mutateDagImpl(
           runPatch.pauseReason = null;
         }
 
-        if (mutation.isAutonomousTurn === true && isTriageablePause) {
-          runPatch.autoRemediationsUsed = (run.autoRemediationsUsed ?? 0) + 1;
+        if (mutation.isAutonomousTurn === true) {
+          if (isTriageablePause && shouldResume) {
+            runPatch.autoRemediationsUsed = (run.autoRemediationsUsed ?? 0) + 1;
+            if (triage?.failureSignature) {
+              runPatch.lastFailureSignature = triage.failureSignature;
+            }
+          }
           if (amendPlan) {
             runPatch.autoAmendmentsUsed = (run.autoAmendmentsUsed ?? 0) + 1;
           }
-          if (triage?.failureSignature) {
-            runPatch.lastFailureSignature = triage.failureSignature;
-          }
-        } else if (mutation.isAutonomousTurn === true && amendPlan) {
-          runPatch.autoAmendmentsUsed = (run.autoAmendmentsUsed ?? 0) + 1;
-        } else if (!mutation.isAutonomousTurn && shouldResume) {
+        } else if (shouldResume) {
           // Operator-directed resume clears stagnation signature.
           runPatch.lastFailureSignature = null;
         }
@@ -1630,13 +1643,51 @@ export async function mutateDagImpl(
           // Best-effort restore of contracts.md on DB rollback.
         }
       }
-      for (const item of resetRunningTasksToStop) {
-        host.unmarkTaskStopping(item.taskId);
-      }
       throw err;
     }
 
-    // 9. Post-tx in-memory integrity pinning, lifecycle resets, and audit events.
+    // 9. Post-tx in-memory side effects (still inside withLock):
+    //    abort verifying_final, detach reset running workers, and hold tasks needing
+    //    post-commit worktree rollback under stoppingTaskIds before lock release.
+    if (cancelFinalVerify) {
+      finalVerifyRunIdsToStop = host.abortVerifyForMutation();
+    }
+
+    const worktreeOpByTaskId = new Map<
+      string,
+      { taskId: string; runnerRunId?: string; rollbackSha: string }
+    >();
+    if (amendPlan) {
+      for (const resetTask of amendPlan.resetTasks) {
+        if (resetTask.status === "running") {
+          const detached = host.sessions.detachActiveWorkerForTask(resetTask.id);
+          const runnerRunId = resetTask.activeRunId ?? detached?.runnerRunId;
+          worktreeOpByTaskId.set(resetTask.id, {
+            taskId: resetTask.id,
+            ...(runnerRunId ? { runnerRunId } : {}),
+            rollbackSha: expectedIntegrationSha,
+          });
+        } else {
+          worktreeOpByTaskId.set(resetTask.id, {
+            taskId: resetTask.id,
+            rollbackSha: expectedIntegrationSha,
+          });
+        }
+      }
+    }
+    for (const r of resolvedRetries) {
+      const existingOp = worktreeOpByTaskId.get(r.task.id);
+      worktreeOpByTaskId.set(r.task.id, {
+        taskId: r.task.id,
+        ...(existingOp?.runnerRunId ? { runnerRunId: existingOp.runnerRunId } : {}),
+        rollbackSha: r.targetSha,
+      });
+    }
+    for (const op of worktreeOpByTaskId.values()) {
+      postCommitWorktreeOps.push(op);
+    }
+
+    // In-memory integrity pinning, lifecycle resets, and audit events.
     if (amendPlan || shouldResume || cancelFinalVerify) {
       host.pinFromStore(txOut.updatedRun, host.store.listTasks());
     } else {
@@ -1838,6 +1889,10 @@ export async function mutateDagImpl(
       resumed: shouldResume,
     };
 
+    for (const op of postCommitWorktreeOps) {
+      host.markTaskStopping(op.taskId);
+    }
+
     return {
       result,
       shouldScheduleTick: txOut.updatedRun.status === "running",
@@ -1849,46 +1904,79 @@ export async function mutateDagImpl(
   }
 
   // 10. Post-commit side effects OUTSIDE withLock (deadlock-free!).
-  for (const rId of finalVerifyRunIdsToStop) {
-    try {
-      await host.runner.stop(rId);
-    } catch {
-      // Best-effort cancellation of final:verify:* runner.
-    }
-  }
-
-  for (const item of resetRunningTasksToStop) {
-    try {
-      if (item.runnerRunId) {
-        try {
-          await host.runner.stop(item.runnerRunId);
-        } catch {
-          // Best-effort cancellation of superseded worker.
-        }
-      }
-      await host.worktree.rollbackWorkerWorktree(
-        host.runId,
-        item.taskId,
-        expectedIntegrationShaForReset,
-      );
-    } finally {
-      host.unmarkTaskStopping(item.taskId);
-    }
-  }
-
   const steeredResults: SteerTaskResult[] = [];
-  for (const s of resolvedSteerTasks) {
-    const res = await host.steerTask(s.taskId, s.message);
-    steeredResults.push(res);
-  }
+  const steerFailures: Array<{ taskId: string; error: string }> = [];
+  const warnings: string[] = [];
 
-  if (lockOutcome.shouldScheduleTick && !host.isClosed()) {
-    host.scheduleTick();
+  try {
+    for (const rId of finalVerifyRunIdsToStop) {
+      try {
+        await host.runner.stop(rId);
+      } catch {
+        // Best-effort cancellation of final:verify:* runner.
+      }
+    }
+
+    for (const item of postCommitWorktreeOps) {
+      try {
+        if (item.runnerRunId) {
+          try {
+            await host.runner.stop(item.runnerRunId);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            warnings.push(
+              `Failed to stop superseded worker "${item.taskId}" (${item.runnerRunId}): ${msg}`,
+            );
+          }
+        }
+        await host.worktree.rollbackWorkerWorktree(
+          host.runId,
+          item.taskId,
+          item.rollbackSha,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        warnings.push(
+          `Failed to roll back worktree for task "${item.taskId}": ${msg}`,
+        );
+        host.appendAudit({
+          type: "error",
+          scope: "dag_mutation_post_commit",
+          taskId: item.taskId,
+          message: msg,
+        });
+      } finally {
+        host.unmarkTaskStopping(item.taskId);
+      }
+    }
+
+    for (const s of resolvedSteerTasks) {
+      try {
+        const res = await host.steerTask(s.taskId, s.message);
+        steeredResults.push(res);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        steerFailures.push({ taskId: s.taskId, error: msg });
+        warnings.push(`Failed to steer task "${s.taskId}": ${msg}`);
+        host.appendAudit({
+          type: "error",
+          scope: "dag_mutation_steer",
+          taskId: s.taskId,
+          message: msg,
+        });
+      }
+    }
+  } finally {
+    if (lockOutcome.shouldScheduleTick && !host.isClosed()) {
+      host.scheduleTick();
+    }
   }
 
   return {
     ...lockOutcome.result,
-    run: host.requireRun(),
+    run: host.isClosed() ? lockOutcome.result.run : host.requireRun(),
     ...(steeredResults.length > 0 ? { steeredResults } : {}),
+    ...(steerFailures.length > 0 ? { steerFailures } : {}),
+    ...(warnings.length > 0 ? { warnings } : {}),
   };
 }

@@ -23,7 +23,7 @@ import {
   type ProposalArbitrationResult,
 } from "../proposals.ts";
 import { updateRepoMemoryFromRun } from "../repo-memory.ts";
-import { TroopStore, findActiveRun, isRunTerminal } from "../store.ts";
+import { TroopStore, findActiveRun, getRunDir, isRunTerminal } from "../store.ts";
 import type {
   ApplyAmendmentResult,
   BlackboardEntry,
@@ -121,6 +121,13 @@ const DEFAULT_AUDIT_LOGS_LIMIT = 20;
 const MAX_AUDIT_LOGS_LIMIT = 200;
 const DEFAULT_VERIFIER_RETRY_BACKOFF_MS = 250;
 const DEFAULT_MAX_VERIFIER_RETRIES = 2;
+const HUMAN_CHECKPOINT_PAUSE_REASONS: ReadonlySet<PauseReason> = new Set([
+  "budget_exceeded",
+  "spawn_ceiling",
+  "setup_required",
+  "proposal_review",
+  "integrity_error",
+]);
 
 export class TroopController {
   readonly runId: string;
@@ -480,9 +487,11 @@ export class TroopController {
     // All pre-flight validations passed; now initialize Git branches, worktree, and SQLite store.
     await worktree.ensureGitExclude();
     const runId = generateRunId();
+    const runDir = getRunDir(worktree.repoRoot, runId);
     let store: TroopStore | undefined;
     let controller: TroopController | undefined;
     let branchesCreated = false;
+    let loopStarted = false;
 
     try {
       await worktree.initIntegrationBranch(runId, baseCommit);
@@ -568,10 +577,14 @@ export class TroopController {
         taskCount: normalizedTasks.length,
       });
       controller.emitStateChange();
+      loopStarted = true;
       await controller.startLoop();
       return controller;
     } catch (err) {
       if (controller) {
+        if (loopStarted) {
+          await controller.abort().catch(() => {});
+        }
         await controller.shutdown().catch(() => {});
       } else if (store) {
         try {
@@ -580,15 +593,13 @@ export class TroopController {
           // Ignore close error on rollback.
         }
       }
-      if (store) {
-        try {
-          rmSync(store.runDir, { recursive: true, force: true });
-        } catch {
-          // Best-effort cleanup of failed run dir.
-        }
-      }
       if (branchesCreated) {
         await worktree.cleanupRunWorktrees(runId, true).catch(() => {});
+      }
+      try {
+        rmSync(runDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup of failed run dir.
       }
       throw err;
     }
@@ -963,26 +974,35 @@ export class TroopController {
               to: "verifying_final",
             });
             this.emitStateChange();
+            const verifySignal = this.verifyAbortController.signal;
             this.finalVerifyPromise = runFinalVerification(this.host)
               .catch(async (err) => {
                 if (this.closed) return;
                 const msg = err instanceof Error ? err.message : String(err);
-                try {
-                  const liveRun = this.requireRun();
-                  const intSha =
-                    this.pinned?.expectedIntegrationSha ??
-                    liveRun.expectedIntegrationSha;
-                  await this.worktree.resetVerifyWorktree(
-                    this.runId,
-                    intSha,
-                    liveRun.config,
-                    { baseCommit: liveRun.baseCommit },
-                  );
-                } catch {
-                  // Best-effort verify worktree reset on unexpected final-verify error.
+                if (!verifySignal.aborted) {
+                  try {
+                    const liveRun = this.requireRun();
+                    const intSha =
+                      this.pinned?.expectedIntegrationSha ??
+                      liveRun.expectedIntegrationSha;
+                    await this.worktree.resetVerifyWorktree(
+                      this.runId,
+                      intSha,
+                      liveRun.config,
+                      { baseCommit: liveRun.baseCommit },
+                    );
+                  } catch {
+                    // Best-effort verify worktree reset on unexpected final-verify error.
+                  }
                 }
                 await this.withLock(async () => {
-                  if (this.closed) return;
+                  if (
+                    this.closed ||
+                    verifySignal.aborted ||
+                    this.requireRun().status !== "verifying_final"
+                  ) {
+                    return;
+                  }
                   const diag = `Final verification error: ${msg}`;
                   this.setLastDiagnostic(diag);
                   this.appendAudit({
@@ -991,9 +1011,7 @@ export class TroopController {
                     message: msg,
                   });
                   this.emitAlert(diag, "error");
-                  if (this.requireRun().status === "verifying_final") {
-                    this.transitionToPausedLocked("final_verify_failed");
-                  }
+                  this.transitionToPausedLocked("final_verify_failed");
                 });
               })
               .finally(() => {
@@ -1017,6 +1035,22 @@ export class TroopController {
 
         if (nonSkipped.length === 0) {
           await this.completeRunLocked();
+          return;
+        }
+
+        const anyReady = afterTasks.some((t) => t.status === "ready");
+        if (!anyReady && this.stoppingTaskIds.size === 0) {
+          const stuckTasks = nonSkipped.filter(
+            (t) => t.status !== "integrated",
+          );
+          const stuckDesc = stuckTasks
+            .map((t) => `${t.id} (${t.status})`)
+            .join(", ");
+          const diag = `Wave cannot make further progress: remaining non-integrated tasks are blocked or unmergeable: ${stuckDesc}. Skip/unblock, update dependencies, or retry tasks to proceed.`;
+          this.setLastDiagnostic(diag);
+          this.emitAlert(diag, "warning");
+          this.transitionToPausedLocked("task_failed");
+          return;
         }
       }
     });
@@ -1025,9 +1059,10 @@ export class TroopController {
   waitUntilSettled(): Promise<SwarmRun> {
     const run = this.requireRun();
     if (
-      isSettledRunStatus(run.status) &&
-      !this.mergeLanePromise &&
-      !this.finalVerifyPromise
+      this.closed ||
+      (isSettledRunStatus(run.status) &&
+        !this.mergeLanePromise &&
+        !this.finalVerifyPromise)
     ) {
       return Promise.resolve(run);
     }
@@ -1111,6 +1146,39 @@ export class TroopController {
         );
       }
 
+      if (opts?.isAutonomousTurn === true) {
+        if (
+          opts.maxBudgetUsd === null ||
+          (opts.maxBudgetUsd !== undefined &&
+            run.config.maxBudgetUsd !== undefined &&
+            opts.maxBudgetUsd > run.config.maxBudgetUsd)
+        ) {
+          throw new Error(
+            `Cannot raise or clear maxBudgetUsd during an autonomous turn (humanDecisionRequired).`,
+          );
+        }
+        if (
+          opts.maxTotalSpawns === null ||
+          (opts.maxTotalSpawns !== undefined &&
+            run.config.maxTotalSpawns !== undefined &&
+            opts.maxTotalSpawns > run.config.maxTotalSpawns)
+        ) {
+          throw new Error(
+            `Cannot raise or clear maxTotalSpawns during an autonomous turn (humanDecisionRequired).`,
+          );
+        }
+        const triage = this.computeTriageContext(run, this.store.listTasks());
+        if (
+          (run.pauseReason !== undefined &&
+            HUMAN_CHECKPOINT_PAUSE_REASONS.has(run.pauseReason)) ||
+          triage.humanDecisionRequired === true
+        ) {
+          throw new Error(
+            `Cannot autonomously resume run "${this.runId}": humanDecisionRequired is true (pauseReason: "${run.pauseReason ?? "unknown"}"). Wait for operator confirmation before resuming.`,
+          );
+        }
+      }
+
       const nextConfig: RunConfig = { ...run.config };
       if (opts?.maxBudgetUsd === null) {
         delete nextConfig.maxBudgetUsd;
@@ -1180,7 +1248,9 @@ export class TroopController {
       const updated = this.store.updateRun({
         status: "running",
         pauseReason: null,
-        lastFailureSignature: null,
+        ...(opts?.isAutonomousTurn === true
+          ? {}
+          : { lastFailureSignature: null }),
         config: nextConfig,
       });
 
@@ -1193,9 +1263,11 @@ export class TroopController {
         from: "paused",
         to: "running",
         reason:
-          opts?.worktreeSetupCommand !== undefined
-            ? "Resumed by operator (updated worktreeSetupCommand)"
-            : "Resumed by operator",
+          opts?.isAutonomousTurn === true
+            ? "Resumed autonomously"
+            : opts?.worktreeSetupCommand !== undefined
+              ? "Resumed by operator (updated worktreeSetupCommand)"
+              : "Resumed by operator",
       });
       this.emitStateChange();
       return updated;
@@ -2309,6 +2381,81 @@ export class TroopController {
     };
   }
 
+  async recordExternalBudget(
+    source: string,
+    delta: Partial<BudgetState>,
+  ): Promise<SwarmRun | null> {
+    return this.withLock(async () => {
+      if (this.closed) return null;
+      const run = this.store.getRun();
+      if (!run) return null;
+
+      const sanitizeNonNegInt = (v: unknown): number =>
+        typeof v === "number" && Number.isFinite(v) && v > 0
+          ? Math.floor(v)
+          : 0;
+      const sanitizeNonNegFloat = (v: unknown): number =>
+        typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0;
+
+      const spawnsDelta = sanitizeNonNegInt(delta.spawnsUsed);
+      const inputDelta = sanitizeNonNegInt(delta.inputTokens);
+      const outputDelta = sanitizeNonNegInt(delta.outputTokens);
+      const costDelta = sanitizeNonNegFloat(delta.estimatedCostUsd);
+
+      if (
+        spawnsDelta === 0 &&
+        inputDelta === 0 &&
+        outputDelta === 0 &&
+        costDelta === 0
+      ) {
+        return run;
+      }
+
+      const nextBudget: BudgetState = {
+        spawnsUsed: run.budget.spawnsUsed + spawnsDelta,
+        inputTokens: run.budget.inputTokens + inputDelta,
+        outputTokens: run.budget.outputTokens + outputDelta,
+        estimatedCostUsd: run.budget.estimatedCostUsd + costDelta,
+      };
+      const updated = this.store.updateRun({ budget: nextBudget });
+      const trimmedSource = source.trim() || "external";
+
+      this.appendAudit({
+        type: "budget_updated",
+        role: "troop-scout",
+        runnerRunId: trimmedSource,
+        usage: {
+          inputTokens: inputDelta,
+          outputTokens: outputDelta,
+          costUsd: costDelta,
+        },
+        totalBudget: updated.budget,
+      });
+      this.emitStateChange();
+
+      if (
+        updated.status === "running" ||
+        updated.status === "verifying_final"
+      ) {
+        const initialTaskCount = this.getInitialTaskCount();
+        const ceiling = checkCeilingsLocked(updated, initialTaskCount);
+        if (ceiling) {
+          const effectiveMaxSpawns = getEffectiveMaxTotalSpawns(
+            updated,
+            initialTaskCount,
+          );
+          const alertMsg =
+            ceiling === "budget_exceeded"
+              ? `Budget ceiling reached after ${trimmedSource} ($${updated.budget.estimatedCostUsd.toFixed(4)} >= $${updated.config.maxBudgetUsd})`
+              : `Spawn ceiling reached after ${trimmedSource} (${updated.budget.spawnsUsed} >= ${effectiveMaxSpawns})`;
+          this.initiateDrainPauseLocked(ceiling, alertMsg);
+        }
+      }
+
+      return this.requireRun();
+    });
+  }
+
   async shutdown(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
@@ -2324,6 +2471,21 @@ export class TroopController {
       ) as Promise<void>[],
     );
     await this.lockChain.catch(() => {});
+    if (this.settledWaiters.length > 0) {
+      let latestRun: SwarmRun | undefined;
+      try {
+        latestRun = this.store.getRun();
+      } catch {
+        // Ignore store read error during shutdown.
+      }
+      const waiters = this.settledWaiters;
+      this.settledWaiters = [];
+      if (latestRun) {
+        for (const resolve of waiters) {
+          resolve(latestRun);
+        }
+      }
+    }
     this.store.close();
   }
 
@@ -2529,6 +2691,8 @@ export class TroopController {
     } else if (pauseReason === "contract_amendment") {
       humanDecisionRequired =
         stagnated || remediationsRemaining <= 0 || amendmentsRemaining <= 0;
+    } else if (pauseReason === "task_failed" && failedTasks.length === 0) {
+      humanDecisionRequired = true;
     } else {
       humanDecisionRequired = stagnated || remediationsRemaining <= 0;
     }

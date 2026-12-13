@@ -1107,3 +1107,1114 @@ describe("RFC-0004 Phase 1: Main-Window Engine & Store Foundation", () => {
     assert.equal(reopened.store.getTask("t2")?.status, "integrated");
   });
 });
+
+describe("RFC-0004 Engine P0/P1/P2 Hardening Regressions", () => {
+  it("6. [P0] hardens autonomous resume() guardrails, blocks autonomous allowBreaking self-approval, and gates contract_amendment retries when amendmentsRemaining === 0", async () => {
+    const { repoRoot, cacheRoot } = initTempGitRepo();
+    const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+    let t1Attempts = 0;
+    const runner = new FakeRunnerAdapter({
+      onSpawn: async (req, handle) => {
+        const taskId = req.nodeId.split(":")[0];
+        if (taskId === "t1") {
+          t1Attempts++;
+          if (t1Attempts === 1) {
+            writeRelFile(req.cwd, "src/t1.ts", "export const t1 = 1;\n");
+            handle.complete();
+            return;
+          }
+          writeRelFile(req.cwd, "src/t1.ts", "export const t1 = 2;\n");
+          handle.complete();
+          return;
+        }
+        if (taskId === "t2") {
+          const binding = readWorkerBinding(req.cwd);
+          const bridge = getRunBridge(binding.runId)!;
+          await bridge.postBlackboard(binding.token, {
+            kind: "contract_blocker",
+            summary: "Missing shared interface field in contracts.md",
+          });
+          handle.complete();
+        }
+      },
+    });
+
+    const controller = await TroopController.createFromPlan(
+      {
+        goal: "Autonomous guardrail hardening",
+        contractsMarkdown: "# Contracts\n- Rule A\n- Rule B\n",
+        tasks: [
+          {
+            id: "t1",
+            title: "Task 1",
+            description: "Write src/t1.ts",
+            ownedPaths: ["src/t1.ts"],
+            acceptanceCriteria: ["ok"],
+          },
+          {
+            id: "t2",
+            title: "Task 2",
+            description: "Write src/t2.ts",
+            dependsOn: ["t1"],
+            ownedPaths: ["src/t2.ts"],
+            acceptanceCriteria: ["ok"],
+          },
+        ],
+      },
+      {
+        repoRoot,
+        worktreeManager: wm,
+        runner,
+        config: {
+          verifierPolicy: "off",
+          maxBudgetUsd: 5,
+          maxTotalSpawns: 10,
+          maxAutoRemediations: 2,
+          maxAutoAmendments: 1,
+        },
+      },
+    );
+    controllersToClose.push(controller);
+
+    // Wait for t1 to integrate and t2 to trigger contract_amendment pause
+    const paused = await controller.waitUntilSettled();
+    assert.equal(paused.status, "paused");
+    assert.equal(paused.pauseReason, "contract_amendment");
+    assert.equal(controller.store.getTask("t1")?.status, "integrated");
+
+    // 1. Autonomous breaking contract amendment MUST be blocked EVEN IF allowBreaking: true!
+    const breakAuto = await controller.mutateDag({
+      amendContracts: {
+        contracts: "# Contracts\n- Rule A MODIFIED\n- Rule B\n",
+        summary: "Breaking autonomous edit",
+        allowBreaking: true,
+      },
+      resume: true,
+      isAutonomousTurn: true,
+    });
+    assert.equal(breakAuto.ok, false);
+    assert.equal(breakAuto.requiresConfirmation, true);
+    assert.equal(breakAuto.humanDecisionRequired, true);
+    assert.equal(controller.store.getRun()?.contractVersion, 1);
+
+    // 2. Autonomous resume() rejects raising/clearing maxBudgetUsd or maxTotalSpawns
+    await assert.rejects(
+      () => controller.resume({ isAutonomousTurn: true, maxBudgetUsd: 10 }),
+      /humanDecisionRequired/i,
+    );
+    await assert.rejects(
+      () => controller.resume({ isAutonomousTurn: true, maxBudgetUsd: null }),
+      /humanDecisionRequired/i,
+    );
+    await assert.rejects(
+      () => controller.resume({ isAutonomousTurn: true, maxTotalSpawns: 20 }),
+      /humanDecisionRequired/i,
+    );
+    await assert.rejects(
+      () => controller.resume({ isAutonomousTurn: true, maxTotalSpawns: null }),
+      /humanDecisionRequired/i,
+    );
+
+    // 3. Exhaust autoAmendmentsUsed -> triage.humanDecisionRequired becomes true for contract_amendment
+    controller.store.updateRun({
+      autoAmendmentsUsed: 1,
+      lastFailureSignature: "sig-preserve-me",
+    });
+    const triageExhausted = controller.getSnapshot().triageContext!;
+    assert.equal(triageExhausted.amendmentsRemaining, 0);
+    assert.equal(triageExhausted.humanDecisionRequired, true);
+
+    // 3a. mutateDag Step 1 MUST reject autonomous retryTasks + resume even WITHOUT amendContracts!
+    controller.store.updateTask("t2", { status: "failed" });
+    const bypassAttempt = await controller.mutateDag({
+      retryTasks: [{ taskId: "t2", hint: "Try anyway" }],
+      resume: true,
+      isAutonomousTurn: true,
+    });
+    assert.equal(bypassAttempt.ok, false);
+    assert.equal(bypassAttempt.humanDecisionRequired, true);
+
+    // 3b. resume({ isAutonomousTurn: true }) MUST reject when humanDecisionRequired === true
+    await assert.rejects(
+      () => controller.resume({ isAutonomousTurn: true }),
+      /humanDecisionRequired/i,
+    );
+
+    // 4. resume({ isAutonomousTurn: true }) MUST reject all human checkpoints
+    for (const cp of [
+      "budget_exceeded",
+      "spawn_ceiling",
+      "setup_required",
+      "proposal_review",
+      "integrity_error",
+    ] as const) {
+      controller.store.updateRun({ pauseReason: cp });
+      await assert.rejects(
+        () => controller.resume({ isAutonomousTurn: true }),
+        /humanDecisionRequired|integrity_error/i,
+      );
+    }
+
+    // 5. Autonomous resume on a non-humanDecisionRequired pause MUST NOT clear lastFailureSignature
+    controller.store.updateRun({
+      pauseReason: "task_failed",
+      autoAmendmentsUsed: 0,
+      autoRemediationsUsed: 0,
+      lastFailureSignature: "sig-preserve-me",
+    });
+    const autoTriage = controller.getSnapshot().triageContext!;
+    assert.equal(autoTriage.humanDecisionRequired, false);
+
+    await controller.resume({ isAutonomousTurn: true });
+    assert.equal(
+      controller.store.getRun()?.lastFailureSignature,
+      "sig-preserve-me",
+    );
+
+    // Pause again, then operator resume (without isAutonomousTurn) MUST clear lastFailureSignature
+    await controller.pause({ stopActive: true });
+    await controller.resume();
+    assert.equal(controller.store.getRun()?.lastFailureSignature, undefined);
+  });
+
+  it("7. [P0] pauses cleanly instead of hanging forever when remaining tasks are blocked or unmergeable queued_for_merge", async () => {
+    // Subcase A: skipped task with unblockDependents=false leaves dependent permanently blocked
+    {
+      const { repoRoot, cacheRoot } = initTempGitRepo();
+      const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+      let t1Handle: FakeRunHandle | undefined;
+      const runner = new FakeRunnerAdapter({
+        onSpawn: (_req, handle) => {
+          t1Handle = handle;
+        },
+      });
+
+      const controller = await TroopController.createFromPlan(
+        {
+          goal: "Blocked dependent test",
+          contractsMarkdown: "# Contracts\n",
+          tasks: [
+            {
+              id: "t1",
+              title: "Task 1",
+              description: "Write src/t1.ts",
+              ownedPaths: ["src/t1.ts"],
+              acceptanceCriteria: ["ok"],
+            },
+            {
+              id: "t2",
+              title: "Task 2",
+              description: "Write src/t2.ts",
+              dependsOn: ["t1"],
+              ownedPaths: ["src/t2.ts"],
+              acceptanceCriteria: ["ok"],
+            },
+          ],
+        },
+        {
+          repoRoot,
+          worktreeManager: wm,
+          runner,
+          config: { verifierPolicy: "off" },
+        },
+      );
+      controllersToClose.push(controller);
+
+      await waitForCondition(() => t1Handle !== undefined);
+      await controller.pause({ stopActive: true });
+      await waitForCondition(
+        () => controller.store.getTask("t1")?.status === "ready",
+      );
+
+      // Skip t1 with unblockDependents=false and resume -> t2 becomes blocked, 0 failed, 0 ready
+      await controller.mutateDag({
+        skipTaskIds: [{ taskId: "t1", unblockDependents: false }],
+        resume: true,
+      });
+
+      const settled = await controller.waitUntilSettled();
+      assert.equal(settled.status, "paused");
+      assert.equal(settled.pauseReason, "task_failed");
+      const snap = controller.getSnapshot();
+      assert.match(snap.lastDiagnostic ?? "", /t2/);
+      assert.equal(snap.triageContext?.humanDecisionRequired, true);
+    }
+
+    // Subcase B: queued_for_merge task stuck behind a skipped (non-unblocking) dependency
+    {
+      const { repoRoot, cacheRoot } = initTempGitRepo();
+      const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+      const handles = new Map<string, { req: SpawnRequest; handle: FakeRunHandle }>();
+      const runner = new FakeRunnerAdapter({
+        onSpawn: (req, handle) => {
+          const taskId = req.nodeId.split(":")[0];
+          handles.set(taskId, { req, handle });
+        },
+      });
+
+      const controller = await TroopController.createFromPlan(
+        {
+          goal: "Unmergeable queued_for_merge test",
+          contractsMarkdown: "# Contracts\n",
+          tasks: [
+            {
+              id: "t1",
+              title: "Task 1",
+              description: "Write src/t1.ts",
+              ownedPaths: ["src/t1.ts"],
+              acceptanceCriteria: ["ok"],
+            },
+            {
+              id: "t2",
+              title: "Task 2",
+              description: "Write src/t2.ts",
+              ownedPaths: ["src/t2.ts"],
+              acceptanceCriteria: ["ok"],
+            },
+          ],
+        },
+        {
+          repoRoot,
+          worktreeManager: wm,
+          runner,
+          config: { verifierPolicy: "off", maxConcurrency: 2 },
+        },
+      );
+      controllersToClose.push(controller);
+
+      await waitForCondition(() => handles.has("t1") && handles.has("t2"));
+      await controller.pause({ stopActive: true });
+      await waitForCondition(
+        () =>
+          controller.store.getTask("t1")?.status === "ready" &&
+          controller.store.getTask("t2")?.status === "ready",
+      );
+
+      // Put t1 skipped (unblockDependents: false) and t2 queued_for_merge depending on t1
+      controller.store.updateTask("t1", {
+        status: "skipped",
+        unblockDependentsOnSkip: false,
+        leaseHeld: false,
+      });
+      controller.store.updateTask("t2", {
+        dependsOn: ["t1"],
+        status: "queued_for_merge",
+      });
+
+      await controller.resume();
+      const settled = await controller.waitUntilSettled();
+      assert.equal(settled.status, "paused");
+      assert.equal(settled.pauseReason, "task_failed");
+      const snap = controller.getSnapshot();
+      assert.match(snap.lastDiagnostic ?? "", /t2 \(queued_for_merge\)/);
+      assert.equal(snap.triageContext?.humanDecisionRequired, true);
+    }
+  });
+
+  it("8. [P0] guarantees atomic pre-tx ordering on DB failure and post-commit rollback/steer crash safety without leaking stoppingTaskIds", async () => {
+    // Subcase A: store.transaction failure must NOT mutate worktrees, detach workers, revoke tokens, or leak contracts.md
+    {
+      const { repoRoot, cacheRoot } = initTempGitRepo();
+      const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+      let t1Req: SpawnRequest | undefined;
+      let t1Handle: FakeRunHandle | undefined;
+      const runner = new FakeRunnerAdapter({
+        onSpawn: (req, handle) => {
+          t1Req = req;
+          t1Handle = handle;
+        },
+      });
+
+      const controller = await TroopController.createFromPlan(
+        {
+          goal: "Pre-tx atomicity test",
+          contractsMarkdown: "# Contracts\n- Original\n",
+          tasks: [
+            {
+              id: "t1",
+              title: "Task 1",
+              description: "Write src/t1.ts",
+              ownedPaths: ["src/t1.ts"],
+              acceptanceCriteria: ["ok"],
+            },
+          ],
+        },
+        {
+          repoRoot,
+          worktreeManager: wm,
+          runner,
+          config: { verifierPolicy: "off" },
+        },
+      );
+      controllersToClose.push(controller);
+
+      await waitForCondition(() => t1Handle !== undefined);
+      const binding = readWorkerBinding(t1Req!.cwd);
+      assert.ok(controller.store.validateAttemptToken(binding.token));
+
+      let rollbackCalls = 0;
+      const origRollback = wm.rollbackWorkerWorktree.bind(wm);
+      wm.rollbackWorkerWorktree = async (...args) => {
+        rollbackCalls++;
+        return origRollback(...args);
+      };
+
+      const origContracts = readFileSync(controller.store.contractsPath, "utf8");
+      const origTx = controller.store.transaction.bind(controller.store);
+      controller.store.transaction = (<T>(fn: () => T): T => {
+        return origTx(() => {
+          fn();
+          throw new Error("Simulated SQLite commit failure");
+        });
+      }) as typeof controller.store.transaction;
+
+      await assert.rejects(
+        () =>
+          controller.mutateDag({
+            amendContracts: {
+              contracts: "# Contracts\n- Mutated\n",
+              summary: "Breaking edit that fails tx",
+              allowBreaking: true,
+            },
+          }),
+        /Simulated SQLite commit failure/,
+      );
+
+      // Restore transaction & rollback
+      controller.store.transaction = origTx;
+      wm.rollbackWorkerWorktree = origRollback;
+
+      // Zero side effects leaked!
+      assert.equal(rollbackCalls, 0);
+      assert.equal(runner.stops.length, 0);
+      assert.equal(
+        readFileSync(controller.store.contractsPath, "utf8"),
+        origContracts,
+      );
+      assert.ok(
+        controller.store.validateAttemptToken(binding.token),
+        "Attempt token must remain valid after rolled-back DB tx",
+      );
+      assert.ok(
+        controller.getSnapshot().activeWorkerActivities?.t1,
+        "Active worker must remain attached after rolled-back DB tx",
+      );
+
+      // Worker can still complete cleanly
+      writeRelFile(t1Req!.cwd, "src/t1.ts", "export const t1 = 1;\n");
+      t1Handle!.complete();
+      const done = await controller.waitUntilSettled();
+      assert.equal(done.status, "completed");
+    }
+
+    // Subcase B: Post-commit rollback error on one task must NOT leak stoppingTaskIds or skip stopping second task, and steer failure must NOT throw or skip scheduleTick()
+    {
+      const { repoRoot, cacheRoot } = initTempGitRepo();
+      const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+      const handles = new Map<string, { req: SpawnRequest; handle: FakeRunHandle }>();
+      const runner = new FakeRunnerAdapter({
+        supportsSteer: true,
+        onSpawn: (req, handle) => {
+          const taskId = req.nodeId.split(":")[0];
+          handles.set(`${taskId}:${req.nodeId}`, { req, handle });
+        },
+      });
+
+      const controller = await TroopController.createFromPlan(
+        {
+          goal: "Post-commit crash resilience",
+          contractsMarkdown: "# Contracts\n- Line 1\n",
+          tasks: [
+            {
+              id: "t1",
+              title: "Task 1",
+              description: "Write src/t1.ts",
+              ownedPaths: ["src/t1.ts"],
+              acceptanceCriteria: ["ok"],
+            },
+            {
+              id: "t2",
+              title: "Task 2",
+              description: "Write src/t2.ts",
+              ownedPaths: ["src/t2.ts"],
+              acceptanceCriteria: ["ok"],
+            },
+            {
+              id: "t3",
+              title: "Task 3",
+              description: "Write src/t3.ts",
+              ownedPaths: ["src/t3.ts"],
+              acceptanceCriteria: ["ok"],
+            },
+          ],
+        },
+        {
+          repoRoot,
+          worktreeManager: wm,
+          runner,
+          config: {
+            verifierPolicy: "off",
+            maxConcurrency: 3,
+            workerExecutionMode: "rpc_detached",
+          },
+        },
+      );
+      controllersToClose.push(controller);
+
+      await waitForCondition(
+        () =>
+          handles.has("t1:t1:work:1") &&
+          handles.has("t2:t2:work:1") &&
+          handles.has("t3:t3:work:1"),
+      );
+
+      // Fail rollbackWorkerWorktree for t1 only; fail runner.steer for t3
+      const origRollback = wm.rollbackWorkerWorktree.bind(wm);
+      let failedT1Once = false;
+      wm.rollbackWorkerWorktree = async (runId, taskId, sha) => {
+        if (taskId === "t1" && !failedT1Once) {
+          failedT1Once = true;
+          throw new Error("Simulated git worktree rollback failure on t1");
+        }
+        return origRollback(runId, taskId, sha);
+      };
+      const origSteer = runner.steer.bind(runner);
+      runner.steer = async (runId, msg) => {
+        if (runId === handles.get("t3:t3:work:1")!.handle.runId) {
+          throw new Error("Simulated steer RPC failure on t3");
+        }
+        return origSteer(runId, msg);
+      };
+
+      const res = await controller.mutateDag({
+        amendContracts: {
+          contracts: "# Contracts\n- Line 1 UPDATED\n",
+          summary: "Breaking edit resetting t1 and t2 while whitelisting t3",
+          allowBreaking: true,
+          whitelistedTaskIds: ["t3"],
+        },
+        steerTasks: [{ taskId: "t3", message: "Adjust to updated contract" }],
+      });
+
+      assert.equal(res.ok, true);
+      assert.equal(res.steerFailures?.length, 1);
+      assert.equal(res.steerFailures?.[0]?.taskId, "t3");
+      assert.match(res.steerFailures?.[0]?.error ?? "", /Simulated steer RPC failure/);
+      assert.ok(
+        (res.warnings ?? []).some((w) => w.includes("Simulated git worktree rollback failure on t1")),
+      );
+
+      // BOTH t1 and t2 must have been stopped, neither leaked in stoppingTaskIds,
+      // and scheduleTick() must have respawned BOTH t1#2 and t2#2!
+      assert.ok(runner.stops.includes(handles.get("t1:t1:work:1")!.handle.runId));
+      assert.ok(runner.stops.includes(handles.get("t2:t2:work:1")!.handle.runId));
+
+      await waitForCondition(
+        () => handles.has("t1:t1:work:2") && handles.has("t2:t2:work:2"),
+      );
+
+      // Complete all three tasks cleanly
+      for (const key of ["t1:t1:work:2", "t2:t2:work:2", "t3:t3:work:1"]) {
+        const entry = handles.get(key)!;
+        const tid = key.split(":")[0];
+        writeRelFile(entry.req.cwd, `src/${tid}.ts`, `export const ${tid} = 2;\n`);
+        entry.handle.complete();
+      }
+
+      const done = await controller.waitUntilSettled();
+      assert.equal(done.status, "completed");
+    }
+  });
+
+  it("9. [P1] eliminates verifying_final cancellation races during in-flight spawn and late completed verdicts", async () => {
+    const { repoRoot, cacheRoot } = initTempGitRepo();
+    const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+    let finalSpawnCount = 0;
+    let resolveDeferredFinalSpawn!: (val: { runId: string }) => void;
+    let deferredFinalSpawnStarted = false;
+
+    const baseRunner = new FakeRunnerAdapter({
+      onSpawn: (req, handle) => {
+        if (req.agent === "troop-verifier" && req.nodeId.startsWith("final:verify:")) {
+          handle.complete({ structuredOutput: passVerdict("Second final pass") });
+          return;
+        }
+        const taskId = req.nodeId.split(":")[0];
+        writeRelFile(req.cwd, `src/${taskId}.ts`, `export const ${taskId} = 1;\n`);
+        handle.complete();
+      },
+    });
+
+    const origSpawn = baseRunner.spawn.bind(baseRunner);
+    baseRunner.spawn = async (req: SpawnRequest) => {
+      if (req.agent === "troop-verifier" && req.nodeId.startsWith("final:verify:")) {
+        finalSpawnCount++;
+        if (finalSpawnCount === 1) {
+          deferredFinalSpawnStarted = true;
+          return new Promise<{ runId: string }>((resolve) => {
+            resolveDeferredFinalSpawn = resolve;
+          });
+        }
+      }
+      return origSpawn(req);
+    };
+
+    const alerts: Array<{ message: string; level: string }> = [];
+    const controller = await TroopController.createFromPlan(
+      {
+        goal: "verifying_final spawn abort race",
+        contractsMarkdown: "# Contracts\n",
+        tasks: [
+          {
+            id: "t1",
+            title: "Task 1",
+            description: "Write src/t1.ts",
+            ownedPaths: ["src/t1.ts"],
+            acceptanceCriteria: ["ok"],
+          },
+        ],
+      },
+      {
+        repoRoot,
+        worktreeManager: wm,
+        runner: baseRunner,
+        config: {
+          verifierPolicy: "off",
+          finalAdversarialReview: true,
+        },
+        onAlert: (message, level) => alerts.push({ message, level }),
+      },
+    );
+    controllersToClose.push(controller);
+
+    await waitForCondition(() => deferredFinalSpawnStarted);
+    assert.equal(controller.store.getRun()?.status, "verifying_final");
+
+    // Cancel verifying_final via mutateDag WHILE runner.spawn(final:verify:0) is still pending!
+    const mutRes = await controller.mutateDag({
+      addTasks: [
+        {
+          id: "t2",
+          title: "Task 2",
+          description: "Write src/t2.ts",
+          ownedPaths: ["src/t2.ts"],
+          acceptanceCriteria: ["ok"],
+        },
+      ],
+    });
+    assert.equal(mutRes.ok, true);
+
+    // Now resolve the stale spawn() with a late runId -> runDelegation MUST immediately stop it!
+    resolveDeferredFinalSpawn({ runId: "late-final-verify-run" });
+
+    await waitForCondition(() =>
+      baseRunner.stops.includes("late-final-verify-run"),
+    );
+
+    const done = await controller.waitUntilSettled();
+    assert.equal(done.status, "completed");
+    assert.equal(controller.store.getTask("t2")?.status, "integrated");
+
+    // Only the second (non-aborted) final_verifier_verdict should have been audited, and zero warning/error alerts!
+    const verdicts = controller
+      .getRecentAuditEvents(100)
+      .filter((e) => e.type === "final_verifier_verdict");
+    assert.equal(verdicts.length, 1);
+    assert.equal(
+      alerts.filter((a) => a.level === "error" || a.level === "warning").length,
+      0,
+    );
+
+    // Subcase B: Late completed contract_gap escalation racing with cancellation must NOT log verdict or post blackboard warning
+    {
+      const repo2 = initTempGitRepo();
+      const wm2 = await WorktreeManager.create(repo2.repoRoot, {
+        cacheRoot: repo2.cacheRoot,
+      });
+
+      let finalCount2 = 0;
+      let firstFinalHandle2: FakeRunHandle | undefined;
+      const runner2 = new FakeRunnerAdapter({
+        onSpawn: (req, handle) => {
+          if (req.agent === "troop-verifier" && req.nodeId.startsWith("final:verify:")) {
+            finalCount2++;
+            if (finalCount2 === 1) {
+              firstFinalHandle2 = handle;
+              return;
+            }
+            handle.complete({ structuredOutput: passVerdict("Clean pass") });
+            return;
+          }
+          const taskId = req.nodeId.split(":")[0];
+          writeRelFile(req.cwd, `src/${taskId}.ts`, `export const ${taskId} = 1;\n`);
+          handle.complete();
+        },
+      });
+      // Prevent stop() from immediately emitting stopped so we can simulate a late completed verdict racing with abort
+      const origStop = runner2.stop.bind(runner2);
+      runner2.stop = async (runId: string) => {
+        if (firstFinalHandle2 && runId === firstFinalHandle2.runId) {
+          runner2.stops.push(runId);
+          return;
+        }
+        return origStop(runId);
+      };
+
+      const ctrl2 = await TroopController.createFromPlan(
+        {
+          goal: "verifying_final late completed verdict race",
+          contractsMarkdown: "# Contracts\n",
+          tasks: [
+            {
+              id: "t1",
+              title: "Task 1",
+              description: "Write src/t1.ts",
+              ownedPaths: ["src/t1.ts"],
+              acceptanceCriteria: ["ok"],
+            },
+          ],
+        },
+        {
+          repoRoot: repo2.repoRoot,
+          worktreeManager: wm2,
+          runner: runner2,
+          config: { verifierPolicy: "off", finalAdversarialReview: true },
+        },
+      );
+      controllersToClose.push(ctrl2);
+
+      await waitForCondition(
+        () =>
+          ctrl2.store.getRun()?.status === "verifying_final" &&
+          firstFinalHandle2 !== undefined,
+      );
+
+      // Cancel verifying_final by adding t2
+      const mut2 = await ctrl2.mutateDag({
+        addTasks: [
+          {
+            id: "t2",
+            title: "Task 2",
+            description: "Write src/t2.ts",
+            ownedPaths: ["src/t2.ts"],
+            acceptanceCriteria: ["ok"],
+          },
+        ],
+      });
+      assert.equal(mut2.ok, true);
+
+      // Simulate stale verifier emitting a completed contract_gap escalation after cancellation
+      firstFinalHandle2!.complete({
+        structuredOutput: {
+          pass: false,
+          blockers: [],
+          escalation: {
+            kind: "contract_gap",
+            summary: "Stale contract gap from cancelled final verify",
+            affectedPaths: ["src/t1.ts"],
+          },
+          nonBlockingNotes: [],
+        } satisfies VerifierVerdict,
+      });
+
+      const done2 = await ctrl2.waitUntilSettled();
+      assert.equal(done2.status, "completed");
+
+      const warnings = ctrl2
+        .getBlackboard()
+        .filter((e) => e.kind === "warning");
+      assert.equal(warnings.length, 0);
+      const verdicts2 = ctrl2
+        .getRecentAuditEvents(100)
+        .filter((e) => e.type === "final_verifier_verdict");
+      assert.equal(verdicts2.length, 1);
+      assert.equal(verdicts2[0].verdict.pass, true);
+    }
+  });
+
+  it("10. [P1] avoids autonomous self-stagnation when resume: false while still counting autoAmendmentsUsed", async () => {
+    const { repoRoot, cacheRoot } = initTempGitRepo();
+    const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+    let t1Attempts = 0;
+    const runner = new FakeRunnerAdapter({
+      onSpawn: (req, handle) => {
+        const taskId = req.nodeId.split(":")[0];
+        if (taskId === "t1") {
+          t1Attempts++;
+          if (t1Attempts === 1) {
+            handle.fail("First attempt failed");
+            return;
+          }
+          writeRelFile(req.cwd, "src/t1.ts", "export const t1 = 1;\n");
+          handle.complete();
+          return;
+        }
+        writeRelFile(req.cwd, `src/${taskId}.ts`, `export const ${taskId} = 1;\n`);
+        handle.complete();
+      },
+    });
+
+    const controller = await TroopController.createFromPlan(
+      {
+        goal: "Autonomous resume:false non-stagnation",
+        contractsMarkdown: "# Contracts\n- Rule 1\n",
+        tasks: [
+          {
+            id: "t1",
+            title: "Task 1",
+            description: "Write src/t1.ts",
+            ownedPaths: ["src/t1.ts"],
+            acceptanceCriteria: ["ok"],
+          },
+        ],
+      },
+      {
+        repoRoot,
+        worktreeManager: wm,
+        runner,
+        config: {
+          verifierPolicy: "off",
+          maxRetriesPerTask: 0,
+          maxAutoRemediations: 1,
+          maxAutoAmendments: 1,
+        },
+      },
+    );
+    controllersToClose.push(controller);
+
+    const paused = await controller.waitUntilSettled();
+    assert.equal(paused.status, "paused");
+    assert.equal(paused.pauseReason, "task_failed");
+
+    // Step 1: autonomous mutation with resume: false (including additive amendContracts)
+    const step1 = await controller.mutateDag({
+      amendContracts: {
+        contracts: "# Contracts\n- Rule 1\n- Rule 2\n",
+        summary: "Clarify rule 2",
+      },
+      addTasks: [
+        {
+          id: "t_helper",
+          title: "Helper",
+          description: "Write src/t_helper.ts",
+          ownedPaths: ["src/t_helper.ts"],
+          acceptanceCriteria: ["ok"],
+        },
+      ],
+      resume: false,
+      isAutonomousTurn: true,
+    });
+    assert.equal(step1.ok, true);
+    assert.equal(controller.store.getRun()?.autoRemediationsUsed ?? 0, 0);
+    assert.equal(controller.store.getRun()?.lastFailureSignature, undefined);
+    assert.equal(controller.store.getRun()?.autoAmendmentsUsed, 1);
+
+    // Step 2: second autonomous amendContracts MUST be blocked by autoAmendmentsUsed cap
+    const extraAmend = await controller.mutateDag({
+      amendContracts: {
+        contracts: "# Contracts\n- Rule 1\n- Rule 2\n- Rule 3\n",
+        summary: "Should exceed cap",
+      },
+      resume: false,
+      isAutonomousTurn: true,
+    });
+    assert.equal(extraAmend.ok, false);
+    assert.equal(extraAmend.humanDecisionRequired, true);
+
+    // Step 3: autonomous retryTasks + resume: true MUST succeed (NOT self-stagnated!)
+    const step2 = await controller.mutateDag({
+      retryTasks: [{ taskId: "t1", hint: "Now retry with helper" }],
+      resume: true,
+      isAutonomousTurn: true,
+    });
+    assert.equal(step2.ok, true);
+    assert.equal(controller.store.getRun()?.autoRemediationsUsed, 1);
+    assert.ok(controller.store.getRun()?.lastFailureSignature);
+
+    const done = await controller.waitUntilSettled();
+    assert.equal(done.status, "completed");
+  });
+
+  it("11. [P1] prevents skipPerMergeVerify: true leaf-task bypass via skipTaskIds or updateTasks", async () => {
+    const { repoRoot, cacheRoot } = initTempGitRepo();
+    const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+    const handles = new Map<string, { req: SpawnRequest; handle: FakeRunHandle }>();
+    const runner = new FakeRunnerAdapter({
+      onSpawn: (req, handle) => {
+        const taskId = req.nodeId.split(":")[0];
+        handles.set(taskId, { req, handle });
+      },
+    });
+
+    const controller = await TroopController.createFromPlan(
+      {
+        goal: "skipPerMergeVerify bypass guard",
+        contractsMarkdown: "# Contracts\n",
+        tasks: [
+          {
+            id: "t1",
+            title: "Intermediate",
+            description: "Write src/t1.ts",
+            ownedPaths: ["src/t1.ts"],
+            acceptanceCriteria: ["ok"],
+            skipPerMergeVerify: true,
+          },
+          {
+            id: "t2",
+            title: "Leaf",
+            description: "Write src/t2.ts",
+            dependsOn: ["t1"],
+            ownedPaths: ["src/t2.ts"],
+            acceptanceCriteria: ["ok"],
+          },
+        ],
+      },
+      {
+        repoRoot,
+        worktreeManager: wm,
+        runner,
+        config: { verifierPolicy: "off" },
+      },
+    );
+    controllersToClose.push(controller);
+
+    await waitForCondition(() => handles.has("t1"));
+
+    // Skipping t2 while t1 (skipPerMergeVerify: true) is still non-integrated MUST be rejected
+    await assert.rejects(
+      () =>
+        controller.mutateDag({
+          skipTaskIds: [{ taskId: "t2" }],
+        }),
+      /skipPerMergeVerify.*intermediate/i,
+    );
+
+    // Removing t1 from t2.dependsOn via updateTasks MUST also be rejected
+    await assert.rejects(
+      () =>
+        controller.mutateDag({
+          updateTasks: [{ taskId: "t2", dependsOn: [] }],
+        }),
+      /skipPerMergeVerify.*intermediate/i,
+    );
+
+    // Once t1 integrates, skipping t2 is allowed
+    const t1 = handles.get("t1")!;
+    writeRelFile(t1.req.cwd, "src/t1.ts", "export const t1 = 1;\n");
+    t1.handle.complete();
+
+    await waitForCondition(
+      () => controller.store.getTask("t1")?.status === "integrated",
+    );
+    await controller.pause({ stopActive: true });
+    await waitForCondition(
+      () =>
+        controller.store.getRun()?.status === "paused" &&
+        controller.store.getTask("t2")?.status === "ready",
+    );
+
+    const skipRes = await controller.mutateDag({
+      skipTaskIds: [{ taskId: "t2" }],
+      resume: true,
+    });
+    assert.equal(skipRes.ok, true);
+
+    const done = await controller.waitUntilSettled();
+    assert.equal(done.status, "completed");
+  });
+
+  it("12. [P1] resolves pending waitUntilSettled() waiters when shutdown() is called mid-run", async () => {
+    const { repoRoot, cacheRoot } = initTempGitRepo();
+    const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+    let spawned = false;
+    const runner = new FakeRunnerAdapter({
+      onSpawn: () => {
+        spawned = true;
+      },
+    });
+
+    const controller = await TroopController.createFromPlan(
+      {
+        goal: "shutdown resolves settledWaiters",
+        contractsMarkdown: "# Contracts\n",
+        tasks: [
+          {
+            id: "t1",
+            title: "Task 1",
+            description: "Write src/t1.ts",
+            ownedPaths: ["src/t1.ts"],
+            acceptanceCriteria: ["ok"],
+          },
+        ],
+      },
+      {
+        repoRoot,
+        worktreeManager: wm,
+        runner,
+        config: { verifierPolicy: "off" },
+      },
+    );
+    controllersToClose.push(controller);
+
+    await waitForCondition(() => spawned);
+
+    const settledPromise = controller.waitUntilSettled();
+    await controller.shutdown();
+
+    const snap = await Promise.race([
+      settledPromise,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("waitUntilSettled hung after shutdown()")), 2000),
+      ),
+    ]);
+    assert.equal(snap.id, controller.runId);
+    assert.equal(snap.status, "running");
+  });
+
+  it("13. [P1] recordExternalBudget meters mid-wave scout spend, appends audit event, and enforces ceilings", async () => {
+    const { repoRoot, cacheRoot } = initTempGitRepo();
+    const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+    let t1Handle: FakeRunHandle | undefined;
+    let t1Req: SpawnRequest | undefined;
+    const runner = new FakeRunnerAdapter({
+      onSpawn: (req, handle) => {
+        t1Req = req;
+        t1Handle = handle;
+      },
+    });
+
+    let stateChanges = 0;
+    const controller = await TroopController.createFromPlan(
+      {
+        goal: "External budget metering",
+        contractsMarkdown: "# Contracts\n",
+        tasks: [
+          {
+            id: "t1",
+            title: "Task 1",
+            description: "Write src/t1.ts",
+            ownedPaths: ["src/t1.ts"],
+            acceptanceCriteria: ["ok"],
+          },
+          {
+            id: "t2",
+            title: "Task 2",
+            description: "Write src/t2.ts",
+            dependsOn: ["t1"],
+            ownedPaths: ["src/t2.ts"],
+            acceptanceCriteria: ["ok"],
+          },
+        ],
+      },
+      {
+        repoRoot,
+        worktreeManager: wm,
+        runner,
+        config: {
+          verifierPolicy: "off",
+          maxBudgetUsd: 0.1,
+        },
+        onStateChange: () => {
+          stateChanges++;
+        },
+      },
+    );
+    controllersToClose.push(controller);
+
+    await waitForCondition(() => t1Handle !== undefined);
+    const beforeStateChanges = stateChanges;
+
+    // Record mid-wave scout spend that crosses maxBudgetUsd ($0.12 >= $0.10)
+    const updated = await controller.recordExternalBudget("mid-wave-scout", {
+      spawnsUsed: 1,
+      inputTokens: 1200,
+      outputTokens: 400,
+      estimatedCostUsd: 0.12,
+    });
+    assert.ok(updated);
+    assert.equal(updated!.budget.spawnsUsed, 2); // 1 worker + 1 external scout
+    assert.equal(updated!.budget.inputTokens, 1200);
+    assert.equal(updated!.budget.outputTokens, 400);
+    assert.ok(Math.abs(updated!.budget.estimatedCostUsd - 0.12) < 1e-9);
+    assert.ok(stateChanges > beforeStateChanges);
+
+    const budgetEvents = controller
+      .getRecentAuditEvents(50)
+      .filter((e) => e.type === "budget_updated" && e.runnerRunId === "mid-wave-scout");
+    assert.equal(budgetEvents.length, 1);
+
+    // Complete t1 -> wave MUST drain-pause with budget_exceeded without merging or spawning t2!
+    writeRelFile(t1Req!.cwd, "src/t1.ts", "export const t1 = 1;\n");
+    t1Handle!.complete();
+
+    const paused = await controller.waitUntilSettled();
+    assert.equal(paused.status, "paused");
+    assert.equal(paused.pauseReason, "budget_exceeded");
+    assert.equal(controller.store.getTask("t1")?.status, "queued_for_merge");
+    assert.equal(controller.store.getTask("t2")?.status, "pending");
+  });
+
+  it("14. [P2] createFromPlan rollback aborts started runs, cleans worktrees before rmSync(runDir), and leaves zero leaked dirs or branches", async () => {
+    const { repoRoot, cacheRoot } = initTempGitRepo();
+    const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+    const order: string[] = [];
+    const origCleanup = wm.cleanupRunWorktrees.bind(wm);
+    wm.cleanupRunWorktrees = async (runId, deleteBranches) => {
+      // Verify runDir STILL exists when cleanupRunWorktrees runs (cleanupRunWorktrees BEFORE rmSync(runDir))
+      const runDir = path.join(repoRoot, ".pi", "troop", runId);
+      order.push(`cleanup:runDirExists=${existsSync(runDir)}`);
+      return origCleanup(runId, deleteBranches);
+    };
+
+    const runner = new FakeRunnerAdapter();
+    // Force startLoop to fail via throwing on first worker dispatch inside startLoop -> tick
+    const origEnsureWorker = wm.ensureWorkerWorktree.bind(wm);
+    wm.ensureWorkerWorktree = async () => {
+      throw new Error("Simulated post-start worktree failure");
+    };
+
+    await assert.rejects(
+      () =>
+        TroopController.createFromPlan(
+          {
+            goal: "Rollback ordering test",
+            contractsMarkdown: "# Contracts\n",
+            tasks: [
+              {
+                id: "t1",
+                title: "Task 1",
+                description: "Write src/t1.ts",
+                ownedPaths: ["src/t1.ts"],
+                acceptanceCriteria: ["ok"],
+              },
+            ],
+          },
+          {
+            repoRoot,
+            worktreeManager: wm,
+            runner,
+            config: { verifierPolicy: "off" },
+          },
+        ),
+      /Simulated post-start worktree failure/,
+    );
+
+    wm.ensureWorkerWorktree = origEnsureWorker;
+    wm.cleanupRunWorktrees = origCleanup;
+
+    assert.deepEqual(order, ["cleanup:runDirExists=true"]);
+    assert.deepEqual(listTroopRunDirs(repoRoot), []);
+    assert.deepEqual(listTroopBranches(repoRoot), []);
+  });
+});
