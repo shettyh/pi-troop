@@ -1189,6 +1189,21 @@ export function mergeConfigOverrides(
     }
   }
 
+  if (
+    cliOverrides.requireFreshVerifier === false &&
+    cliOverrides.verifierPolicy === undefined
+  ) {
+    merged.verifierPolicy = "off";
+    if (cliOverrides.finalAdversarialReview === undefined) {
+      merged.finalAdversarialReview = false;
+    }
+  } else if (
+    cliOverrides.verifierPolicy === "off" &&
+    cliOverrides.finalAdversarialReview === undefined
+  ) {
+    merged.finalAdversarialReview = false;
+  }
+
   if (cliOverrides.protectedPaths !== undefined) {
     merged.protectedPaths = mergeAdditiveProtectedPaths(
       base.protectedPaths,
@@ -1842,6 +1857,11 @@ function parseComplexityModelsValue(
     const spec = piece.slice(eq + 1).trim();
     rawObj[tier] = spec;
   }
+  if (Object.keys(rawObj).length === 0) {
+    throw new Error(
+      `Invalid "complexityModels" value "${raw}": expected JSON object, "low|medium|high=provider/model[:thinking]" pairs, or "none"/"inherit"`,
+    );
+  }
   return validateComplexityModelsField(rawObj, "");
 }
 
@@ -1898,6 +1918,9 @@ export function setPersistedConfigKey(
         );
       }
       target[spec.key] = val;
+      if (spec.key === "verifierPolicy") {
+        delete next.requireFreshVerifier;
+      }
       break;
     }
     case "int": {
@@ -1929,6 +1952,9 @@ export function setPersistedConfigKey(
       break;
     case "boolean":
       target[spec.key] = parseBooleanValue(rawValue, validKey);
+      if (spec.key === "requireFreshVerifier") {
+        delete next.verifierPolicy;
+      }
       break;
     case "string": {
       const trimmed = rawValue.trim();

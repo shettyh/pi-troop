@@ -59,6 +59,7 @@ export interface PerTaskReviewGateDecision {
 
 interface ParsedDiffFileSection {
   path: string;
+  previousPaths: string[];
   addedLines: number;
   deletedLines: number;
   changedContentLines: string[];
@@ -105,8 +106,10 @@ const GENERIC_CONTRACT_BASENAMES = new Set([
 ]);
 
 const DOCS_DIR_RE = /(?:^|\/)docs\//i;
-const DOCS_EXT_RE = /\.(?:md|mdx|txt)$/i;
-const LICENSE_BASENAME_RE = /^license(?:[._-].*)?$/i;
+const DOCS_TEXT_EXT_RE = /\.(?:md|mdx|txt|rst|adoc)$/i;
+const DOCS_ASSET_EXT_RE = /\.(?:png|jpe?g|gif|svg|webp|pdf)$/i;
+const DOCS_EXTENSIONLESS_BASENAME_RE = /^(?:readme|license|changelog)$/i;
+const LICENSE_BASENAME_RE = /^license(?:[-_][a-z0-9-]+)?$/i;
 
 const TEST_DIR_RE = /(?:^|\/)(?:test|tests|__tests__)\//i;
 const TEST_FILENAME_RE = /(?:\.(?:test|spec)\.[^/]+|_test\.[^/]+)$/i;
@@ -126,11 +129,10 @@ const SECURITY_CONTENT_CASE_SENSITIVE_RE =
 const CONTRACTS_PATH_RE =
   /(?:^|[/_.-])(?:types|schema|schemas|protocol|protocols|contract|contracts|api|public-api|interfaces)(?:[/_.-]|$)/i;
 
-const CONTRACTS_EXPORT_RE =
-  /^\s*export\s+(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:interface|type|function)\b/;
-
 const CONTRACT_SURFACE_EXPORT_RE =
-  /^\s*export\s+(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:interface|type|class|function|const)\b/;
+  /^\s*export\s+(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:(?:interface|type|class|function|enum|const|let|var)\b|\{|\*)/;
+
+const CONTRACTS_EXPORT_RE = CONTRACT_SURFACE_EXPORT_RE;
 
 const CONCURRENCY_PATH_RE =
   /(?:^|[/_.-])(?:lock|locks|mutex|queue|cas|worktree|worker|workers|atomic|transaction|transactions|abort|signal|scheduler|scheduling|parallel|concurrency|merge|pipeline)(?:[/_.-]|$)/i;
@@ -339,6 +341,7 @@ function parseDiffDetails(diffText: string): ParsedDiffDetails {
     aPath?: string;
     bPath?: string;
     renameTo?: string;
+    isCopy: boolean;
     addedLines: number;
     deletedLines: number;
     changedContentLines: string[];
@@ -349,11 +352,13 @@ function parseDiffDetails(diffText: string): ParsedDiffDetails {
   }
 
   let current: MutableSection | null = null;
+  let sawGitDiffHeader = false;
   let orphanAddedLines = 0;
   let orphanDeletedLines = 0;
   const orphanChangedContentLines: string[] = [];
 
   const createEmptySection = (): MutableSection => ({
+    isCopy: false,
     addedLines: 0,
     deletedLines: 0,
     changedContentLines: [],
@@ -373,16 +378,28 @@ function parseDiffDetails(diffText: string): ParsedDiffDetails {
           : current.aPath && current.aPath !== "/dev/null"
             ? current.aPath
             : undefined;
+    const previousPath =
+      !current.isCopy &&
+      current.aPath &&
+      current.aPath !== "/dev/null" &&
+      resolvedPath &&
+      current.aPath !== resolvedPath
+        ? current.aPath
+        : undefined;
 
     if (resolvedPath) {
       const existing = sectionMap.get(resolvedPath);
       if (existing) {
+        if (previousPath && !existing.previousPaths.includes(previousPath)) {
+          existing.previousPaths.push(previousPath);
+        }
         existing.addedLines += current.addedLines;
         existing.deletedLines += current.deletedLines;
         existing.changedContentLines.push(...current.changedContentLines);
       } else {
         const entry: ParsedDiffFileSection = {
           path: resolvedPath,
+          previousPaths: previousPath ? [previousPath] : [],
           addedLines: current.addedLines,
           deletedLines: current.deletedLines,
           changedContentLines: [...current.changedContentLines],
@@ -402,6 +419,7 @@ function parseDiffDetails(diffText: string): ParsedDiffDetails {
     const line = lines[i];
 
     if (line.startsWith("diff --git ")) {
+      sawGitDiffHeader = true;
       flushCurrent();
       current = createEmptySection();
       const parsed = parseDiffGitHeader(line);
@@ -443,6 +461,7 @@ function parseDiffDetails(diffText: string): ParsedDiffDetails {
 
     // Detect a new non-git unified diff file header pair even after a previous hunk
     if (
+      !sawGitDiffHeader &&
       current?.inHunk &&
       isLikelyUnifiedFileHeaderPair(line, lines[i + 1])
     ) {
@@ -466,8 +485,14 @@ function parseDiffDetails(diffText: string): ParsedDiffDetails {
         if (raw) current.renameTo = raw;
         continue;
       }
+      if (line.startsWith("copy from ")) {
+        if (!current) current = createEmptySection();
+        current.isCopy = true;
+        continue;
+      }
       if (line.startsWith("copy to ")) {
         if (!current) current = createEmptySection();
+        current.isCopy = true;
         const raw = normalizePath(unquoteGitPath(line.slice("copy to ".length)));
         if (raw) current.renameTo = raw;
         continue;
@@ -539,10 +564,16 @@ function parseDiffDetails(diffText: string): ParsedDiffDetails {
 export function isDocsOnlyPath(filePath: string): boolean {
   const normalized = normalizePath(filePath);
   if (!normalized) return false;
-  if (DOCS_DIR_RE.test(normalized)) return true;
-  if (DOCS_EXT_RE.test(normalized)) return true;
   const basename = normalized.slice(normalized.lastIndexOf("/") + 1);
-  return LICENSE_BASENAME_RE.test(basename);
+  if (DOCS_TEXT_EXT_RE.test(basename)) return true;
+  if (LICENSE_BASENAME_RE.test(basename)) return true;
+  if (DOCS_DIR_RE.test(normalized)) {
+    return (
+      DOCS_ASSET_EXT_RE.test(basename) ||
+      DOCS_EXTENSIONLESS_BASENAME_RE.test(basename)
+    );
+  }
+  return false;
 }
 
 export function isTestFilePath(filePath: string): boolean {
@@ -605,8 +636,13 @@ function isFileReferencedInContracts(
   return false;
 }
 
+function getSectionPaths(section: ParsedDiffFileSection): string[] {
+  if (section.previousPaths.length === 0) return [section.path];
+  return [...section.previousPaths, section.path];
+}
+
 function metricsFromParsedDiff(details: ParsedDiffDetails): DiffReviewMetrics {
-  const changedFiles = details.sections.map((section) => section.path);
+  const changedFilesSet = new Set<string>();
   let addedLines = details.orphanAddedLines;
   let deletedLines = details.orphanDeletedLines;
   let hasProdChanges = false;
@@ -615,15 +651,18 @@ function metricsFromParsedDiff(details: ParsedDiffDetails): DiffReviewMetrics {
   for (const section of details.sections) {
     addedLines += section.addedLines;
     deletedLines += section.deletedLines;
-    if (isTestFilePath(section.path)) {
-      hasTestChanges = true;
-    } else if (isProdFilePath(section.path)) {
-      hasProdChanges = true;
+    for (const filePath of getSectionPaths(section)) {
+      changedFilesSet.add(filePath);
+      if (isTestFilePath(filePath)) {
+        hasTestChanges = true;
+      } else if (isProdFilePath(filePath)) {
+        hasProdChanges = true;
+      }
     }
   }
 
   return {
-    changedFiles,
+    changedFiles: Array.from(changedFilesSet),
     addedLines,
     deletedLines,
     totalChangedLines: addedLines + deletedLines,
@@ -792,15 +831,21 @@ function hasContractSurfaceChange(
   metrics: DiffReviewMetrics,
   contractsMarkdown: string | undefined,
 ): boolean {
-  if (!metrics.hasProdChanges || !contractsMarkdown?.trim()) {
+  if (!metrics.hasProdChanges) {
     return false;
   }
+  const hasContracts = Boolean(contractsMarkdown?.trim());
   for (const section of details.sections) {
-    if (!isProdFilePath(section.path)) continue;
-    if (!isFileReferencedInContracts(section.path, contractsMarkdown)) {
-      continue;
+    const prodPaths = getSectionPaths(section).filter(isProdFilePath);
+    if (prodPaths.length === 0) continue;
+    if (
+      hasContracts &&
+      prodPaths.some((p) => isFileReferencedInContracts(p, contractsMarkdown))
+    ) {
+      return true;
     }
     if (
+      prodPaths.some((p) => CONTRACTS_PATH_RE.test(p)) &&
       section.changedContentLines.some((line) =>
         CONTRACT_SURFACE_EXPORT_RE.test(line),
       )

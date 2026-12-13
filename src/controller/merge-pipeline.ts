@@ -1231,6 +1231,11 @@ async function runFinalVerifierStep(
 ): Promise<
   | { kind: "passed"; verdict: VerifierVerdict }
   | { kind: "rejected"; verdict: VerifierVerdict }
+  | {
+      kind: "contract_gap_escalation";
+      escalation: VerifierEscalation;
+      diagnostic: string;
+    }
   | { kind: "aborted" }
   | { kind: "ceiling_blocked"; pauseReason: PauseReason; diagnostic: string }
   | { kind: "verifier_error"; diagnostic: string }
@@ -1410,6 +1415,33 @@ async function runFinalVerifierStep(
     if (verdict.pass) {
       return { kind: "passed", verdict };
     }
+    if (verdict.escalation?.kind === "contract_gap") {
+      const esc = verdict.escalation;
+      const detail = [
+        `Final verifier escalated (${esc.kind}): ${esc.summary}`,
+        esc.upstreamTaskId ? `Upstream task: ${esc.upstreamTaskId}` : "",
+        esc.affectedPaths?.length
+          ? `Affected paths: ${esc.affectedPaths.join(", ")}`
+          : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+      await host.withLock(async () => {
+        host.store.postBlackboardEntry({
+          taskId: "controller",
+          kind: "warning",
+          summary: detail.slice(0, 2000),
+          paths: esc.affectedPaths,
+        });
+      });
+
+      return {
+        kind: "contract_gap_escalation",
+        escalation: esc,
+        diagnostic: detail,
+      };
+    }
     return { kind: "rejected", verdict };
   }
 
@@ -1513,6 +1545,7 @@ export async function runFinalVerification(
       const diag = failed
         ? `Final verification command "${failed.command}" failed (exit ${failed.exitCode}):\n${errorText}`
         : `Final verification left unexpected dirty paths: ${verifyRes.dirtyPaths.join(", ")}`;
+      await resetVerifyClean();
       await host.withLock(async () => {
         if (host.isClosed()) return;
         host.handleFinalVerifyFailedLocked(
@@ -1526,8 +1559,7 @@ export async function runFinalVerification(
   }
 
   // ---- Holistic Final Adversarial Review ----
-  const effectivePolicy = resolveEffectiveVerifierPolicy(run.config);
-  if (run.config.finalAdversarialReview === true && effectivePolicy !== "off") {
+  if (run.config.finalAdversarialReview === true) {
     if (host.isClosed() || verifySignal.aborted) {
       await pauseFinalVerificationOnAbort();
       return;
@@ -1596,6 +1628,19 @@ export async function runFinalVerification(
         return;
       }
 
+      if (finalOutcome.kind === "contract_gap_escalation") {
+        await resetVerifyClean();
+        await host.withLock(async () => {
+          if (host.isClosed()) return;
+          host.setLastDiagnostic(finalOutcome.diagnostic);
+          host.emitAlert(finalOutcome.diagnostic, "warning");
+          if (host.requireRun().status === "verifying_final") {
+            host.transitionToPausedLocked("contract_amendment");
+          }
+        });
+        return;
+      }
+
       if (finalOutcome.kind === "rejected") {
         const { diagnostic, errorText } = formatFinalReviewFailureDiagnostic(
           finalOutcome.verdict,
@@ -1615,16 +1660,23 @@ export async function runFinalVerification(
     }
   }
 
+  if (host.isClosed() || verifySignal.aborted) {
+    await pauseFinalVerificationOnAbort();
+    return;
+  }
+
+  let abortedLate = false;
   await host.withLock(async () => {
     if (host.isClosed()) return;
     const live = host.requireRun();
     if (live.status !== "verifying_final") return;
     if (verifySignal.aborted) {
-      const reason = host.getPendingDrainPauseReason() ?? "user";
-      host.setPendingDrainPauseReason(null);
-      host.transitionToPausedLocked(reason);
+      abortedLate = true;
       return;
     }
     await host.completeRunLocked();
   });
+  if (abortedLate) {
+    await pauseFinalVerificationOnAbort();
+  }
 }

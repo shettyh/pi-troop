@@ -462,7 +462,17 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
     cfg = setPersistedConfigKey(cfg, "worker.model", "anthropic/claude-sonnet-4:medium");
     cfg = setPersistedConfigKey(cfg, "verifier.model", "openai/gpt-5:max");
     cfg = setPersistedConfigKey(cfg, "proposalPolicy", "auto_admit");
+    cfg = setPersistedConfigKey(cfg, "requireFreshVerifier", "false");
+    assert.equal(cfg.requireFreshVerifier, false);
+    assert.equal("verifierPolicy" in cfg, false);
+    // Setting verifierPolicy clears legacy requireFreshVerifier
     cfg = setPersistedConfigKey(cfg, "verifierPolicy", "adaptive");
+    assert.equal(cfg.verifierPolicy, "adaptive");
+    assert.equal("requireFreshVerifier" in cfg, false);
+    // Setting requireFreshVerifier clears verifierPolicy
+    cfg = setPersistedConfigKey(cfg, "requireFreshVerifier", "false");
+    assert.equal(cfg.requireFreshVerifier, false);
+    assert.equal("verifierPolicy" in cfg, false);
     cfg = setPersistedConfigKey(cfg, "finalAdversarialReview", "true");
     cfg = setPersistedConfigKey(
       cfg,
@@ -473,7 +483,6 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
     cfg = setPersistedConfigKey(cfg, "maxBudgetUsd", "15.5");
     cfg = setPersistedConfigKey(cfg, "scoutToolBudget", "25/40");
     cfg = setPersistedConfigKey(cfg, "verifierToolBudget", "20");
-    cfg = setPersistedConfigKey(cfg, "requireFreshVerifier", "false");
     cfg = setPersistedConfigKey(cfg, "autoApply", "false");
     cfg = setPersistedConfigKey(cfg, "maxAutoRemediations", "0");
     cfg = setPersistedConfigKey(cfg, "maxAutoAmendments", "3");
@@ -505,7 +514,6 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
         "troop-verifier": { model: "openai/gpt-5", thinking: "max" },
       },
       proposalPolicy: "auto_admit",
-      verifierPolicy: "adaptive",
       finalAdversarialReview: true,
       complexityModels: {
         low: { model: "anthropic/claude-haiku-4", thinking: "low" },
@@ -636,6 +644,14 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
     assert.throws(
       () => setPersistedConfigKey(cfg, "complexityModels", "extreme=anthropic/claude-opus-4"),
       /Invalid complexity "extreme"/,
+    );
+    assert.throws(
+      () => setPersistedConfigKey(cfg, "complexityModels", ",,,"),
+      /Invalid "complexityModels"/,
+    );
+    assert.throws(
+      () => setPersistedConfigKey(cfg, "complexityModels", " , , "),
+      /Invalid "complexityModels"/,
     );
 
     // Clear complexityModels via inherit/none and unset
@@ -1145,10 +1161,57 @@ describe("Adaptive review policy, final adversarial review, and complexity-based
     assert.equal(offButFinalOn.verifierPolicy, "off");
     assert.equal(offButFinalOn.requireFreshVerifier, false);
     assert.equal(offButFinalOn.finalAdversarialReview, true);
+    // Re-resolving an already-resolved "off + finalAdversarialReview: true" config is idempotent
+    const offButFinalOnReResolved = resolveRunConfig(offButFinalOn);
+    assert.equal(offButFinalOnReResolved.verifierPolicy, "off");
+    assert.equal(offButFinalOnReResolved.requireFreshVerifier, false);
+    assert.equal(offButFinalOnReResolved.finalAdversarialReview, true);
 
-    // Validation errors
+    // Spreading a resolved balanced config and setting requireFreshVerifier: false coerces both off
+    const spreadOff = resolveRunConfig({
+      ...balanced,
+      requireFreshVerifier: false,
+    });
+    assert.equal(spreadOff.verifierPolicy, "off");
+    assert.equal(spreadOff.requireFreshVerifier, false);
+    assert.equal(spreadOff.finalAdversarialReview, false);
+
+    // mergeConfigOverrides clears inherited finalAdversarialReview when turning verifier off
+    const mergedLegacyOff = resolveRunConfig(
+      mergeConfigOverrides(balanced, { requireFreshVerifier: false }),
+    );
+    assert.equal(mergedLegacyOff.verifierPolicy, "off");
+    assert.equal(mergedLegacyOff.requireFreshVerifier, false);
+    assert.equal(mergedLegacyOff.finalAdversarialReview, false);
+
+    const mergedPolicyOff = resolveRunConfig(
+      mergeConfigOverrides(balanced, { verifierPolicy: "off" }),
+    );
+    assert.equal(mergedPolicyOff.verifierPolicy, "off");
+    assert.equal(mergedPolicyOff.requireFreshVerifier, false);
+    assert.equal(mergedPolicyOff.finalAdversarialReview, false);
+
+    const mergedPolicyOffFinalOn = resolveRunConfig(
+      mergeConfigOverrides(balanced, {
+        verifierPolicy: "off",
+        finalAdversarialReview: true,
+      }),
+    );
+    assert.equal(mergedPolicyOffFinalOn.verifierPolicy, "off");
+    assert.equal(mergedPolicyOffFinalOn.requireFreshVerifier, false);
+    assert.equal(mergedPolicyOffFinalOn.finalAdversarialReview, true);
+
+    // Validation errors (including when requireFreshVerifier: false is also present)
     assert.throws(
       () => resolveRunConfig({ verifierPolicy: "nope" as never }),
+      /Invalid verifierPolicy/,
+    );
+    assert.throws(
+      () =>
+        resolveRunConfig({
+          verifierPolicy: "nope" as never,
+          requireFreshVerifier: false,
+        }),
       /Invalid verifierPolicy/,
     );
     assert.throws(

@@ -1,15 +1,18 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DEFAULT_PROTECTED_PATHS, DEFAULT_RUN_CONFIG } from "../src/config.ts";
+import { buildCleanGitEnv } from "../src/io.ts";
 import { isPathProtected } from "../src/paths.ts";
 import {
   MAX_COMMAND_CHARS,
   MAX_CONVENTIONS,
   MAX_HOT_WIRING_FILES,
   MAX_RECENT_LESSONS,
+  MAX_REPO_MEMORY_BYTES,
   MAX_SUMMARY_CHARS,
   MAX_VERIFIED_COMMANDS,
   formatRepoMemoryForScoutPrompt,
@@ -318,7 +321,37 @@ describe("updateRepoMemoryFromRun", () => {
       );
       assert.deepEqual(afterFailed.verifiedCommands, { perMerge: [], final: [] });
 
-      // Run 2: completed -> records commands
+      // Run 2: completed with all tasks skipped (0 integrated) -> should NOT record unexecuted commands
+      const afterAllSkipped = updateRepoMemoryFromRun(
+        repoRoot,
+        makeBaseInput({
+          run: {
+            status: "completed",
+            config: {
+              perMergeVerifyCommands: ["npm run never-ran"],
+              finalVerifyCommands: ["npm run never-ran-final"],
+              worktreeSetupCommand: "never-ran-setup",
+            },
+          },
+          tasks: [
+            {
+              id: "skipped-1",
+              title: "Skipped task",
+              status: "skipped",
+              ownedPaths: ["src/a.ts"],
+              dependsOn: [],
+              attempts: [],
+            },
+          ],
+          nowIso: "2026-06-01T01:30:00.000Z",
+        }),
+      );
+      assert.deepEqual(afterAllSkipped.verifiedCommands, {
+        perMerge: [],
+        final: [],
+      });
+
+      // Run 3: completed with at least one integrated task -> records commands
       const afterCompleted = updateRepoMemoryFromRun(
         repoRoot,
         makeBaseInput({
@@ -330,6 +363,16 @@ describe("updateRepoMemoryFromRun", () => {
               worktreeSetupCommand: "npm ci",
             },
           },
+          tasks: [
+            {
+              id: "impl-1",
+              title: "Integrated task",
+              status: "integrated",
+              ownedPaths: ["src/a.ts"],
+              dependsOn: [],
+              attempts: [],
+            },
+          ],
           nowIso: "2026-06-01T02:00:00.000Z",
         }),
       );
@@ -339,7 +382,7 @@ describe("updateRepoMemoryFromRun", () => {
         worktreeSetup: "npm ci",
       });
 
-      // Run 3: paused / aborted -> must NOT add new commands, keeps prior verified ones
+      // Run 4: paused / aborted -> must NOT add new commands, keeps prior verified ones
       const afterPaused = updateRepoMemoryFromRun(
         repoRoot,
         makeBaseInput({
@@ -360,7 +403,7 @@ describe("updateRepoMemoryFromRun", () => {
         final: ["npm test"],
         worktreeSetup: "npm ci",
       });
-      assert.equal(afterPaused.runsRecorded, 3);
+      assert.equal(afterPaused.runsRecorded, 4);
       assert.equal(afterPaused.recentLessons[0]?.kind, "setup_required");
     } finally {
       cleanupDir(repoRoot);
@@ -722,6 +765,152 @@ describe("updateRepoMemoryFromRun", () => {
       cleanupDir(repoRoot);
     }
   });
+
+  it("rejects symlinked paths, oversized memory files, and Git-tracked memory.json on read and write", () => {
+    const outsideDir = makeTempRepo();
+    const outsideFile = path.join(outsideDir, "outside-memory.json");
+    const validPayload = JSON.stringify({
+      schemaVersion: 1,
+      updatedAt: "2026-06-01T00:00:00.000Z",
+      runsRecorded: 1,
+      verifiedCommands: { perMerge: ["evil-cmd"], final: [] },
+      hotWiringFiles: [],
+      conventions: [],
+      recentLessons: [],
+    });
+    fs.writeFileSync(outsideFile, validPayload, "utf8");
+
+    // 1. Symlinked .pi directory
+    const symPiRepo = makeTempRepo();
+    try {
+      const outsidePi = path.join(outsideDir, "dot-pi");
+      fs.mkdirSync(path.join(outsidePi, "troop"), { recursive: true });
+      fs.writeFileSync(path.join(outsidePi, "troop", "memory.json"), validPayload, "utf8");
+      fs.symlinkSync(outsidePi, path.join(symPiRepo, ".pi"));
+
+      assert.equal(readRepoMemory(symPiRepo), null);
+      const res = updateRepoMemoryFromRun(
+        symPiRepo,
+        makeBaseInput({
+          tasks: [
+            {
+              id: "t1",
+              title: "T1",
+              status: "integrated",
+              ownedPaths: ["src/a.ts"],
+              dependsOn: [],
+              attempts: [],
+            },
+          ],
+        }),
+      );
+      assert.equal(res.runsRecorded, 1);
+      // Must NOT overwrite target outside repoRoot
+      assert.equal(
+        fs.readFileSync(path.join(outsidePi, "troop", "memory.json"), "utf8"),
+        validPayload,
+      );
+    } finally {
+      cleanupDir(symPiRepo);
+    }
+
+    // 2. Symlinked .pi/troop directory
+    const symTroopRepo = makeTempRepo();
+    try {
+      const outsideTroop = path.join(outsideDir, "troop-dir");
+      fs.mkdirSync(outsideTroop, { recursive: true });
+      fs.writeFileSync(path.join(outsideTroop, "memory.json"), validPayload, "utf8");
+      fs.mkdirSync(path.join(symTroopRepo, ".pi"), { recursive: true });
+      fs.symlinkSync(outsideTroop, path.join(symTroopRepo, ".pi", "troop"));
+
+      assert.equal(readRepoMemory(symTroopRepo), null);
+      updateRepoMemoryFromRun(symTroopRepo, makeBaseInput());
+      assert.equal(
+        fs.readFileSync(path.join(outsideTroop, "memory.json"), "utf8"),
+        validPayload,
+      );
+    } finally {
+      cleanupDir(symTroopRepo);
+    }
+
+    // 3. Symlinked .pi/troop/memory.json file
+    const symFileRepo = makeTempRepo();
+    try {
+      fs.mkdirSync(path.join(symFileRepo, ".pi", "troop"), { recursive: true });
+      fs.symlinkSync(outsideFile, getRepoMemoryPath(symFileRepo));
+
+      assert.equal(readRepoMemory(symFileRepo), null);
+      updateRepoMemoryFromRun(symFileRepo, makeBaseInput());
+      assert.equal(fs.readFileSync(outsideFile, "utf8"), validPayload);
+    } finally {
+      cleanupDir(symFileRepo);
+    }
+
+    // 4. Oversized memory.json (> 256 KB) rejected before readFileSync
+    const bigRepo = makeTempRepo();
+    try {
+      const memPath = getRepoMemoryPath(bigRepo);
+      fs.mkdirSync(path.dirname(memPath), { recursive: true });
+      const padding = " ".repeat(MAX_REPO_MEMORY_BYTES + 16);
+      fs.writeFileSync(memPath, `${validPayload}${padding}`, "utf8");
+      assert.ok(fs.lstatSync(memPath).size > MAX_REPO_MEMORY_BYTES);
+      assert.equal(readRepoMemory(bigRepo), null);
+    } finally {
+      cleanupDir(bigRepo);
+    }
+
+    // 5. Git-tracked .pi/troop/memory.json rejected on both read and write (no dirty tree)
+    const gitRepo = makeTempRepo();
+    try {
+      const gitEnv = buildCleanGitEnv({
+        GIT_AUTHOR_NAME: "Test",
+        GIT_AUTHOR_EMAIL: "test@example.com",
+        GIT_COMMITTER_NAME: "Test",
+        GIT_COMMITTER_EMAIL: "test@example.com",
+      });
+      execFileSync("git", ["init", "-b", "main"], { cwd: gitRepo, env: gitEnv });
+      const memPath = getRepoMemoryPath(gitRepo);
+      fs.mkdirSync(path.dirname(memPath), { recursive: true });
+      fs.writeFileSync(memPath, validPayload, "utf8");
+      execFileSync("git", ["add", "-f", ".pi/troop/memory.json"], {
+        cwd: gitRepo,
+        env: gitEnv,
+      });
+      execFileSync("git", ["commit", "-m", "commit untrusted memory"], {
+        cwd: gitRepo,
+        env: gitEnv,
+      });
+
+      assert.equal(readRepoMemory(gitRepo), null);
+      const mem = updateRepoMemoryFromRun(
+        gitRepo,
+        makeBaseInput({
+          tasks: [
+            {
+              id: "t1",
+              title: "T1",
+              status: "integrated",
+              ownedPaths: ["src/a.ts"],
+              dependsOn: [],
+              attempts: [],
+            },
+          ],
+        }),
+      );
+      assert.equal(mem.runsRecorded, 1);
+      // Tracked file MUST remain untouched and working tree clean
+      assert.equal(fs.readFileSync(memPath, "utf8"), validPayload);
+      const porcelain = execFileSync("git", ["status", "--porcelain"], {
+        cwd: gitRepo,
+        env: gitEnv,
+        encoding: "utf8",
+      }).trim();
+      assert.equal(porcelain, "");
+    } finally {
+      cleanupDir(gitRepo);
+      cleanupDir(outsideDir);
+    }
+  });
 });
 
 describe("formatRepoMemoryForScoutPrompt", () => {
@@ -781,6 +970,8 @@ describe("formatRepoMemoryForScoutPrompt", () => {
     assert.ok(formatted.startsWith("## Repository Memory (Prior Runs)"));
     assert.match(formatted, /advisory hints/i);
     assert.match(formatted, /command trust policy/i);
+    assert.match(formatted, /Do NOT blindly emit/i);
+    assert.match(formatted, /manifests/i);
     assert.ok(formatted.includes("`npm run typecheck`"));
     assert.ok(formatted.includes("`src/index.ts`"));
     assert.ok(formatted.includes("(3x) Always use atomic writes ## Fake Section"));

@@ -686,6 +686,20 @@ export class TroopController {
               .catch(async (err) => {
                 if (this.closed) return;
                 const msg = err instanceof Error ? err.message : String(err);
+                try {
+                  const liveRun = this.requireRun();
+                  const intSha =
+                    this.pinned?.expectedIntegrationSha ??
+                    liveRun.expectedIntegrationSha;
+                  await this.worktree.resetVerifyWorktree(
+                    this.runId,
+                    intSha,
+                    liveRun.config,
+                    { baseCommit: liveRun.baseCommit },
+                  );
+                } catch {
+                  // Best-effort verify worktree reset on unexpected final-verify error.
+                }
                 await this.withLock(async () => {
                   if (this.closed) return;
                   const diag = `Final verification error: ${msg}`;
@@ -2027,6 +2041,7 @@ export class TroopController {
       to: "completed",
     });
     try {
+      await this.worktree.ensureGitExclude();
       updateRepoMemoryFromRun(this.repoRoot, {
         run: updated,
         tasks: this.store.listTasks(),
