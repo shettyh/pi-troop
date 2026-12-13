@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.12.0](https://github.com/shettyh/pi-troop/compare/v0.11.0...v0.12.0) (2026-12-13)
+
+
+### Features
+
+* **bench,docs:** implement RFC-0004 Phase 4 benchmarks, live evals, and documentation ([8363830](https://github.com/shettyh/pi-troop/commit/83638300aced35452f36429a2059779d6315e1b9))
+* **bench:** add live eval harness (scout-eval, A/B compare, MAST attribution, expanded scenarios) ([228b372](https://github.com/shettyh/pi-troop/commit/228b372a7d0056ad37c28b3c96aea8fd9c5a6c07))
+* **bench:** live eval harness (scout-eval, A/B compare, MAST attribution, expanded scenarios) ([9e35a8a](https://github.com/shettyh/pi-troop/commit/9e35a8a378dd16136cc512fe37c3f213d48b4ca9))
+* **engine:** implement RFC-0004 Phase 1 main-window orchestrator engine & store foundation ([05f0034](https://github.com/shettyh/pi-troop/commit/05f00348017013c7fb08125a40c3bf1a62c3735e))
+* **extension:** implement RFC-0004 Phase 2 & 3 main-window 5-tool orchestrator and surface cleanup ([0ab19d9](https://github.com/shettyh/pi-troop/commit/0ab19d9814ef2c2edb042bcea8619a8842604675))
+* RFC-0004 main-window orchestrator, 5-tool surface & unlimited spawns ([3ef862e](https://github.com/shettyh/pi-troop/commit/3ef862e682e2785eb6ac67227832cecc3fad6f07))
+
+
+### Bug Fixes
+
+* **engine:** harden autonomous guardrails, DAG mutation atomicity, final-verify races, and wave quiescence ([1bf9838](https://github.com/shettyh/pi-troop/commit/1bf98385ba8249d18ea71ecd6a61a695c8bd123d))
+* **extension:** enforce autonomous resume guardrails, fix turn-origin/scout/wait races, and clean stale hints ([7b45a35](https://github.com/shettyh/pi-troop/commit/7b45a3516bcf86772cb36f7f0d182cf4cc9f3b19))
+
 ## [0.11.0](https://github.com/shettyh/pi-troop/compare/v0.10.0...v0.11.0) (2026-12-13)
 
 
