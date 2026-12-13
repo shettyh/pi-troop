@@ -1,7 +1,13 @@
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+  formatCompareMarkdown,
+  parseCompareArms,
+  runCompare,
+} from "./compare.ts";
+import {
+  enrichMetricsWithFalsePositiveCheck,
   extractRunMetrics,
   findLatestRunId,
   gradeScenarioRepo,
@@ -9,9 +15,14 @@ import {
   runReferenceSmoke,
 } from "./runner.ts";
 import { DOGFOOD_SCENARIOS, getScenarioById } from "./scenarios/index.ts";
+import {
+  formatScoutEvalMarkdown,
+  runScoutEval,
+} from "./scout-eval.ts";
 import type {
   GradeResult,
   ReferenceSmokeResult,
+  ScenarioCategory,
   SwarmRunMetrics,
 } from "./types.ts";
 
@@ -19,6 +30,14 @@ export interface CliIO {
   stdout?: (text: string) => void;
   stderr?: (text: string) => void;
 }
+
+const VALID_CATEGORIES = new Set<ScenarioCategory>([
+  "parallel",
+  "refactor",
+  "trap",
+  "anti_swarm",
+  "large_repo",
+]);
 
 function getRepoPackageRoot(): string {
   const thisFile = fileURLToPath(import.meta.url);
@@ -39,13 +58,15 @@ function formatDuration(ms: number): string {
 
 function formatHelpText(): string {
   return [
-    "pi-troop synthetic dogfood benchmark CLI",
+    "pi-troop dogfood & live eval benchmark CLI",
     "",
     "Usage:",
     "  node bench/cli.ts list [--json]",
     "  node bench/cli.ts init <scenarioId> [--dir <path>] [--json]",
-    "  node bench/cli.ts grade <scenarioId> --repo <path> [--ref <ref>] [--run-id <runId>] [--json]",
+    "  node bench/cli.ts grade <scenarioId> --repo <path> [--ref <ref>] [--run-id <runId>] [--check-fp] [--json]",
     "  node bench/cli.ts smoke [scenarioId] [--json]",
+    "  node bench/cli.ts scout-eval [--replay] [--case <id1,id2>] [--category <cat1,cat2>] [--model <m>] [--thinking <t>] [--concurrency <n>] [--timeout <ms>] [--out <path>] [--json]",
+    "  node bench/cli.ts compare [scenarioId1,scenarioId2] [--arms single,troop-balanced] [--model <m>] [--thinking <t>] [--max-budget <usd>] [--concurrency <n>] [--timeout <ms>] [--force-swarm] [--check-fp] [--pi-subagents <path>] [--out <path>] [--json]",
     "  node bench/cli.ts help",
     "",
   ].join("\n");
@@ -55,21 +76,82 @@ function formatAvailableScenarioIds(): string {
   return DOGFOOD_SCENARIOS.map((s) => s.id).join(", ");
 }
 
+function writeReportPair(
+  outArg: string,
+  defaultBasename: string,
+  jsonPayload: unknown,
+  markdownText: string,
+): { jsonPath: string; mdPath: string } {
+  const resolved = path.resolve(outArg);
+  let jsonPath: string;
+  let mdPath: string;
+
+  if (resolved.endsWith(".json")) {
+    jsonPath = resolved;
+    mdPath = `${resolved.slice(0, -5)}.md`;
+  } else if (resolved.endsWith(".md")) {
+    mdPath = resolved;
+    jsonPath = `${resolved.slice(0, -3)}.json`;
+  } else if (existsSync(resolved) && statSync(resolved).isDirectory()) {
+    jsonPath = path.join(resolved, `${defaultBasename}.json`);
+    mdPath = path.join(resolved, `${defaultBasename}.md`);
+  } else {
+    mkdirSync(resolved, { recursive: true });
+    jsonPath = path.join(resolved, `${defaultBasename}.json`);
+    mdPath = path.join(resolved, `${defaultBasename}.md`);
+  }
+
+  mkdirSync(path.dirname(jsonPath), { recursive: true });
+  mkdirSync(path.dirname(mdPath), { recursive: true });
+  writeFileSync(jsonPath, `${JSON.stringify(jsonPayload, null, 2)}\n`, "utf8");
+  writeFileSync(mdPath, markdownText, "utf8");
+  return { jsonPath, mdPath };
+}
+
+function parsePositiveIntFlag(raw: string | undefined, name: string): number | undefined {
+  if (raw === undefined) return undefined;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed <= 0) {
+    throw new Error(`${name} must be a positive integer (got "${raw}")`);
+  }
+  return parsed;
+}
+
+function parsePositiveNumberFlag(raw: string | undefined, name: string): number | undefined {
+  if (raw === undefined) return undefined;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    throw new Error(`${name} must be a positive number (got "${raw}")`);
+  }
+  return parsed;
+}
+
 function formatMetricsLines(metrics: SwarmRunMetrics): string[] {
   const outcomes = Object.entries(metrics.attemptsByOutcome)
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([k, v]) => `${k}=${v}`)
     .join(", ");
 
-  return [
+  const rev = metrics.review;
+  const attr = metrics.attribution;
+  const bucketParts = Object.entries(attr.byBucket)
+    .filter(([, count]) => count > 0)
+    .map(([k, v]) => `${k}=${v}`)
+    .join(", ");
+
+  const lines = [
     `Run Metrics (${metrics.runId}):`,
     `  Status:    ${metrics.status}`,
     `  Tasks:     ${metrics.tasksIntegrated}/${metrics.tasksTotal} integrated (failed=${metrics.tasksFailed}, skipped=${metrics.tasksSkipped})`,
     `  Attempts:  ${metrics.totalAttempts}${outcomes ? ` (${outcomes})` : ""}`,
+    `  Review:    policy=${rev.verifierPolicy ?? "default"}, verifiers=${rev.verifiersRun} run / ${rev.verifiersSkipped} skipped, final=${rev.finalReviewRun ? (rev.finalReviewPassed ? "pass" : "fail") : "off"}, autoRemediations=${rev.autoRemediationsUsed}, fastPath=${rev.singleAgentFastPath}`,
+    `  MAST Attr: ${attr.totalFailures} failure(s)${bucketParts ? ` (${bucketParts})` : ""}${attr.falsePositiveChecks > 0 ? ` [fpChecks=${attr.falsePositiveChecks}, fpConfirmed=${attr.falsePositivesConfirmed}]` : ""}`,
     `  Stalls:    ${metrics.stallDetections}`,
     `  Budget:    spawns=${metrics.budget.spawnsUsed}, tokens=${metrics.budget.inputTokens}in/${metrics.budget.outputTokens}out, cost=$${metrics.budget.estimatedCostUsd.toFixed(4)}`,
     `  Duration:  ${formatDuration(metrics.durationMs)}`,
   ];
+
+  return lines;
 }
 
 function formatGradeReport(
@@ -261,6 +343,8 @@ export async function runCli(
           const payload = DOGFOOD_SCENARIOS.map((s) => ({
             id: s.id,
             title: s.title,
+            category: s.category ?? "parallel",
+            expectedSwarmRecommended: s.expectedSwarmRecommended ?? true,
             description: s.description,
             goal: s.goal,
           }));
@@ -269,7 +353,9 @@ export async function runCli(
         }
         const lines: string[] = [];
         for (const s of DOGFOOD_SCENARIOS) {
-          lines.push(`${s.id} — ${s.title}`);
+          const cat = s.category ?? "parallel";
+          const route = (s.expectedSwarmRecommended ?? true) ? "swarm" : "single";
+          lines.push(`${s.id} [${cat} | expect:${route}] — ${s.title}`);
           lines.push(`  ${s.description}`);
         }
         writeOut(`${lines.join("\n")}\n`);
@@ -352,12 +438,12 @@ export async function runCli(
         const parsed = parseFlags(
           rest,
           new Set(["--repo", "--ref", "--run-id"]),
-          new Set(["--json"]),
+          new Set(["--json", "--check-fp"]),
         );
         const scenarioId = parsed.positionals[0];
         if (!scenarioId || parsed.positionals.length > 1) {
           writeErr(
-            "Usage: node bench/cli.ts grade <scenarioId> --repo <path> [--ref <ref>] [--run-id <runId>] [--json]\n",
+            "Usage: node bench/cli.ts grade <scenarioId> --repo <path> [--ref <ref>] [--run-id <runId>] [--check-fp] [--json]\n",
           );
           return 1;
         }
@@ -391,6 +477,14 @@ export async function runCli(
           } catch {
             metrics = undefined;
           }
+        }
+
+        if (metrics && parsed.booleans.has("--check-fp")) {
+          metrics = await enrichMetricsWithFalsePositiveCheck(
+            scenario,
+            repoRoot,
+            metrics,
+          );
         }
 
         const ref = parsed.values.get("--ref") ?? "HEAD";
@@ -440,6 +534,194 @@ export async function runCli(
           writeOut(formatSmokeTable(results));
         }
 
+        return allPassed ? 0 : 1;
+      }
+
+      case "scout-eval": {
+        const parsed = parseFlags(
+          rest,
+          new Set([
+            "--case",
+            "--category",
+            "--model",
+            "--thinking",
+            "--concurrency",
+            "--timeout",
+            "--out",
+          ]),
+          new Set(["--replay", "--json"]),
+        );
+        if (parsed.positionals.length > 0) {
+          writeErr(
+            `Unexpected positional arguments for scout-eval: ${parsed.positionals.join(" ")} (use --case <id1,id2>)\n`,
+          );
+          return 1;
+        }
+
+        const caseIds = parsed.values
+          .get("--case")
+          ?.split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const rawCats = parsed.values
+          .get("--category")
+          ?.split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        let categories: ScenarioCategory[] | undefined;
+        if (rawCats && rawCats.length > 0) {
+          categories = [];
+          for (const cat of rawCats) {
+            if (!VALID_CATEGORIES.has(cat as ScenarioCategory)) {
+              writeErr(
+                `Invalid category "${cat}". Valid categories: ${[...VALID_CATEGORIES].join(", ")}\n`,
+              );
+              return 1;
+            }
+            categories.push(cat as ScenarioCategory);
+          }
+        }
+
+        const concurrency = parsePositiveIntFlag(
+          parsed.values.get("--concurrency"),
+          "--concurrency",
+        );
+        const timeoutMs = parsePositiveIntFlag(
+          parsed.values.get("--timeout"),
+          "--timeout",
+        );
+        const mode = parsed.booleans.has("--replay") ? "replay" : "live";
+        const jsonMode = parsed.booleans.has("--json");
+
+        const report = await runScoutEval({
+          mode,
+          ...(caseIds && caseIds.length > 0 ? { caseIds } : {}),
+          ...(categories ? { categories } : {}),
+          ...(parsed.values.get("--model")
+            ? { model: parsed.values.get("--model") }
+            : {}),
+          ...(parsed.values.get("--thinking")
+            ? { thinking: parsed.values.get("--thinking") }
+            : {}),
+          ...(concurrency !== undefined ? { concurrency } : {}),
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          onCaseFinished: (res, done, total) => {
+            if (!jsonMode && mode === "live") {
+              const status = res.score
+                ? `score=${res.score.compositeScore} route=${res.score.routingCorrect ? "OK" : "MISS"}`
+                : `ERROR: ${res.error}`;
+              writeErr(`[scout-eval ${done}/${total}] ${res.caseId}: ${status}\n`);
+            }
+          },
+        });
+
+        const markdown = formatScoutEvalMarkdown(report);
+        const outArg = parsed.values.get("--out");
+        if (outArg) {
+          const paths = writeReportPair(outArg, "scout-eval", report, markdown);
+          if (!jsonMode) {
+            writeErr(`Saved reports: ${paths.jsonPath}, ${paths.mdPath}\n`);
+          }
+        }
+
+        if (jsonMode) {
+          writeOut(`${JSON.stringify(report, null, 2)}\n`);
+        } else {
+          writeOut(markdown);
+        }
+
+        return report.summary.errorCases === 0 &&
+          report.summary.schemaValidRate === 1
+          ? 0
+          : 1;
+      }
+
+      case "compare": {
+        const parsed = parseFlags(
+          rest,
+          new Set([
+            "--arms",
+            "--model",
+            "--thinking",
+            "--max-budget",
+            "--concurrency",
+            "--timeout",
+            "--pi-subagents",
+            "--out",
+          ]),
+          new Set(["--force-swarm", "--check-fp", "--keep-repos", "--json"]),
+        );
+        if (parsed.positionals.length > 1) {
+          writeErr(
+            "Usage: node bench/cli.ts compare [scenarioId1,scenarioId2] [--arms single,troop-balanced] [--model <m>] [--out <path>] [--json]\n",
+          );
+          return 1;
+        }
+
+        const scenarioIds = parsed.positionals[0]
+          ?.split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const arms = parseCompareArms(parsed.values.get("--arms"));
+        const maxBudgetUsd = parsePositiveNumberFlag(
+          parsed.values.get("--max-budget"),
+          "--max-budget",
+        );
+        const concurrency = parsePositiveIntFlag(
+          parsed.values.get("--concurrency"),
+          "--concurrency",
+        );
+        const timeoutMs = parsePositiveIntFlag(
+          parsed.values.get("--timeout"),
+          "--timeout",
+        );
+        const jsonMode = parsed.booleans.has("--json");
+
+        const report = await runCompare({
+          ...(scenarioIds && scenarioIds.length > 0 ? { scenarioIds } : {}),
+          arms,
+          ...(parsed.values.get("--model")
+            ? { model: parsed.values.get("--model") }
+            : {}),
+          ...(parsed.values.get("--thinking")
+            ? { thinking: parsed.values.get("--thinking") }
+            : {}),
+          ...(maxBudgetUsd !== undefined ? { maxBudgetUsd } : {}),
+          ...(concurrency !== undefined ? { concurrency } : {}),
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          ...(parsed.values.get("--pi-subagents")
+            ? { piSubagentsPath: parsed.values.get("--pi-subagents") }
+            : {}),
+          forceSwarm: parsed.booleans.has("--force-swarm"),
+          checkFalsePositives: parsed.booleans.has("--check-fp"),
+          keepRepos: parsed.booleans.has("--keep-repos"),
+          onArmFinished: (res, done, total) => {
+            if (!jsonMode) {
+              writeErr(
+                `[compare ${done}/${total}] ${res.scenarioId} (${res.arm}): ${res.passed ? "PASS" : "FAIL"} in ${formatDuration(res.durationMs)} ($${res.estimatedCostUsd.toFixed(4)})\n`,
+              );
+            }
+          },
+        });
+
+        const markdown = formatCompareMarkdown(report);
+        const outArg = parsed.values.get("--out");
+        if (outArg) {
+          const paths = writeReportPair(outArg, "compare", report, markdown);
+          if (!jsonMode) {
+            writeErr(`Saved reports: ${paths.jsonPath}, ${paths.mdPath}\n`);
+          }
+        }
+
+        if (jsonMode) {
+          writeOut(`${JSON.stringify(report, null, 2)}\n`);
+        } else {
+          writeOut(markdown);
+        }
+
+        const allPassed = report.summaries.every(
+          (s) => s.total > 0 && s.passed === s.total,
+        );
         return allPassed ? 0 : 1;
       }
 

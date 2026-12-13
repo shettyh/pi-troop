@@ -476,6 +476,14 @@ export const proposalSpliceScenario: DogfoodScenario = {
   title: "Event Bus v2 Migration with Hidden Consumer Splice",
   description:
     "Exercises dynamic worker task proposals (`troop_propose_task` with `blocks`) under `proposalPolicy: \"auto_admit\"` when a worker discovers an unowned downstream consumer (`src/analytics.ts`) that must be migrated before final integration.",
+  category: "refactor",
+  expectedSwarmRecommended: true,
+  expectedContractSymbols: [
+    "EventEnvelope",
+    "createEvent",
+    "emitWithCorrelation",
+    "AnalyticsTracker",
+  ],
   goal: [
     "Upgrade the event bus to EventEnvelope v2 with correlation IDs and ISO timestamps across src/events.ts, src/dispatcher.ts, src/analytics.ts, and src/index.ts while preserving baseline compatibility.",
     "1. In src/events.ts, upgrade EventEnvelope to include schemaVersion: 2, correlationId: string, emittedAt: string (ISO-8601), and timestamp: number; update createEvent(type, payload, timestampOrOptions?) to accept either a numeric timestamp or { correlationId?, timestamp?, emittedAt? }.",

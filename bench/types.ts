@@ -3,11 +3,14 @@ import type {
   BridgeProposeTaskParams,
 } from "../src/bridge.ts";
 import type {
+  AttemptOutcome,
   BudgetState,
   ContractAmendmentDraft,
   RunConfig,
   RunStatus,
   ScoutDraft,
+  TroopProfile,
+  VerifierPolicy,
   WorkerExecutionMode,
 } from "../src/types.ts";
 
@@ -46,11 +49,23 @@ export interface ReferenceScenario {
   detachedReload?: ReferenceDetachedReloadPlan;
 }
 
+export type ScenarioCategory =
+  | "parallel"
+  | "refactor"
+  | "trap"
+  | "anti_swarm"
+  | "large_repo";
+
 export interface DogfoodScenario {
   id: string;
   title: string;
   description: string;
   goal: string;
+  category?: ScenarioCategory;
+  expectedSwarmRecommended?: boolean;
+  expectedMinParallelism?: number;
+  expectedContractSymbols?: string[];
+  expectSkipPerMergeVerify?: boolean;
   files: Record<string, string>;
   perMergeVerifyCommands: string[];
   finalVerifyCommands: string[];
@@ -76,6 +91,48 @@ export interface GradeResult {
   commands: GradeCommandOutput[];
 }
 
+export type MastFailureBucket =
+  | "scout_bad_split"
+  | "worker_impl_bug"
+  | "merge_friction"
+  | "verifier_false_positive"
+  | "infra_or_runtime";
+
+export interface AttemptAttribution {
+  taskId: string;
+  attempt: number;
+  outcome: Exclude<AttemptOutcome, "integrated">;
+  bucket: MastFailureBucket;
+  reason: string;
+  workerHeadSha?: string;
+  verifiedIntegrationSha?: string;
+  falsePositiveChecked?: boolean;
+  falsePositiveConfirmed?: boolean;
+}
+
+export interface FailureAttributionSummary {
+  totalFailures: number;
+  byBucket: Record<MastFailureBucket, number>;
+  attempts: AttemptAttribution[];
+  falsePositiveChecks: number;
+  falsePositivesConfirmed: number;
+}
+
+export interface AdaptiveReviewMetrics {
+  profile?: TroopProfile;
+  verifierPolicy?: VerifierPolicy;
+  finalAdversarialReview?: boolean;
+  verifiersRun: number;
+  verifiersSkipped: number;
+  verifierPassed: number;
+  verifierRejected: number;
+  finalReviewRun: boolean;
+  finalReviewPassed?: boolean;
+  autoRemediationsUsed: number;
+  autoAmendmentsUsed: number;
+  singleAgentFastPath: boolean;
+}
+
 export interface SwarmRunMetrics {
   runId: string;
   status: RunStatus;
@@ -98,6 +155,8 @@ export interface SwarmRunMetrics {
   blackboardCommitted: number;
   budget: BudgetState;
   durationMs: number;
+  review: AdaptiveReviewMetrics;
+  attribution: FailureAttributionSummary;
 }
 
 export interface MaterializedScenarioRepo {
@@ -121,4 +180,145 @@ export interface ReferenceSmokeResult {
   postGrade: GradeResult;
   metrics: SwarmRunMetrics;
   phase2?: ReferenceSmokePhase2Summary;
+}
+
+export interface ScoutEvalCase {
+  id: string;
+  title: string;
+  category: ScenarioCategory;
+  goal: string;
+  files: Record<string, string>;
+  expectedSwarmRecommended: boolean;
+  expectedMinParallelism?: number;
+  expectedContractSymbols?: string[];
+  expectSkipPerMergeVerify?: boolean;
+  referenceDraft: ScoutDraft;
+}
+
+export interface ScoutDraftScore {
+  schemaValid: boolean;
+  schemaErrors: string[];
+  recommended: boolean;
+  expectedSwarmRecommended: boolean;
+  routingCorrect: boolean;
+  taskCount: number;
+  criticalPathLength: number;
+  parallelismRatio: number;
+  parallelismMet: boolean;
+  pathTightnessScore: number;
+  broadPatterns: string[];
+  overlappingSiblingPairs: string[];
+  slugScore: number;
+  genericTaskIds: string[];
+  contractCoverage: number;
+  missingContractSymbols: string[];
+  skipPerMergeVerifyMet: boolean;
+  compositeScore: number;
+  issues: string[];
+}
+
+export interface ScoutEvalCaseResult {
+  caseId: string;
+  title: string;
+  category: ScenarioCategory;
+  mode: "live" | "replay";
+  durationMs: number;
+  inputTokens: number;
+  outputTokens: number;
+  estimatedCostUsd: number;
+  draft?: ScoutDraft;
+  score?: ScoutDraftScore;
+  error?: string;
+}
+
+export interface ScoutEvalSummary {
+  totalCases: number;
+  scoredCases: number;
+  errorCases: number;
+  schemaValidRate: number;
+  routingAccuracy: number;
+  swarmPrecision: number;
+  swarmRecall: number;
+  swarmF1: number;
+  truePositives: number;
+  trueNegatives: number;
+  falsePositives: number;
+  falseNegatives: number;
+  avgParallelismOnSwarmCases: number;
+  avgPathTightness: number;
+  avgSlugScore: number;
+  avgContractCoverage: number;
+  avgCompositeScore: number;
+  totalDurationMs: number;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalEstimatedCostUsd: number;
+}
+
+export interface ScoutEvalReport {
+  timestamp: string;
+  mode: "live" | "replay";
+  model?: string;
+  thinking?: string;
+  summary: ScoutEvalSummary;
+  cases: ScoutEvalCaseResult[];
+}
+
+export type CompareArm =
+  | "single"
+  | "troop-fast"
+  | "troop-balanced"
+  | "troop-thorough";
+
+export interface CompareArmRunResult {
+  scenarioId: string;
+  arm: CompareArm;
+  passed: boolean;
+  durationMs: number;
+  inputTokens: number;
+  outputTokens: number;
+  estimatedCostUsd: number;
+  turns?: number;
+  exitCode: number;
+  grade?: GradeResult;
+  metrics?: SwarmRunMetrics;
+  humanInterventions: number;
+  singleAgentFastPath: boolean;
+  error?: string;
+}
+
+export interface CompareArmSummary {
+  arm: CompareArm;
+  total: number;
+  passed: number;
+  passRate: number;
+  avgDurationMs: number;
+  medianDurationMs: number;
+  totalDurationMs: number;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalEstimatedCostUsd: number;
+  totalHumanInterventions: number;
+  fastPathCount: number;
+  speedupVsSingle?: number;
+  costRatioVsSingle?: number;
+  attributionByBucket: Record<MastFailureBucket, number>;
+  falsePositivesConfirmed: number;
+}
+
+export interface CompareScenarioRow {
+  scenarioId: string;
+  title: string;
+  category: ScenarioCategory;
+  arms: Partial<Record<CompareArm, CompareArmRunResult>>;
+}
+
+export interface CompareReport {
+  timestamp: string;
+  model?: string;
+  thinking?: string;
+  arms: CompareArm[];
+  checkFalsePositives: boolean;
+  summaries: CompareArmSummary[];
+  scenarios: CompareScenarioRow[];
 }

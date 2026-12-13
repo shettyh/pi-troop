@@ -680,6 +680,18 @@ export const waveFanoutScenario: DogfoodScenario = {
   title: "Plugin Metrics Pipeline",
   description:
     "Wave-0 shared types followed by a 3-way parallel fan-out (counter collector, histogram collector, Prometheus formatter) and final registry/barrel wiring.",
+  category: "parallel",
+  expectedSwarmRecommended: true,
+  expectedMinParallelism: 1.5,
+  expectedContractSymbols: [
+    "MetricCollector",
+    "CounterSnapshot",
+    "HistogramSnapshot",
+    "createCounter",
+    "createHistogram",
+    "formatPrometheus",
+    "MetricsRegistry",
+  ],
   goal: [
     "Build a zero-dependency TypeScript metrics pipeline on top of the existing MetricsRegistry.",
     "1. Define shared types in src/types.ts: MetricLabels, MetricKind, CounterOptions, HistogramOptions, CounterSnapshot, HistogramBucket, HistogramSnapshot, MetricSnapshot, and MetricCollector.",

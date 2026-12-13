@@ -397,6 +397,16 @@ export const detachedReloadScenario: DogfoodScenario = {
   title: "KV Snapshot & Compaction Engine over Detached UDS Reload",
   description:
     "Runs a multi-task swarm under `workerExecutionMode: \"rpc_detached\"` over real Unix domain socket IPC, exercising `/reload` (`shutdown()` + `openRun()`), post-reload UDS blackboard read/post, and live `steerTask()` before final integration and hidden grading.",
+  category: "parallel",
+  expectedSwarmRecommended: true,
+  expectedMinParallelism: 1.5,
+  expectedContractSymbols: [
+    "computeChecksum",
+    "encodeSnapshot",
+    "decodeSnapshot",
+    "compactOperations",
+    "KVStore",
+  ],
   goal: [
     "Extend the in-memory KVStore in src/store.ts with checksummed JSONL snapshots and write-ahead log compaction.",
     '1. Create src/codec.ts exporting computeChecksum(text: string): string, encodeSnapshot(entries: ReadonlyArray<readonly [string, string]>): string, and decodeSnapshot(jsonl: string): Array<[string, string]>. encodeSnapshot must sort entries deterministically by key (alphabetical), serialize each entry on its own JSONL line as a JSON tuple [key, value] (e.g. ["alpha","1"]), and prepend a JSONL header line containing version: 1, count, and a deterministic checksum over the body lines. decodeSnapshot must validate the header, count, and checksum and throw an Error mentioning "checksum" on checksum mismatches (as well as throwing on malformed or empty payloads).',
