@@ -1,4 +1,4 @@
-export type { WorkerRetryContext } from "./types.ts";
+export type { TroopFollowupContext, WorkerRetryContext } from "./types.ts";
 export {
   buildAmendScoutPrompt,
   buildScoutPrompt,

@@ -500,14 +500,15 @@ describe("Smart landing apply('auto') & safe undo()", () => {
     const appliedSha = applyRes.appliedHeadSha!;
     const expectedRevert = `git revert ${repo.baseCommit}..${appliedSha}`;
 
-    // Refusal 1: dirty working tree
-    await fs.writeFile(path.join(repo.root, "untracked.txt"), "wip\n");
+    // Refusal 1: dirty working tree (tracked modification)
+    const origB = await fs.readFile(path.join(repo.root, "src/b.ts"), "utf8");
+    await fs.writeFile(path.join(repo.root, "src/b.ts"), "export const b = 999; // wip\n");
     const dirtyUndo = await ctrl.undo();
     assert.equal(dirtyUndo.ok, false);
     assert.match(dirtyUndo.error ?? "", /uncommitted/i);
     assert.equal(dirtyUndo.manualCommand, expectedRevert);
     assert.equal((await git(repo.root, ["rev-parse", "HEAD"])).trim(), appliedSha);
-    await fs.rm(path.join(repo.root, "untracked.txt"));
+    await fs.writeFile(path.join(repo.root, "src/b.ts"), origB);
 
     // Refusal 2: switched branch
     await git(repo.root, ["checkout", "-b", "other-branch"]);
@@ -558,6 +559,237 @@ describe("Smart landing apply('auto') & safe undo()", () => {
     );
     // Named branch HEAD must remain untouched
     assert.equal((await git(repo.root, ["rev-parse", "HEAD"])).trim(), appliedSha);
+  });
+
+  it("allows undo safely with unrelated untracked files while refusing colliding untracked files or staged edits", async () => {
+    const repo = await createTempGitRepo();
+    const wm = await WorktreeManager.create(repo.root, {
+      cacheRoot: repo.cacheRoot,
+    });
+    const draft = makeSimpleDraft([
+      {
+        id: "t1",
+        title: "Update a and delete b",
+        description: "Modify src/a.ts and remove src/b.ts",
+        dependsOn: [],
+        ownedPaths: ["src/a.ts", "src/b.ts"],
+        acceptanceCriteria: ["src/a.ts updated and src/b.ts deleted"],
+      },
+    ]);
+    const runner = new FakeRunnerAdapter({
+      onSpawn: async (req, handle) => {
+        if (req.agent === "troop-scout") {
+          handle.complete({ structuredOutput: draft });
+          return;
+        }
+        if (req.agent === "troop-worker") {
+          await fs.writeFile(path.join(req.cwd, "src/a.ts"), "export const a = 42;\n");
+          await fs.rm(path.join(req.cwd, "src/b.ts"));
+          handle.complete({ output: "Updated a.ts and removed b.ts" });
+          return;
+        }
+        if (req.agent === "troop-verifier") {
+          handle.complete({ structuredOutput: passVerdict() });
+        }
+      },
+    });
+    const { controller: ctrl } = await TroopController.startScout("Update a & delete b", {
+      repoRoot: repo.root,
+      worktreeManager: wm,
+      runner,
+    });
+    controllersToClose.push(ctrl);
+    await ctrl.approveAndFreeze(draft);
+    assert.equal((await ctrl.waitUntilSettled()).status, "completed");
+
+    const applyRes = await ctrl.apply("auto");
+    assert.equal(applyRes.ok, true);
+    const appliedSha = applyRes.appliedHeadSha!;
+
+    // 1. Colliding untracked file at deleted path src/b.ts: undo MUST refuse without overwriting it
+    await fs.writeFile(path.join(repo.root, "src/b.ts"), "user recreated untracked b\n");
+    const collideUndo = await ctrl.undo();
+    assert.equal(collideUndo.ok, false);
+    assert.match(collideUndo.error ?? "", /untracked|overwritten/i);
+    assert.equal(
+      await fs.readFile(path.join(repo.root, "src/b.ts"), "utf8"),
+      "user recreated untracked b\n",
+    );
+    assert.equal((await git(repo.root, ["rev-parse", "HEAD"])).trim(), appliedSha);
+    await fs.rm(path.join(repo.root, "src/b.ts"));
+
+    // 2. Staged file: undo MUST refuse
+    await fs.writeFile(path.join(repo.root, "staged.txt"), "staged\n");
+    await git(repo.root, ["add", "staged.txt"]);
+    const stagedUndo = await ctrl.undo();
+    assert.equal(stagedUndo.ok, false);
+    assert.match(stagedUndo.error ?? "", /uncommitted/i);
+    await git(repo.root, ["rm", "-f", "staged.txt"]);
+
+    // 3. Unrelated untracked file: undo MUST succeed and preserve the untracked file intact
+    await fs.writeFile(path.join(repo.root, "scratch-notes.txt"), "keep me\n");
+    const undoRes = await ctrl.undo();
+    assert.equal(undoRes.ok, true);
+    assert.equal(undoRes.restoredHeadSha, repo.baseCommit);
+    assert.equal((await git(repo.root, ["rev-parse", "HEAD"])).trim(), repo.baseCommit);
+    assert.equal(
+      await fs.readFile(path.join(repo.root, "scratch-notes.txt"), "utf8"),
+      "keep me\n",
+    );
+    assert.equal(
+      await fs.readFile(path.join(repo.root, "src/b.ts"), "utf8"),
+      "export const b = 1;\n",
+    );
+  });
+
+  it("stacks follow-up wave on unapplied baseRef with warm followupContext, lands Wave 1 + Wave 2 together, and undoes to preApplyHeadSha", async () => {
+    const repo = await createTempGitRepo();
+
+    // Wave 1: completes src/a.ts -> a = 10, lands on fallback branch because user has a tracked WIP edit
+    const ctrl1 = await runSingleTaskToCompletion(repo, "export const a = 10;\n");
+    const origReadme = await fs.readFile(path.join(repo.root, "README.md"), "utf8");
+    await fs.writeFile(path.join(repo.root, "README.md"), "# Temp WIP\n");
+    const wave1Landing = await ctrl1.apply("auto");
+    assert.equal(wave1Landing.ok, true);
+    assert.equal(wave1Landing.strategyUsed, "branch");
+    const wave1Branch = wave1Landing.branchName!;
+    const wave1Sha = wave1Landing.headSha!;
+    assert.equal((await git(repo.root, ["rev-parse", "HEAD"])).trim(), repo.baseCommit);
+    await fs.writeFile(path.join(repo.root, "README.md"), origReadme);
+    await ctrl1.shutdown();
+
+    // Wave 2: stacked on wave1Branch (unapplied, ahead of HEAD) with warm followupContext
+    const wave2Draft = makeSimpleDraft([
+      {
+        id: "t1",
+        title: "Follow-up update b.ts",
+        description: "Use a from Wave 1 and update b.ts",
+        dependsOn: [],
+        ownedPaths: ["src/b.ts"],
+        acceptanceCriteria: ["src/b.ts exports b = 20"],
+      },
+    ]);
+    let capturedScoutPrompt = "";
+    let scoutSawWave1A = "";
+
+    const runner2 = new FakeRunnerAdapter({
+      onSpawn: async (req, handle) => {
+        if (req.agent === "troop-scout") {
+          capturedScoutPrompt = req.task;
+          scoutSawWave1A = await fs.readFile(path.join(req.cwd, "src/a.ts"), "utf8");
+          handle.complete({ structuredOutput: wave2Draft });
+          return;
+        }
+        if (req.agent === "troop-worker") {
+          // Verify worker worktree also contains Wave 1's commit
+          const aContent = await fs.readFile(path.join(req.cwd, "src/a.ts"), "utf8");
+          assert.equal(aContent, "export const a = 10;\n");
+          await fs.writeFile(path.join(req.cwd, "src/b.ts"), "export const b = 20;\n");
+          handle.complete({ output: "Updated src/b.ts on top of Wave 1" });
+          return;
+        }
+        if (req.agent === "troop-verifier") {
+          handle.complete({ structuredOutput: passVerdict() });
+        }
+      },
+    });
+
+    const wm2 = await WorktreeManager.create(repo.root, {
+      cacheRoot: repo.cacheRoot,
+    });
+    const { controller: ctrl2 } = await TroopController.startScout(
+      "Update b.ts to match Wave 1",
+      {
+        repoRoot: repo.root,
+        worktreeManager: wm2,
+        runner: runner2,
+        baseRef: wave1Branch,
+        followupContext: {
+          previousRunId: ctrl1.runId,
+          previousGoal: "Update a",
+          previousContractsExcerpt: "# Contract\n- Keep exports typed and clean.",
+          previousDiffStat: " src/a.ts | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)",
+          previousTaskSummaries: [
+            { id: "t1", title: "Update a.ts", status: "integrated", summary: "a=10" },
+          ],
+          stackedOnUnappliedBranch: wave1Branch,
+        },
+      },
+    );
+    controllersToClose.push(ctrl2);
+
+    // baseCommit resolved to wave1Sha, while targetBranch remained "main"
+    assert.equal(ctrl2.getSnapshot().run.baseCommit, wave1Sha);
+    assert.equal(ctrl2.getSnapshot().run.targetBranch, "main");
+    assert.equal(scoutSawWave1A, "export const a = 10;\n");
+    assert.match(capturedScoutPrompt, /\[PRIOR WAVE CONTEXT\]/);
+    assert.match(capturedScoutPrompt, new RegExp(wave1Branch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    assert.match(capturedScoutPrompt, /1-task/i);
+
+    await ctrl2.approveAndFreeze(wave2Draft);
+    assert.equal((await ctrl2.waitUntilSettled()).status, "completed");
+
+    // diff() shows only Wave 2's diff (baseCommit..integrationSha), not Wave 1's src/a.ts
+    const wave2Diff = await ctrl2.diff();
+    assert.match(wave2Diff.stat, /src\/b\.ts/);
+    assert.doesNotMatch(wave2Diff.stat, /src\/a\.ts/);
+
+    // apply("auto") onto main (still at baseCommit) fast-forwards and lands BOTH Wave 1 + Wave 2!
+    const wave2Apply = await ctrl2.apply("auto");
+    assert.equal(wave2Apply.ok, true);
+    assert.equal(wave2Apply.strategyUsed, "ff");
+    assert.equal(wave2Apply.targetBranch, "main");
+    assert.equal(wave2Apply.preApplyHeadSha, repo.baseCommit);
+    assert.equal(
+      await fs.readFile(path.join(repo.root, "src/a.ts"), "utf8"),
+      "export const a = 10;\n",
+    );
+    assert.equal(
+      await fs.readFile(path.join(repo.root, "src/b.ts"), "utf8"),
+      "export const b = 20;\n",
+    );
+
+    // undo() restores actual preApplyHeadSha (repo.baseCommit, NOT wave1Sha!)
+    const wave2Undo = await ctrl2.undo();
+    assert.equal(wave2Undo.ok, true);
+    assert.equal(wave2Undo.restoredHeadSha, repo.baseCommit);
+    assert.equal((await git(repo.root, ["rev-parse", "HEAD"])).trim(), repo.baseCommit);
+    assert.equal(
+      await fs.readFile(path.join(repo.root, "src/a.ts"), "utf8"),
+      "export const a = 1;\n",
+    );
+    assert.equal(
+      await fs.readFile(path.join(repo.root, "src/b.ts"), "utf8"),
+      "export const b = 1;\n",
+    );
+
+    // Also verify merge path when main diverged before applying stacked Wave 2
+    await fs.writeFile(path.join(repo.root, "README.md"), "# User diverged commit\n");
+    await git(repo.root, ["add", "README.md"]);
+    await git(repo.root, ["commit", "-m", "user commit on main"]);
+    const divergedHead = (await git(repo.root, ["rev-parse", "HEAD"])).trim();
+
+    const wave2Merge = await ctrl2.apply("auto");
+    assert.equal(wave2Merge.ok, true);
+    assert.equal(wave2Merge.strategyUsed, "merge");
+    assert.equal(wave2Merge.preApplyHeadSha, divergedHead);
+    assert.equal(
+      await fs.readFile(path.join(repo.root, "src/a.ts"), "utf8"),
+      "export const a = 10;\n",
+    );
+    assert.equal(
+      await fs.readFile(path.join(repo.root, "src/b.ts"), "utf8"),
+      "export const b = 20;\n",
+    );
+    assert.equal(
+      await fs.readFile(path.join(repo.root, "README.md"), "utf8"),
+      "# User diverged commit\n",
+    );
+
+    const mergeUndo = await ctrl2.undo();
+    assert.equal(mergeUndo.ok, true);
+    assert.equal(mergeUndo.restoredHeadSha, divergedHead);
+    assert.equal((await git(repo.root, ["rev-parse", "HEAD"])).trim(), divergedHead);
   });
 });
 

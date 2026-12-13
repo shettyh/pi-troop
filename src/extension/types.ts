@@ -26,6 +26,7 @@ import type {
   TaskInspection,
   TaskNode,
   TroopEvent,
+  TroopFollowupContext,
 } from "../types.ts";
 import type { UserConfigOptions } from "../user-config.ts";
 import type {
@@ -102,6 +103,8 @@ export interface TroopCompletionSummaryLike {
   preApplyHeadSha?: string;
   appliedHeadSha?: string;
 }
+
+export type TroopFollowupContextLike = TroopFollowupContext;
 
 export interface TroopLandingState {
   runId: string;
@@ -186,7 +189,11 @@ export interface PiTroopExtensionDeps {
   ): RunnerAdapter & { dispose?: () => void };
   startScout(
     goal: string,
-    opts: TroopControllerOptions & { config?: Partial<RunConfig> },
+    opts: TroopControllerOptions & {
+      config?: Partial<RunConfig>;
+      baseRef?: string;
+      followupContext?: TroopFollowupContextLike;
+    },
   ): Promise<{ controller: TroopControllerLike; draft: ScoutDraft }>;
   openActive(
     opts: TroopControllerOptions,

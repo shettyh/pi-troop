@@ -1,6 +1,7 @@
 export type {
   SteerTaskResult,
   TroopCompletionSummary,
+  TroopFollowupContext,
   TroopStatusSnapshot,
   UndoApplyResult,
 } from "./types.ts";

@@ -744,6 +744,30 @@ export class WorktreeManager {
     return res.code === 0 ? res.stdout.trim() : null;
   }
 
+  async resolveCommitRef(ref: string): Promise<string> {
+    const trimmed = ref.trim();
+    if (!trimmed) {
+      throw new Error("baseRef must be a non-empty git ref");
+    }
+    if (trimmed.startsWith("-") || /[\r\n\0]/.test(trimmed)) {
+      throw new Error(
+        `Invalid baseRef "${trimmed.replace(/[\r\n\0]/g, " ")}": must not start with "-" or contain control characters`,
+      );
+    }
+    const res = await gitExec(
+      this.repoRoot,
+      ["rev-parse", "--verify", "--end-of-options", `${trimmed}^{commit}`],
+      { allowFailure: true },
+    );
+    if (res.code !== 0 || !res.stdout.trim()) {
+      const detail = res.stderr.trim() || res.stdout.trim();
+      throw new Error(
+        `Invalid baseRef "${trimmed}": could not resolve to a git commit${detail ? ` (${detail})` : ""}`,
+      );
+    }
+    return res.stdout.trim();
+  }
+
   getCurrentBranch(): Promise<string | undefined> {
     return getCurrentBranch(this.repoRoot);
   }
@@ -754,6 +778,26 @@ export class WorktreeManager {
 
   async resetHard(targetSha: string): Promise<void> {
     await gitExec(this.repoRoot, ["reset", "--hard", targetSha]);
+  }
+
+  async resetMerge(
+    targetSha: string,
+  ): Promise<{ ok: true } | { ok: false; error: string }> {
+    const res = await gitExec(
+      this.repoRoot,
+      ["reset", "--merge", targetSha],
+      { allowFailure: true },
+    );
+    if (res.code !== 0) {
+      return {
+        ok: false,
+        error:
+          res.stderr.trim() ||
+          res.stdout.trim() ||
+          `Failed to reset working tree to ${targetSha}`,
+      };
+    }
+    return { ok: true };
   }
 
   async diffStat(baseSha: string, headSha: string): Promise<string> {

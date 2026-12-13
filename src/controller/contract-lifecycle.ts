@@ -23,6 +23,7 @@ import type {
   ScoutDraft,
   SwarmRun,
   TaskNode,
+  TroopFollowupContext,
 } from "../types.ts";
 import { taskBranch } from "../worktree.ts";
 import {
@@ -174,6 +175,7 @@ export async function runScoutSession(
     priorDraft?: ScoutDraft;
     diagnosticOutput?: string;
     existingTasks?: readonly TaskNode[];
+    followupContext?: TroopFollowupContext;
   },
 ): Promise<ScoutDraft> {
   const run = host.requireRun();
@@ -186,6 +188,7 @@ export async function runScoutSession(
     diagnosticOutput: args.diagnosticOutput,
     existingTasks: args.existingTasks,
     protectedPaths: run.config.protectedPaths,
+    followupContext: args.followupContext,
   });
 
   const structuredOutput = await runScoutDelegation(host, {
@@ -242,6 +245,7 @@ export async function rescoutContract(
         mode: "initial",
         feedback,
         priorDraft,
+        followupContext: host.getFollowupContext(),
       });
       persistDraft(host, draft);
       host.store.writeContracts(draft.contractsMarkdown);

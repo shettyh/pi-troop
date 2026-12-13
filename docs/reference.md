@@ -4,19 +4,21 @@ This document covers the live conversational workflow, primary `/troop` commands
 
 ---
 
-## Conversational Workflow (Pi-Native Live Orchestrator)
+## Conversational Workflow (Troop-Locked Live Orchestrator)
 
-`pi-troop` keeps **Pi's own main agent alive** as the live orchestrator during and after a swarm run — without modal input trapping or escape hatches:
+`pi-troop` keeps **Pi's own main agent alive** as a **Troop-locked live orchestrator** during and after a swarm run — routing all mutations, follow-ups, and git landing actions through Troop until you explicitly exit with `/troop stop`:
 
 1. **Launch:** Run `/troop "<goal>"` (add `--plan` to review contracts before execution, or `--no-apply` to keep commits on the integration branch).
-2. **Durable mid-run scrollback milestones:** Meaningful run events (scouting plan started, task integrated, failure/escalation/pause checkpoint, final verification started, landing outcome) are written directly to Pi's chat scrollback as compact `pi-troop-milestone` cards. Because they use `pi.appendEntry`, they remain durable in your scrollback with **zero LLM token bloat**.
-3. **Steer, inspect & recover in plain English:** While a run is active or warm in the session, `pi.on("before_agent_start")` injects a compact live snapshot (goal, status, tasks, pause reason, budget, landing status) plus a workspace-edit guardrail so Pi will not directly edit your working tree while workers are running. Just type naturally in Pi chat:
-   - *"How is task 2 going? Show me its diff."* → `troop_inspect`
+2. **Troop-locked tool session:** Whenever a Troop run is active or warm (`scouting`, `contract_review`, `running`, `verifying_final`, `paused`, `completed`, `failed`), `pi-troop` snapshots your original active tool list once via `pi.getActiveTools()`, removes direct mutating/shell tools (`edit`, `write`, `bash`, `powershell`, and mutating aliases) via `pi.setActiveTools()`, and engages a defense-in-depth `pi.on("tool_call")` guardrail. Read-only tools (`read`, `grep`, `find`, `ls`) plus `troop_inspect`, `troop_steer`, and `troop_control` stay active. Running `/troop stop` (or `troop_control(action: "stop")`), `/troop abort`, `/troop clean`, or ending the session restores your exact saved tool list. Inside spawned worker subagents (`PI_SUBAGENT_CHILD === "1"`), `pi-troop` exits immediately so workers retain full editing/shell tools inside their isolated worktrees.
+3. **Durable mid-run scrollback milestones:** Meaningful run events (scouting plan started, task integrated, failure/escalation/pause checkpoint, final verification started, landing outcome) are written directly to Pi's chat scrollback as compact `pi-troop-milestone` cards. Because they use `pi.appendEntry`, they remain durable in your scrollback with **zero LLM token bloat**.
+4. **Steer, inspect, follow up & recover in plain English:** While a run is active or warm in the session, `pi.on("before_agent_start")` injects a compact live snapshot (goal, status, tasks, pause reason, budget, landing status) plus Troop-first orchestrator rules. Just type naturally in Pi chat:
+   - *"How is task 2 going? Show me its diff."* → `troop_inspect` + read-only tools
    - *"Tell the storage worker to keep the sync fallback export."* → `troop_steer`
-   - *"Raise budget to $15 and continue"* or *"Skip docs"* → `troop_control`
+   - *"Raise budget to $15 and continue"*, *"Skip docs"*, *"Apply the review branch"*, or *"Exit Troop mode"* → `troop_control`
+   - Any follow-up implementation, tweak, or bugfix → `troop_steer(action: "followup")`, carrying forward warm contracts, diff stat, task summaries, and blackboard highlights (and stacking onto the unapplied review/integration branch if the prior wave was not yet applied).
    - When idle (no active or warm run), `before_agent_start` returns `undefined` for zero overhead.
-4. **Automatic landing & reactive summary:** When a run finishes (across uninterrupted `/troop "<goal>"`, `--plan` / `plan`, and paused-then-resumed runs), the controller automatically runs smart landing (`apply("auto")`) and — in interactive Pi (`ctx.hasUI`) — wakes Pi's main agent up once via `pi-troop-wakeup` to deliver a crisp summary of what changed, what passed verification, how it landed, and how to roll back with `/troop undo`. Interactive pause checkpoints also trigger a wakeup explaining the cause and options.
-5. **Headless safety (`!ctx.hasUI`):** Non-interactive and CI runs **never** trigger LLM wakeup turns (`triggerTurn: true`) and never block on interactive prompts. Untrusted project shell commands fail loudly instead of being silently skipped (see [Project Command Trust](#project-command-trust)).
+5. **Automatic landing & reactive summary:** When a run finishes (across uninterrupted `/troop "<goal>"`, `--plan` / `plan`, and paused-then-resumed runs), the controller automatically runs smart landing (`apply("auto")`) and — in interactive Pi (`ctx.hasUI`) — wakes Pi's main agent up once via `pi-troop-wakeup` to deliver a crisp summary of what changed, what passed verification, how it landed, and how to roll back with `/troop undo`. Interactive pause checkpoints also trigger a wakeup explaining the cause and options.
+6. **Headless safety (`!ctx.hasUI`):** Non-interactive and CI runs **never** trigger LLM wakeup turns (`triggerTurn: true`) and never block on interactive prompts. Untrusted project shell commands fail loudly instead of being silently skipped (see [Project Command Trust](#project-command-trust)).
 
 ---
 
@@ -100,7 +102,7 @@ Steer active/queued workers, retry failed tasks with hints, or kick off a follow
 
 - **`steer_task`:** Sends a live RPC steer when the worker is running in `rpc_detached` mode. In `delegation` mode (not live-steerable), it persists your note on the task, gracefully cancels the active worker, re-queues the task without burning failure escalation, and injects your note directly into the worker's prompt. On `pending`/`queued` tasks, it attaches the note for prompt injection on dispatch.
 - **`retry_task`:** Persists your hint onto the task's steering notes, re-queues the failed task, and auto-resumes if the run was paused on `task_failed`.
-- **`followup`:** Launches a follow-up swarm run carrying forward warm contracts and blackboard context after a previous run finishes.
+- **`followup`:** Launches a follow-up swarm run carrying forward warm contracts, diff stat, task summaries, and blackboard highlights after a previous run finishes. If the prior completed run has unapplied commits on a review/integration branch (`fallback_branch`, `skipped`, or `failed` auto-apply), the follow-up wave automatically stacks on top of that branch (`baseRef`) so prior commits are preserved.
 
 ### `troop_control`
 
@@ -263,9 +265,10 @@ Shell commands configured in `<repoRoot>/.pi/troop.json` (`worktreeSetupCommand`
   - `pi-troop-wakeup` (`pi.sendMessage(..., { triggerTurn: true })` + `pi.registerMessageRenderer`) for interactive-only completion and pause summaries
 - **Widget & status:** shows live swarm progress while a run is active and clears automatically when idle
 - **Events hooked:**
-  - `session_start`: registers roles and reconciles any active run across restarts or `/reload`
-  - `before_agent_start`: injects compact live Troop context + workspace-edit guardrail only when a run is active or warm; returns `undefined` when idle
-  - `session_shutdown`: cleans up active controllers and registered roles
+  - `session_start`: registers roles, reconciles any active run across restarts or `/reload`, and re-engages the Troop tool lock when an active run is recovered
+  - `before_agent_start`: injects compact live Troop context + Troop-first orchestrator instructions only when a run is active or warm; returns `undefined` when idle
+  - `tool_call`: defense-in-depth guardrail blocking direct mutating/shell tools (`edit`, `write`, `bash`, `powershell`, and mutating aliases) while a Troop session is locked; returns `undefined` when idle
+  - `session_shutdown`: cleans up active controllers, restores original active tools, and disposes registered roles
 - **No `pi.on("input")` hijacking** and **no global Pi keybindings**.
 
 ### Dependencies & Caveats

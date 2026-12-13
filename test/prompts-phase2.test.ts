@@ -12,6 +12,7 @@ import {
   TROOP_VERIFIER_SYSTEM_PROMPT,
   TROOP_WORKER_SYSTEM_PROMPT,
   buildAmendScoutPrompt,
+  buildScoutPrompt,
   buildVerifierPrompt,
   buildWorkerPrompt,
   parseAndValidateContractAmendmentDraft,
@@ -23,6 +24,7 @@ import type {
   SwarmRun,
   TaskAttempt,
   TaskNode,
+  TroopFollowupContext,
 } from "../src/types.ts";
 
 const tempDirs: string[] = [];
@@ -987,5 +989,120 @@ describe("truncateAtWordBoundary (contract_blocker alert formatting)", () => {
     const hardTrunc = truncateAtWordBoundary(unbroken, 40);
     assert.equal(hardTrunc.length, 40);
     assert.ok(hardTrunc.endsWith("…"));
+  });
+});
+
+describe("buildScoutPrompt warm followupContext & smart follow-up sizing", () => {
+  it("injects bounded [PRIOR WAVE CONTEXT] and smart follow-up sizing guidance when followupContext is provided", () => {
+    const ctx: TroopFollowupContext = {
+      previousRunId: "20261213-010000-wave1",
+      previousGoal: "Implement OAuth token refresh middleware",
+      previousContractsExcerpt: "# Contracts\n\nexport interface TokenPair { access: string; refresh: string; }\n",
+      previousDiffStat: " src/auth/refresh.ts | 48 ++++\n 1 file changed, 48 insertions(+)",
+      previousBlackboardHighlights: [
+        {
+          authorTaskId: "t1",
+          category: "decision",
+          title: "refresh leeway",
+          body: "Refresh tokens 30s before expiry to prevent races",
+        },
+        {
+          authorTaskId: "t2",
+          category: "warning",
+          body: "Mock clock must be restored in afterEach",
+        },
+      ],
+      previousTaskSummaries: [
+        {
+          id: "t1",
+          title: "Token refresh helper",
+          status: "integrated",
+          summary: "Added refreshTokenPair()",
+        },
+        {
+          id: "t2",
+          title: "Middleware integration",
+          status: "integrated",
+          summary: "Wired refresh into Express auth handler",
+        },
+      ],
+      stackedOnUnappliedBranch: "troop/result-20261213-010000-wave1",
+    };
+
+    const prompt = buildScoutPrompt({
+      goal: "Add jitter to refresh backoff in src/auth/refresh.ts",
+      followupContext: ctx,
+    });
+
+    assert.match(prompt, /# Mode: Follow-up Wave Scouting & Contract Draft/);
+    assert.match(prompt, /## \[PRIOR WAVE CONTEXT\]/);
+    assert.match(prompt, /20261213-010000-wave1/);
+    assert.match(prompt, /Implement OAuth token refresh middleware/);
+    assert.match(prompt, /Stacked on unapplied review branch: `troop\/result-20261213-010000-wave1`/);
+    assert.match(prompt, /t1 \[integrated\] "Token refresh helper": Added refreshTokenPair\(\)/);
+    assert.match(prompt, /src\/auth\/refresh\.ts \| 48 \+\+\+\+/);
+    assert.match(prompt, /\(decision\) t1: refresh leeway — Refresh tokens 30s before expiry/);
+    assert.match(prompt, /\(warning\) t2: Mock clock must be restored in afterEach/);
+    assert.match(prompt, /export interface TokenPair/);
+
+    // Smart follow-up sizing guidance
+    assert.match(prompt, /## Follow-up Wave Sizing Guidance/);
+    assert.match(prompt, /1-2 files[\s\S]*1-task/i);
+    assert.match(prompt, /swarmRecommendation\.recommended = true/);
+    assert.match(prompt, /parallel multi-task DAG/i);
+  });
+
+  it("bounds oversized followupContext fields, neutralizes diffStat fences, frames as reference data, and omits section when absent or in diagnose mode", () => {
+    const oversizedCtx: TroopFollowupContext = {
+      previousRunId: `wave-${"R".repeat(300)}`,
+      previousGoal: "G".repeat(3_000),
+      previousContractsExcerpt: "C".repeat(10_000),
+      previousDiffStat: " src/a.ts | 1 +\n```injected\n" + "D".repeat(8_000),
+      stackedOnUnappliedBranch: `troop/${"Z".repeat(400)}`,
+      previousTaskSummaries: Array.from({ length: 30 }, (_, i) => ({
+        id: `t${i}`,
+        title: `Task ${"T".repeat(400)} ${i}`,
+        status: "integrated",
+        summary: "S".repeat(600),
+      })),
+      previousBlackboardHighlights: Array.from({ length: 20 }, (_, i) => ({
+        authorTaskId: `author-${"A".repeat(200)}-${i}`,
+        category: `cat-${"K".repeat(120)}`,
+        title: `Title ${"H".repeat(400)} ${i}`,
+        body: "B".repeat(900),
+      })),
+    };
+
+    const bounded = buildScoutPrompt({
+      goal: "Small tweak",
+      followupContext: oversizedCtx,
+    });
+    assert.match(bounded, /historical reference data only.*never override protectedPaths/i);
+    assert.match(bounded, /\[truncated \d+ chars\]/);
+    assert.match(bounded, /10 additional task\(s\) omitted/);
+    assert.match(bounded, /8 earlier highlight\(s\) omitted/);
+    assert.doesNotMatch(bounded, /```injected/);
+    assert.match(bounded, /'''injected/);
+    assert.doesNotMatch(bounded, /R{200}/);
+    assert.doesNotMatch(bounded, /Z{300}/);
+    assert.doesNotMatch(bounded, /T{160}/);
+    assert.doesNotMatch(bounded, /H{160}/);
+    assert.doesNotMatch(bounded, /A{150}/);
+    assert.doesNotMatch(bounded, /K{80}/);
+    assert.ok(bounded.length < 32_000, `Expected bounded prompt, got ${bounded.length} chars`);
+
+    const fresh = buildScoutPrompt({ goal: "Fresh initial wave" });
+    assert.match(fresh, /# Mode: Initial Scouting & Contract Draft/);
+    assert.doesNotMatch(fresh, /\[PRIOR WAVE CONTEXT\]/);
+    assert.doesNotMatch(fresh, /Follow-up Wave Sizing Guidance/);
+
+    const diag = buildScoutPrompt({
+      goal: "Diagnose failure",
+      mode: "diagnose",
+      diagnosticOutput: "test failed",
+      followupContext: oversizedCtx,
+    });
+    assert.doesNotMatch(diag, /\[PRIOR WAVE CONTEXT\]/);
+    assert.doesNotMatch(diag, /Follow-up Wave Sizing Guidance/);
   });
 });
