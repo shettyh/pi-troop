@@ -186,15 +186,15 @@ export function buildWakeupContent(
       );
     } else if (landing.status === "fallback_branch") {
       lines.push(
-        `Landing: SAVED ON REVIEW BRANCH ${landing.branchName ?? snapshot.run.integrationBranch}${landing.fallbackReason ? ` (reason: ${landing.fallbackReason})` : ""}. User can review with /troop diff or apply with /troop apply.`,
+        `Landing: SAVED ON REVIEW BRANCH ${landing.branchName ?? snapshot.run.integrationBranch}${landing.fallbackReason ? ` (reason: ${landing.fallbackReason})` : ""}. User can review with /troop diff, apply with /troop apply (or ask you to apply via troop_control), or request a follow-up wave (stacks on this branch).`,
       );
     } else if (landing.status === "failed") {
       lines.push(
-        `Landing: AUTO-APPLY FAILED (${landing.error ?? "unknown error"}). Changes remain safe on ${snapshot.run.integrationBranch}.`,
+        `Landing: AUTO-APPLY FAILED (${landing.error ?? "unknown error"}). Changes remain safe on ${snapshot.run.integrationBranch}. User can inspect with /troop diff or apply with /troop apply (or ask you via troop_control).`,
       );
     } else if (landing.status === "skipped") {
       lines.push(
-        `Landing: NOT AUTO-APPLIED (--no-apply / autoApply=false). Changes remain on ${snapshot.run.integrationBranch}.`,
+        `Landing: NOT AUTO-APPLIED (--no-apply / autoApply=false). Changes remain on ${snapshot.run.integrationBranch}. User can inspect with /troop diff or apply with /troop apply (or ask you via troop_control).`,
       );
     }
   }
@@ -260,7 +260,7 @@ export function buildWakeupContent(
   lines.push("");
   if (snapshot.run.status === "completed") {
     lines.push(
-      "INSTRUCTION: Deliver a concise, human-readable summary directly to the user covering what was built, key files/verification status, and how it landed (mention `/troop undo` if applied, or the review branch and `/troop diff` / `/troop apply` if not). Remind them they can ask for tweaks or follow-up work right here.",
+      "INSTRUCTION: Deliver a concise, human-readable summary directly to the user covering what was built, key files/verification status, and how it landed (mention `/troop undo` if applied, or the review branch and `/troop diff` / `/troop apply` if not). Remind them they can ask for tweaks or follow-up work right here (routed through Troop) or run `/troop stop` to exit Troop mode.",
     );
   } else if (snapshot.run.status === "paused") {
     lines.push(
@@ -268,7 +268,7 @@ export function buildWakeupContent(
     );
   } else {
     lines.push(
-      "INSTRUCTION: Briefly explain to the user why the swarm run failed, highlight the failing task/diagnostic, and suggest clear next steps.",
+      "INSTRUCTION: Briefly explain to the user why the swarm run failed, highlight the failing task/diagnostic, and suggest clear next steps (e.g. a follow-up wave via `troop_steer(action: \"followup\")` or `/troop stop` to exit Troop mode).",
     );
   }
 

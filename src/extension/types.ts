@@ -103,6 +103,26 @@ export interface TroopCompletionSummaryLike {
   appliedHeadSha?: string;
 }
 
+export interface TroopFollowupContextLike {
+  previousRunId: string;
+  previousGoal: string;
+  previousContractsExcerpt?: string;
+  previousDiffStat?: string;
+  previousBlackboardHighlights?: Array<{
+    authorTaskId?: string;
+    category?: string;
+    title?: string;
+    body?: string;
+  }>;
+  previousTaskSummaries?: Array<{
+    id: string;
+    title: string;
+    status: string;
+    summary?: string;
+  }>;
+  stackedOnUnappliedBranch?: string;
+}
+
 export interface TroopLandingState {
   runId: string;
   status: "applied" | "fallback_branch" | "failed" | "skipped" | "undone";
@@ -186,7 +206,11 @@ export interface PiTroopExtensionDeps {
   ): RunnerAdapter & { dispose?: () => void };
   startScout(
     goal: string,
-    opts: TroopControllerOptions & { config?: Partial<RunConfig> },
+    opts: TroopControllerOptions & {
+      config?: Partial<RunConfig>;
+      baseRef?: string;
+      followupContext?: TroopFollowupContextLike;
+    },
   ): Promise<{ controller: TroopControllerLike; draft: ScoutDraft }>;
   openActive(
     opts: TroopControllerOptions,
