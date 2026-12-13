@@ -1648,6 +1648,8 @@ describe("Live Pi Orchestrator UX & Controller-Level Completion", () => {
             config: {
               ...(opts.config ?? {}),
               workerExecutionMode: "delegation",
+              verifierPolicy: "off",
+              finalAdversarialReview: false,
               requireFreshVerifier: false,
             },
           });

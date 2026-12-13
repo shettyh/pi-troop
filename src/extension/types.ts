@@ -212,7 +212,10 @@ export interface ExtensionFlowHooks {
     ctx: ExtensionCommandContext,
     snapshot: TroopStatusSnapshotLike | null,
   ): void;
-  clearController(ctx: ExtensionCommandContext): void;
+  clearController(
+    ctx: ExtensionCommandContext,
+    opts?: { alreadyShutDown?: boolean },
+  ): void;
   onRunSettled?(
     ctx: ExtensionCommandContext,
     ctrl: TroopControllerLike,
@@ -224,6 +227,7 @@ export interface ExtensionFlowHooks {
       goal: string;
       draft: ScoutDraft;
       automatic: boolean;
+      omitSuggestedCommands?: boolean;
     },
   ): void;
 }

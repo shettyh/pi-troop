@@ -125,24 +125,32 @@ export interface ResolveRunEffectiveOverridesOptions {
   trustProjectCommands?: boolean;
 }
 
+export interface ResolveRunEffectiveOverridesResult {
+  overrides: Partial<RunConfig>;
+  /** True when `.pi/troop.json` contained untrusted shell commands and the user declined them. */
+  projectCommandsDeclined: boolean;
+}
+
 /**
  * Loads global + project config, enforces the untrusted project shell command
  * gate, merges CLI overrides, and expands intent-profile defaults (explicit
- * JSON / CLI keys always win over profile defaults).
+ * JSON / CLI keys always win over profile defaults), also reporting whether
+ * untrusted project shell commands were explicitly declined.
  *
  * Headless sessions (`!ctx.hasUI`) fail loudly when `.pi/troop.json` contains
  * untrusted shell commands unless `--trust-project-commands` is passed.
  */
-export async function resolveRunEffectiveOverrides(
+export async function resolveRunEffectiveOverridesWithTrust(
   ctx: ExtensionContext,
   repoRoot: string,
   cliOverrides: Partial<RunConfig>,
   userConfigOpts?: UserConfigOptions,
   opts?: ResolveRunEffectiveOverridesOptions,
-): Promise<Partial<RunConfig>> {
+): Promise<ResolveRunEffectiveOverridesResult> {
   let effective = loadEffectiveConfig(repoRoot, userConfigOpts, {
     trustProjectCommands: opts?.trustProjectCommands === true,
   });
+  let projectCommandsDeclined = false;
   if (effective.deprecationWarnings.length > 0) {
     ctx.ui.notify(
       `pi-troop: ignored ${effective.deprecationWarnings.length} deprecated config setting(s); run /troop configure show for details.`,
@@ -175,20 +183,52 @@ export async function resolveRunEffectiveOverrides(
         "info",
       );
     } else {
+      projectCommandsDeclined = true;
       ctx.ui.notify(
         "Ignored untrusted project shell commands in .pi/troop.json for this run.",
         "warning",
       );
     }
   }
-  return applyProfileDefaults(
-    mergeConfigOverrides(effective.overrides, cliOverrides),
+  return {
+    overrides: applyProfileDefaults(
+      mergeConfigOverrides(effective.overrides, cliOverrides),
+    ),
+    projectCommandsDeclined,
+  };
+}
+
+/**
+ * Loads global + project config, enforces the untrusted project shell command
+ * gate, merges CLI overrides, and expands intent-profile defaults (explicit
+ * JSON / CLI keys always win over profile defaults).
+ *
+ * Headless sessions (`!ctx.hasUI`) fail loudly when `.pi/troop.json` contains
+ * untrusted shell commands unless `--trust-project-commands` is passed.
+ */
+export async function resolveRunEffectiveOverrides(
+  ctx: ExtensionContext,
+  repoRoot: string,
+  cliOverrides: Partial<RunConfig>,
+  userConfigOpts?: UserConfigOptions,
+  opts?: ResolveRunEffectiveOverridesOptions,
+): Promise<Partial<RunConfig>> {
+  const { overrides } = await resolveRunEffectiveOverridesWithTrust(
+    ctx,
+    repoRoot,
+    cliOverrides,
+    userConfigOpts,
+    opts,
   );
+  return overrides;
 }
 
 export function describeProfile(profile: TroopProfile): string {
   const p = PROFILE_PRESETS[profile];
-  return `thinking ${p.defaultThinking} · fresh verifier ${p.requireFreshVerifier ? "on" : "off"} · proposals ${p.proposalPolicy} · plan gate ${p.planByDefault ? "on" : "off"} · auto-remediations ${p.maxAutoRemediations}`;
+  const verifierSummary = p.finalAdversarialReview
+    ? `${p.verifierPolicy} + final review`
+    : p.verifierPolicy;
+  return `thinking ${p.defaultThinking} · verifier ${verifierSummary} · proposals ${p.proposalPolicy} · plan gate ${p.planByDefault ? "on" : "off"} · auto-remediations ${p.maxAutoRemediations}`;
 }
 
 const ROLE_PREFIXES = ["scout", "worker", "verifier"] as const;

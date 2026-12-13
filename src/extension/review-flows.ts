@@ -24,6 +24,17 @@ import {
   type TroopControllerLike,
 } from "./types.ts";
 import { collapseDraftToSingleTask } from "./single-agent.ts";
+import { sanitizeSingleLine } from "./session-context.ts";
+
+async function shutdownControllerBestEffort(
+  ctrl: TroopControllerLike,
+): Promise<void> {
+  try {
+    await ctrl.shutdown?.();
+  } catch {
+    // Best-effort shutdown to release SQLite FD and runner listeners.
+  }
+}
 
 function formatProposalApprovedMessage(
   proposal: ProposedTask,
@@ -105,6 +116,7 @@ async function exitToSingleAgent(
   draft: ScoutDraft,
   hooks: ExtensionFlowHooks,
   automatic: boolean,
+  omitSuggestedCommands = false,
 ): Promise<void> {
   const { id: runId, goal } = ctrl.getSnapshot().run;
   await ctrl.abort();
@@ -113,17 +125,24 @@ async function exitToSingleAgent(
   } catch {
     // Best-effort cleanup of aborted scout draft artifacts.
   }
-  hooks.clearController(ctx);
-  hooks.handoffToSingleAgent?.(ctx, { runId, goal, draft, automatic });
+  await shutdownControllerBestEffort(ctrl);
+  hooks.clearController(ctx, { alreadyShutDown: true });
+  hooks.handoffToSingleAgent?.(ctx, {
+    runId,
+    goal,
+    draft,
+    automatic,
+    ...(omitSuggestedCommands ? { omitSuggestedCommands: true } : {}),
+  });
   if (automatic) {
-    const rationale = draft.swarmRecommendation.rationale.trim();
+    const rationale = sanitizeSingleLine(draft.swarmRecommendation.rationale);
     ctx.ui.notify(
       `Scout recommends single-agent${rationale ? ` (${rationale})` : ""}. Handing off directly to Pi (pass --force-swarm to override).`,
       "info",
     );
   } else {
     ctx.ui.notify(
-      `Swarm aborted (single-agent path selected). Handing off to Pi directly:\n  ${goal}`,
+      `Swarm aborted (single-agent path selected). Handing off to Pi directly:\n  ${sanitizeSingleLine(goal)}`,
       "info",
     );
   }
@@ -145,7 +164,8 @@ async function confirmLeaveContractReview(
   ]);
   if (choice === CONTRACT_REVIEW_ACTIONS.abortDraft) {
     await ctrl.abort();
-    hooks.clearController(ctx);
+    await shutdownControllerBestEffort(ctrl);
+    hooks.clearController(ctx, { alreadyShutDown: true });
     ctx.ui.notify("Swarm draft aborted from contract review.", "info");
     return true;
   }
@@ -162,23 +182,52 @@ export async function runContractReviewGate(
     yes: boolean;
     autoApply?: boolean;
     forceSwarm?: boolean;
+    omitSuggestedCommands?: boolean;
   },
   hooks: ExtensionFlowHooks,
 ): Promise<void> {
   let draft = initialDraft;
   const forceSwarm = opts.forceSwarm === true;
+  const omitSuggestedCommands = opts.omitSuggestedCommands === true;
   ctx.ui.notify(formatContractReviewSummary(draft), "info");
 
   if (opts.mode === "run" && opts.yes) {
     const notRecommended = !draft.swarmRecommendation.recommended;
     if (notRecommended && !forceSwarm) {
       if (ctx.hasUI) {
-        await exitToSingleAgent(ctx, ctrl, draft, hooks, true);
+        await exitToSingleAgent(
+          ctx,
+          ctrl,
+          draft,
+          hooks,
+          true,
+          omitSuggestedCommands,
+        );
+        return;
+      }
+      if (draft.tasks.length === 0) {
+        const rationale = sanitizeSingleLine(draft.swarmRecommendation.rationale);
+        try {
+          await ctrl.abort();
+        } catch {
+          // Best-effort abort.
+        }
+        try {
+          await ctrl.clean({ deleteBranches: true });
+        } catch {
+          // Best-effort cleanup of aborted scout draft artifacts.
+        }
+        await shutdownControllerBestEffort(ctrl);
+        hooks.clearController(ctx, { alreadyShutDown: true });
+        ctx.ui.notify(
+          `Swarm skipped in headless mode: scout did not recommend a swarm${rationale ? ` (${rationale})` : ""} and produced 0 tasks. Execute directly in single-agent mode, or re-run with --force-swarm or --plan.`,
+          "warning",
+        );
         return;
       }
       if (draft.tasks.length > 1) {
         const originalCount = draft.tasks.length;
-        const rationale = draft.swarmRecommendation.rationale.trim();
+        const rationale = sanitizeSingleLine(draft.swarmRecommendation.rationale);
         draft = collapseDraftToSingleTask(draft, ctrl.getSnapshot().run.goal);
         ctx.ui.notify(
           `Scout recommends single-agent${rationale ? ` (${rationale})` : ""}. Collapsed ${originalCount} tasks into 1 scoped task for headless execution (pass --force-swarm to keep multi-task plan).`,
@@ -191,7 +240,9 @@ export async function runContractReviewGate(
     } catch (err) {
       hooks.refreshWidget(ctx, ctrl.getSnapshot());
       ctx.ui.notify(
-        `Contract freeze failed: ${formatError(err)}. Run bare /troop to review/edit the draft, or /troop abort.`,
+        ctx.hasUI
+          ? `Contract freeze failed: ${formatError(err)}. Run bare /troop to review/edit the draft, or /troop abort.`
+          : `Contract freeze failed: ${formatError(err)}. Run /troop abort to discard the draft.`,
         "error",
       );
       return;
@@ -211,7 +262,7 @@ export async function runContractReviewGate(
 
   if (!draft.swarmRecommendation.recommended && !forceSwarm) {
     const recChoice = await ctx.ui.select(
-      `Swarm not recommended: ${draft.swarmRecommendation.rationale}`,
+      `Swarm not recommended: ${sanitizeSingleLine(draft.swarmRecommendation.rationale)}`,
       [
         CONTRACT_REVIEW_ACTIONS.singleAgent,
         CONTRACT_REVIEW_ACTIONS.proceedSwarm,
@@ -223,12 +274,20 @@ export async function runContractReviewGate(
       return;
     }
     if (recChoice === CONTRACT_REVIEW_ACTIONS.singleAgent) {
-      await exitToSingleAgent(ctx, ctrl, draft, hooks, false);
+      await exitToSingleAgent(
+        ctx,
+        ctrl,
+        draft,
+        hooks,
+        false,
+        omitSuggestedCommands,
+      );
       return;
     }
     if (recChoice === CONTRACT_REVIEW_ACTIONS.abort) {
       await ctrl.abort();
-      hooks.clearController(ctx);
+      await shutdownControllerBestEffort(ctrl);
+      hooks.clearController(ctx, { alreadyShutDown: true });
       ctx.ui.notify("Swarm aborted from contract review.", "info");
       return;
     }
@@ -312,13 +371,21 @@ export async function runContractReviewGate(
     }
 
     if (choice === CONTRACT_REVIEW_ACTIONS.singleAgent) {
-      await exitToSingleAgent(ctx, ctrl, draft, hooks, false);
+      await exitToSingleAgent(
+        ctx,
+        ctrl,
+        draft,
+        hooks,
+        false,
+        omitSuggestedCommands,
+      );
       return;
     }
 
     if (choice === CONTRACT_REVIEW_ACTIONS.abort) {
       await ctrl.abort();
-      hooks.clearController(ctx);
+      await shutdownControllerBestEffort(ctrl);
+      hooks.clearController(ctx, { alreadyShutDown: true });
       ctx.ui.notify("Swarm aborted from contract review.", "info");
       return;
     }

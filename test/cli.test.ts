@@ -894,6 +894,10 @@ describe("Status, widget, contract review & editor formatters", () => {
       const effective = loadEffectiveConfig(repoRoot, opts);
       const formatted = formatEffectiveConfig(effective);
       assert.match(formatted, /Profile: fast \[global\]/);
+      assert.match(
+        formatted,
+        /implies:.*verifierPolicy off.*finalAdversarialReview false/,
+      );
       assert.match(formatted, /worker\.model: anthropic\/claude-sonnet-4:high \[global\]/);
       assert.match(formatted, /maxConcurrency: 6 \[global\]/);
       assert.match(formatted, /maxBudgetUsd: \(unlimited\) \[project\]/);
@@ -1843,7 +1847,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     await cmds1.get("troop")!.handler("clean --delete-branches", c1.ctx);
     assert.deepEqual(
       completedCalls.map((c) => c.method),
-      ["diff", "apply", "clean"],
+      ["diff", "apply", "clean", "shutdown"],
     );
 
     // 2. Interactive /troop run --yes skips select prompts AND retries registerRoles after initial failure
@@ -2716,7 +2720,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       selects: [
         // Main menu (global): Profile
         "Profile: inherit",
-        "fast — thinking low · fresh verifier off · proposals auto_admit · plan gate off · auto-remediations 1",
+        "fast — thinking low · verifier off · proposals auto_admit · plan gate off · auto-remediations 1",
         // Main menu (global): Model -> roles submenu -> scout -> pick from modelRegistry -> Back
         "Model: inherit",
         "[Customize scout / worker / verifier roles]",

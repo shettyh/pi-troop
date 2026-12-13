@@ -47,7 +47,7 @@ interface ExtractedTurn {
   text: string;
 }
 
-function sanitizeText(raw: string): string {
+export function sanitizeControlChars(raw: string): string {
   return raw
     .replace(ANSI_ESCAPE_REGEX, "")
     .replace(CONTROL_CHARS_REGEX, "")
@@ -56,8 +56,12 @@ function sanitizeText(raw: string): string {
     .trim();
 }
 
+export function sanitizeSingleLine(raw: string): string {
+  return sanitizeControlChars(raw).replace(/\s+/g, " ").trim();
+}
+
 function collapseTurnText(raw: string): string {
-  return sanitizeText(raw)
+  return sanitizeControlChars(raw)
     .split("\n")
     .map((line) => line.replace(/[ \t]+/g, " ").trim())
     .filter((line) => line.length > 0)
@@ -105,10 +109,11 @@ function collectMentionedPaths(text: string, out: Set<string>): void {
     const raw = match[1];
     if (!raw) continue;
     const normalized = raw.startsWith("./") ? raw.slice(2) : raw;
+    const segments = normalized.split("/");
     if (
-      normalized.startsWith("../") ||
       normalized.startsWith("/") ||
       normalized.startsWith("troop/") ||
+      segments.some((s) => s === "." || s === "..") ||
       looksLikeDomainPath(normalized)
     ) {
       continue;
@@ -152,7 +157,7 @@ function readRawSessionEntries(ctx: ExtensionContext | null | undefined): unknow
   if (typeof sm.getBranch === "function") {
     try {
       const branch = sm.getBranch();
-      if (Array.isArray(branch) && branch.length > 0) {
+      if (Array.isArray(branch)) {
         return branch;
       }
     } catch {
@@ -223,11 +228,23 @@ function extractTurnFromEntry(entry: unknown): ExtractedTurn | null {
   };
 }
 
-function clipStrict(text: string, maxChars: number): string {
+export function safeSlice(text: string, maxUnits: number): string {
+  if (maxUnits <= 0) return "";
+  if (text.length <= maxUnits) return text;
+  let end = maxUnits;
+  // Avoid splitting a UTF-16 surrogate pair (high surrogate 0xD800..0xDBFF at end - 1).
+  const lastCode = text.charCodeAt(end - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+export function clipStrict(text: string, maxChars: number): string {
   if (maxChars <= 0) return "";
   if (text.length <= maxChars) return text;
   if (maxChars === 1) return "…";
-  return `${text.slice(0, maxChars - 1).trimEnd()}…`;
+  return `${safeSlice(text, maxChars - 1).trimEnd()}…`;
 }
 
 /**
@@ -247,14 +264,18 @@ export function extractSessionContextForScout(
   const entries = readRawSessionEntries(ctx);
   if (entries.length === 0) return undefined;
 
-  const allTurns: ExtractedTurn[] = [];
-  for (const entry of entries) {
-    const turn = extractTurnFromEntry(entry);
-    if (turn) allTurns.push(turn);
+  const recentTurnsReversed: ExtractedTurn[] = [];
+  for (
+    let i = entries.length - 1;
+    i >= 0 && recentTurnsReversed.length < maxMessages;
+    i--
+  ) {
+    const turn = extractTurnFromEntry(entries[i]);
+    if (turn) recentTurnsReversed.push(turn);
   }
-  if (allTurns.length === 0) return undefined;
+  if (recentTurnsReversed.length === 0) return undefined;
 
-  const recentTurns = allTurns.slice(-maxMessages);
+  const recentTurns = recentTurnsReversed.reverse();
 
   const mentionedPaths = new Set<string>();
   for (const turn of recentTurns) {

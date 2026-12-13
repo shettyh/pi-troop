@@ -60,7 +60,7 @@ For architecture and UX design details, see [RFC-0001](https://github.com/shetty
 
 | Command | Description |
 | --- | --- |
-| `/troop "<goal>"` | Start a swarm (`--plan`, `--no-apply`, `--yes`, `--force-swarm`, `--profile <fast\|balanced\|thorough>`, `--max-budget <usd\|none>`, `--concurrency <n>`, `--trust-project-commands`) |
+| `/troop "<goal>"` | Start a swarm (`--plan`, `--no-apply`, `--yes`, `--profile <fast\|balanced\|thorough>`, `--max-budget <usd\|none>`, `--concurrency <n>`, `--trust-project-commands`; advanced flags like `--force-swarm` in `/troop help --all`) |
 | `/troop` | Open the contextual TUI hub for the active run (recovery actions, apply/undo, pause/resume, stop) or show compact help when idle |
 | `/troop status [taskRef] [--logs [limit]]` | Run progress, task states with inline failure reasons, and budget; drill into one task (exact ID, prefix, or title keyword) or recent audit logs |
 | `/troop diff [taskRef]` | Inspect the integration branch diff or a single task's diff (accepts exact ID, prefix, or title keyword) |
@@ -77,7 +77,7 @@ When a Troop run is active or warm in your session, Pi's main agent automaticall
 
 - **`troop_inspect`** — Read-only inspection of run status, individual tasks, diffs, audit logs, and frozen contracts.
 - **`troop_steer`** — Steer running or queued workers in plain English (live RPC steer in `rpc_detached`, or graceful cancel-with-note + retry in `delegation`), retry failed tasks with hints, or launch follow-up waves.
-- **`troop_control`** — Pause, resume (with optional budget bump), skip tasks, approve/reject proposals, apply, undo, or stop a run conversationally.
+- **`troop_control`** — Pause, resume (with optional budget bump), skip tasks, approve/reject proposals, amend contracts, diagnose failures, apply, undo, or stop a run conversationally.
 
 See the full [Command & Configuration Reference](https://github.com/shettyh/pi-troop/blob/main/docs/reference.md) for tool parameters, flags, profiles, smart landing & undo guarantees, configuration files, and extension details.
 

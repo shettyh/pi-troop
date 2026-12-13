@@ -118,10 +118,11 @@ Deterministic lifecycle and checkpoint control invoked by Pi on your behalf. Nev
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `action` | `"pause" \| "resume" \| "skip_task" \| "approve_proposal" \| "reject_proposal" \| "apply" \| "undo" \| "stop"` | Control operation |
+| `action` | `"pause" \| "resume" \| "skip_task" \| "approve_proposal" \| "reject_proposal" \| "amend_contract" \| "diagnose" \| "apply" \| "undo" \| "stop"` | Control operation |
 | `taskId` | `string` *(optional)* | Task ID, unique prefix, or unique title keyword for `"skip_task"` |
 | `proposalId` | `string` *(optional)* | Proposal ID for `"approve_proposal"` / `"reject_proposal"` |
-| `reason` | `string` *(optional)* | Optional reason (e.g. for `"reject_proposal"`) |
+| `reason` | `string` *(optional)* | Optional reason (for `"reject_proposal"`) or feedback (for `"amend_contract"`) |
+| `allowBreaking` | `boolean` *(optional)* | For `"amend_contract"`: set `true` only after user confirms resetting already-integrated tasks |
 | `maxBudgetUsd` | `number` *(optional)* | New USD budget ceiling when calling `"resume"` |
 | `stopActive` | `boolean` *(optional)* | Stop active workers immediately on `"pause"` |
 | `unblockDependents` | `boolean` *(optional)* | Unblock dependent tasks on `"skip_task"` |

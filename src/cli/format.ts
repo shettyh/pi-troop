@@ -1105,7 +1105,7 @@ export function formatEffectiveConfig(effective: EffectiveConfigResult): string 
     `Project config: ${effective.projectConfigPath ? `${effective.projectConfigPath} (${effective.projectConfigExists ? "exists" : "not created"})` : "(not in a Git repository)"}`,
     "",
     `Profile: ${effective.profile} [${sources.profile}]`,
-    `  implies: thinking ${preset.defaultThinking} (when a model has no :thinking) · requireFreshVerifier ${preset.requireFreshVerifier} · proposalPolicy ${preset.proposalPolicy} · plan gate ${preset.planByDefault ? "on" : "off"} · maxAutoRemediations ${preset.maxAutoRemediations} · maxAutoAmendments ${preset.maxAutoAmendments}`,
+    `  implies: thinking ${preset.defaultThinking} (when a model has no :thinking) · verifierPolicy ${preset.verifierPolicy} · finalAdversarialReview ${preset.finalAdversarialReview} · proposalPolicy ${preset.proposalPolicy} · plan gate ${preset.planByDefault ? "on" : "off"} · maxAutoRemediations ${preset.maxAutoRemediations} · maxAutoAmendments ${preset.maxAutoAmendments}`,
   ];
 
   for (const section of EFFECTIVE_CONFIG_SECTIONS) {
