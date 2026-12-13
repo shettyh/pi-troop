@@ -25,7 +25,7 @@ import {
 } from "../bench/index.ts";
 import { VALID_ID_REGEX } from "../src/config.ts";
 import { isPathOwned } from "../src/paths.ts";
-import { validateScoutDraft } from "../src/prompts.ts";
+import { validateScoutDraft } from "../src/prompts/validators.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -423,7 +423,7 @@ describe("end-to-end deterministic reference smoke", () => {
 });
 
 describe("benchmark CLI smoke (runCli)", () => {
-  it("lists all 6 scenario IDs in text and JSON formats", async () => {
+  it("lists all 9 scenario IDs in text and JSON formats", async () => {
     const textRes = await captureCli(["list"]);
     assert.equal(textRes.exitCode, 0);
     assert.equal(textRes.stderr, "");
@@ -457,7 +457,8 @@ describe("benchmark CLI smoke (runCli)", () => {
     assert.equal(initRes.exitCode, 0, initRes.stderr);
     assert.equal(initRes.stderr, "");
     assert.ok(initRes.stdout.includes(targetDir));
-    assert.ok(initRes.stdout.includes("/troop run"));
+    assert.ok(initRes.stdout.includes('/troop "'));
+    assert.equal(initRes.stdout.includes("/troop run"), false);
     assert.ok(existsSync(path.join(targetDir, ".git")));
 
     const headSha = (await gitOutput(targetDir, ["rev-parse", "HEAD"])).trim();

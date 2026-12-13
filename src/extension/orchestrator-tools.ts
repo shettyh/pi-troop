@@ -1,3 +1,4 @@
+import path from "node:path";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -6,38 +7,99 @@ import { Type } from "typebox";
 import {
   extractTaskFailureReason,
   formatAuditLogs,
+  formatBlackboardEntries,
   formatPauseReasonMessage,
   formatStatusReport,
   formatTaskInspection,
   type TroopStatusSnapshotLike,
 } from "../cli-format.ts";
+import {
+  TRIAGEABLE_PAUSE_REASONS,
+  formatConcurrentConflictsError,
+  validateIntermediateSkipPerMergeVerify,
+  validatePlanTaskInput,
+} from "../controller/dag-mutations.ts";
+import type {
+  CreateFromPlanInput,
+  MutateDagInput,
+  MutateDagResult,
+} from "../controller.ts";
+import { findConcurrentOwnedPathConflicts, validateDag } from "../dag.ts";
 import { formatUsd, shortSha } from "../format-utils.ts";
+import { writeFileAtomic } from "../io.ts";
 import { resolveTaskByRef } from "../task-lookup.ts";
-import type { TaskNode } from "../types.ts";
+import type {
+  BudgetState,
+  RunConfig,
+  RunnerAdapter,
+  TaskNode,
+} from "../types.ts";
+import {
+  detectSuggestedFinalVerifyCommands,
+  loadEffectiveConfig,
+  type UserConfigOptions,
+} from "../user-config.ts";
 import {
   applyAutoWithFallback,
   resolveAppliedStrategy,
 } from "./completion.ts";
+import { resolveRunEffectiveOverridesWithTrust } from "./configure-ui.ts";
+import { executeTroopScout } from "./scout-tool.ts";
+import { TROOP_WAKEUP_MESSAGE_TYPE } from "./scrollback.ts";
 import {
   formatError,
   type ApplyIntegrationResultLike,
-  type SteerTaskResultLike,
   type TroopCompletionSummaryLike,
   type TroopControllerLike,
-  type TroopFollowupContextLike,
   type TroopLandingState,
   type UndoIntegrationResultLike,
 } from "./types.ts";
 
 export interface TroopOrchestratorHost {
+  resolveRepoRoot(cwd: string): string | null;
+  getUserConfigOpts(): UserConfigOptions | undefined;
+  ensureRunner(ctx: ExtensionContext): {
+    runner: RunnerAdapter | null;
+    rolesError?: string;
+  };
   getActiveOrWarmSnapshot(): TroopStatusSnapshotLike | null;
   getLandingState(): TroopLandingState | null;
   recordLandingState(state: TroopLandingState | null): void;
-  isTroopSessionLocked(): boolean;
   getController(
     ctx: ExtensionContext,
     opts?: { allowTerminal?: boolean },
   ): Promise<TroopControllerLike | null>;
+  dispatchFromPlan(
+    ctx: ExtensionContext,
+    plan: CreateFromPlanInput,
+    opts: {
+      config: Partial<RunConfig>;
+      baseRef?: string;
+      autoApplyOverride?: boolean;
+      wait?: boolean;
+    },
+  ): Promise<TroopControllerLike>;
+  getPreDispatchScoutCostUsd?(): number;
+  recordScoutUsage(delta: BudgetState): void;
+  suppressWakeupForRunId(runId: string): () => void;
+  handleTerminal(
+    ctrl: TroopControllerLike,
+    snapshot: TroopStatusSnapshotLike,
+    ctx: ExtensionContext | null,
+    opts?: { autoApplyOverride?: boolean },
+  ): Promise<TroopLandingState | undefined>;
+  clearHandledPauseKey(): void;
+  emitPlanUpdatedMilestone(
+    runId: string,
+    title: string,
+    detail?: string,
+    counts?: { integrated: number; total: number },
+  ): void;
+  recordTurnOrigin(
+    messageType: string | undefined,
+    ctx: ExtensionContext,
+  ): void;
+  isAutonomousTurn(ctx: ExtensionContext): boolean;
   refreshWidget(
     ctx: ExtensionContext,
     snapshot: TroopStatusSnapshotLike | null,
@@ -47,15 +109,6 @@ export interface TroopOrchestratorHost {
     snapshot: TroopStatusSnapshotLike | null,
   ): void;
   clearController(ctx: ExtensionContext): void;
-  startFollowupRun(
-    ctx: ExtensionContext,
-    message: string,
-  ): Promise<{
-    runId: string;
-    status: string;
-    taskCount: number;
-    stackedOnBranch?: string;
-  }>;
   emitUndoMilestone(runId: string, res: UndoIntegrationResultLike): void;
 }
 
@@ -67,76 +120,26 @@ const ACTIVE_RUN_STATUSES = new Set([
   "paused",
 ]);
 
-const LOCKABLE_RUN_STATUSES = new Set([
-  "scouting",
-  "contract_review",
-  "running",
-  "verifying_final",
-  "paused",
-  "completed",
-  "failed",
-]);
-
-/**
- * Built-in Pi mutating/shell tools (plus common mutating aliases) locked out
- * while a Troop orchestrator session is active or warm.
- */
-export const TROOP_BLOCKED_MUTATING_TOOLS: ReadonlySet<string> = new Set([
-  "bash",
-  "powershell",
-  "edit",
-  "write",
-  "multi_edit",
-  "multiedit",
-  "notebook_edit",
-  "notebookedit",
-  "apply_patch",
-]);
-
 export const TROOP_ORCHESTRATOR_TOOLS = [
+  "troop_scout",
+  "troop_dispatch",
+  "troop_update",
   "troop_inspect",
-  "troop_steer",
   "troop_control",
 ] as const;
-
-export function isTroopLockableStatus(status: string | undefined): boolean {
-  return typeof status === "string" && LOCKABLE_RUN_STATUSES.has(status);
-}
-
-export function isTroopBlockedTool(toolName: string): boolean {
-  return TROOP_BLOCKED_MUTATING_TOOLS.has(toolName.trim().toLowerCase());
-}
-
-/**
- * Computes the locked active-tool list by removing mutating/execution tools
- * while preserving all read-only/custom tools and ensuring Troop orchestrator
- * tools remain active.
- */
-export function computeLockedActiveTools(
-  currentTools: readonly string[],
-): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const name of currentTools) {
-    if (isTroopBlockedTool(name)) continue;
-    if (!seen.has(name)) {
-      seen.add(name);
-      out.push(name);
-    }
-  }
-  for (const toolName of TROOP_ORCHESTRATOR_TOOLS) {
-    if (!seen.has(toolName)) {
-      seen.add(toolName);
-      out.push(toolName);
-    }
-  }
-  return out;
-}
 
 const UNAPPLIED_LANDING_STATUSES = new Set([
   "fallback_branch",
   "skipped",
   "failed",
+]);
+
+const HUMAN_CHECKPOINT_PAUSE_REASONS: ReadonlySet<string> = new Set([
+  "budget_exceeded",
+  "spawn_ceiling",
+  "setup_required",
+  "proposal_review",
+  "integrity_error",
 ]);
 
 export function resolveEffectiveLandingState(
@@ -202,149 +205,14 @@ export function isTroopActiveStatus(status: string | undefined): boolean {
   return typeof status === "string" && ACTIVE_RUN_STATUSES.has(status);
 }
 
-export function buildBlockedToolReason(
-  toolName: string,
-  snapshot: TroopStatusSnapshotLike | null,
-  landing: TroopLandingState | null,
-): string {
-  const runPart = snapshot
-    ? `pi-troop run ${snapshot.run.id} (${snapshot.run.status})`
-    : "a pi-troop session";
-  const unappliedBranch = resolveUnappliedCompletedBranch(snapshot, landing);
-  const unappliedHint = unappliedBranch
-    ? ' To apply the completed branch, call `troop_control(action: "apply")` instead of running git commands.'
-    : "";
-  return (
-    `Tool "${toolName}" is locked while ${runPart} is active. ` +
-    `Use \`troop_control\` (apply, undo, pause, resume, skip_task, approve_proposal, reject_proposal, amend_contract, diagnose, stop), ` +
-    `\`troop_steer\` (steer_task, retry_task, followup), or \`troop_inspect\` (status, task, diff, logs, contracts) ` +
-    `and read-only tools instead.${unappliedHint} ` +
-    `To exit Troop mode and restore direct editing/shell tools, call \`troop_control(action: "stop")\` or have the user run \`/troop stop\`.`
-  );
-}
-
-const MAX_FOLLOWUP_GOAL_CHARS = 600;
-const MAX_FOLLOWUP_CONTRACTS_CHARS = 4000;
-const MAX_FOLLOWUP_DIFFSTAT_CHARS = 2000;
-const MAX_FOLLOWUP_HIGHLIGHTS = 10;
-const MAX_FOLLOWUP_HIGHLIGHT_TITLE_CHARS = 160;
-const MAX_FOLLOWUP_HIGHLIGHT_BODY_CHARS = 320;
-const MAX_FOLLOWUP_TASKS = 25;
-const MAX_FOLLOWUP_TASK_TITLE_CHARS = 160;
-const MAX_FOLLOWUP_TASK_SUMMARY_CHARS = 300;
-
-function truncateFollowupText(
-  raw: string | undefined,
-  maxChars: number,
-): string | undefined {
-  if (!raw) return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  if (trimmed.length <= maxChars) return trimmed;
-  const suffix = "\n... [truncated]";
-  const budget = Math.max(1, maxChars - suffix.length);
-  return `${trimmed.slice(0, budget).trimEnd()}${suffix}`;
-}
-
-export function buildFollowupContext(
-  prevSnap: TroopStatusSnapshotLike,
-  prevSummary?: TroopCompletionSummaryLike,
-  stackedBaseRef?: string,
-): TroopFollowupContextLike {
-  const previousContractsExcerpt = truncateFollowupText(
-    prevSummary?.contractsExcerpt ?? prevSnap.contractsMarkdown,
-    MAX_FOLLOWUP_CONTRACTS_CHARS,
-  );
-  const previousDiffStat = truncateFollowupText(
-    prevSummary?.diffStat,
-    MAX_FOLLOWUP_DIFFSTAT_CHARS,
-  );
-
-  const allHighlights: NonNullable<
-    TroopFollowupContextLike["previousBlackboardHighlights"]
-  > = [];
-  if (prevSummary?.blackboardHighlights) {
-    const recentCandidates = prevSummary.blackboardHighlights.slice(
-      -MAX_FOLLOWUP_HIGHLIGHTS * 3,
-    );
-    for (const h of recentCandidates) {
-      const authorTaskId = h.authorTaskId ?? h.taskId;
-      const category = h.category ?? h.kind;
-      const title = truncateFollowupText(
-        h.title,
-        MAX_FOLLOWUP_HIGHLIGHT_TITLE_CHARS,
-      );
-      const body = truncateFollowupText(
-        h.body ?? h.summary,
-        MAX_FOLLOWUP_HIGHLIGHT_BODY_CHARS,
-      );
-      if (!title && !body) continue;
-      allHighlights.push({
-        ...(authorTaskId ? { authorTaskId } : {}),
-        ...(category ? { category } : {}),
-        ...(title ? { title } : {}),
-        ...(body ? { body } : {}),
-      });
-    }
-  }
-  const highlights = allHighlights.slice(-MAX_FOLLOWUP_HIGHLIGHTS);
-
-  const taskSummaries: NonNullable<
-    TroopFollowupContextLike["previousTaskSummaries"]
-  > = [];
-  if (prevSummary?.tasks && prevSummary.tasks.length > 0) {
-    for (const t of prevSummary.tasks.slice(0, MAX_FOLLOWUP_TASKS)) {
-      const summary = truncateFollowupText(
-        t.summary ?? t.lastSummary ?? t.error,
-        MAX_FOLLOWUP_TASK_SUMMARY_CHARS,
-      );
-      taskSummaries.push({
-        id: t.id,
-        title: t.title.trim().slice(0, MAX_FOLLOWUP_TASK_TITLE_CHARS),
-        status: t.status,
-        ...(summary ? { summary } : {}),
-      });
-    }
-  } else if (prevSnap.tasks.length > 0) {
-    for (const t of prevSnap.tasks.slice(0, MAX_FOLLOWUP_TASKS)) {
-      const lastAttempt =
-        t.attempts.length > 0 ? t.attempts[t.attempts.length - 1] : undefined;
-      const summary = truncateFollowupText(
-        lastAttempt?.summary,
-        MAX_FOLLOWUP_TASK_SUMMARY_CHARS,
-      );
-      taskSummaries.push({
-        id: t.id,
-        title: t.title.trim().slice(0, MAX_FOLLOWUP_TASK_TITLE_CHARS),
-        status: t.status,
-        ...(summary ? { summary } : {}),
-      });
-    }
-  }
-
-  const stacked = stackedBaseRef?.trim() || undefined;
-  return {
-    previousRunId: prevSnap.run.id,
-    previousGoal:
-      truncateFollowupText(prevSnap.run.goal, MAX_FOLLOWUP_GOAL_CHARS) ??
-      prevSnap.run.id,
-    ...(previousContractsExcerpt ? { previousContractsExcerpt } : {}),
-    ...(previousDiffStat ? { previousDiffStat } : {}),
-    ...(highlights.length > 0 ? { previousBlackboardHighlights: highlights } : {}),
-    ...(taskSummaries.length > 0 ? { previousTaskSummaries: taskSummaries } : {}),
-    ...(stacked ? { stackedOnUnappliedBranch: stacked } : {}),
-  };
-}
-
 /**
- * Builds the ephemeral `[PI-TROOP LIVE ORCHESTRATOR CONTEXT]` system prompt
- * block injected via `pi.on("before_agent_start")` while a Troop run is active
- * or warm in the current session. Returns `undefined` when idle (zero overhead).
+ * Builds the ephemeral system-prompt context block injected via
+ * `pi.on("before_agent_start")` while a Troop wave is active or warm.
+ * Returns `undefined` when idle (zero overhead).
  */
 export function buildTroopOrchestratorContext(
   snapshot: TroopStatusSnapshotLike | null,
   landing: TroopLandingState | null,
-  opts?: { locked?: boolean },
 ): string | undefined {
   if (!snapshot || snapshot.run.status === "aborted") {
     return undefined;
@@ -359,22 +227,66 @@ export function buildTroopOrchestratorContext(
 
   const integrated = tasks.filter((t) => t.status === "integrated").length;
   const failed = tasks.filter((t) => t.status === "failed").length;
+  const effectiveLanding = resolveEffectiveLandingState(snapshot, landing);
+
+  // Warm recent wave: concise 2-3 line landing/branch summary (never tool-locked)
+  if (!isActive) {
+    const lines: string[] = [
+      `[PI-TROOP RECENT WAVE] Run ${run.id} (${run.status}, ${integrated}/${tasks.length} integrated${failed > 0 ? `, ${failed} failed` : ""}) — Goal: ${run.goal}`,
+    ];
+    if (run.status === "completed") {
+      if (effectiveLanding?.status === "applied") {
+        lines.push(
+          `Landed on ${effectiveLanding.targetBranch ?? "current branch"} via ${effectiveLanding.strategyUsed ?? "ff"} (${shortSha(effectiveLanding.preApplyHeadSha ?? run.baseCommit)}..${shortSha(effectiveLanding.appliedHeadSha)}). Undo with troop_control(action="undo") or /troop undo.`,
+        );
+      } else if (effectiveLanding?.status === "undone") {
+        lines.push(
+          `Reverted on ${effectiveLanding.targetBranch ?? "branch"} (restored ${shortSha(effectiveLanding.preApplyHeadSha)}).`,
+        );
+      } else {
+        const unappliedBranch =
+          resolveUnappliedCompletedBranch(snapshot, landing) ??
+          run.integrationBranch;
+        lines.push(
+          `Unapplied review branch: \`${unappliedBranch}\`. Land via troop_control(action="apply"), or pass baseRef="${unappliedBranch}" to troop_dispatch for a stacked Wave 2.`,
+        );
+      }
+    } else {
+      const diag = snapshot.lastDiagnostic?.trim()
+        ? ` — ${snapshot.lastDiagnostic.trim().slice(0, 180)}`
+        : "";
+      lines.push(
+        `Partial work preserved on \`${run.integrationBranch}\`${diag}. Inspect via troop_inspect or start a new wave via troop_dispatch.`,
+      );
+    }
+    return lines.join("\n");
+  }
+
+  // Active wave: live snapshot + soft workspace guardrail (zero tool locking)
   const statusStr =
     run.status === "paused" && run.pauseReason
       ? `paused (${run.pauseReason})`
       : run.status;
 
   const lines: string[] = [
-    "[PI-TROOP LIVE ORCHESTRATOR CONTEXT]",
+    "[PI-TROOP LIVE WAVE]",
     `Run ID: ${run.id}`,
     `Goal: ${run.goal}`,
-    `Status: ${statusStr} | Contract: v${run.contractVersion} | Workers: ${run.config.workerExecutionMode} | Active workers: ${snapshot.activeWorkers}`,
+    `Status: ${statusStr} | Contract: v${run.contractVersion} | Active workers: ${snapshot.activeWorkers}`,
     `Progress: ${integrated}/${tasks.length} integrated${failed > 0 ? `, ${failed} failed` : ""}`,
     `Budget: ${formatUsd(run.budget.estimatedCostUsd)}${run.config.maxBudgetUsd !== undefined ? ` / ${formatUsd(run.config.maxBudgetUsd)}` : ""} | Spawns: ${run.budget.spawnsUsed}${run.config.maxTotalSpawns !== undefined ? `/${run.config.maxTotalSpawns}` : ""}`,
   ];
 
   if (run.status === "paused") {
-    lines.push(`Pause detail: ${formatPauseReasonMessage(run.pauseReason, snapshot)}`);
+    lines.push(
+      `Pause detail: ${formatPauseReasonMessage(run.pauseReason, snapshot)}`,
+    );
+    if (snapshot.triageContext) {
+      const tc = snapshot.triageContext;
+      lines.push(
+        `Triage: remediationsRemaining=${tc.remediationsRemaining}/${tc.maxAutoRemediations} | amendmentsRemaining=${tc.amendmentsRemaining}/${tc.maxAutoAmendments} | stagnated=${tc.stagnated} | humanDecisionRequired=${tc.humanDecisionRequired}`,
+      );
+    }
     if (snapshot.lastDiagnostic?.trim()) {
       lines.push(`Diagnostic: ${snapshot.lastDiagnostic.trim().slice(0, 300)}`);
     }
@@ -383,38 +295,18 @@ export function buildTroopOrchestratorContext(
     lines.push(`Pending proposals: ${snapshot.pendingProposalsCount}`);
   }
   if ((snapshot.pendingContractBlockersCount ?? 0) > 0) {
-    lines.push(`Pending contract blockers: ${snapshot.pendingContractBlockersCount}`);
-  }
-
-  const effectiveLanding = resolveEffectiveLandingState(snapshot, landing);
-
-  if (effectiveLanding) {
-    if (effectiveLanding.status === "applied") {
-      lines.push(
-        `Landing: applied on ${effectiveLanding.targetBranch ?? "current branch"} via ${effectiveLanding.strategyUsed ?? "ff"} (${shortSha(effectiveLanding.preApplyHeadSha ?? run.baseCommit)}..${shortSha(effectiveLanding.appliedHeadSha)})`,
-      );
-    } else if (effectiveLanding.status === "fallback_branch") {
-      lines.push(
-        `Landing: saved on review branch ${effectiveLanding.branchName ?? run.integrationBranch}${effectiveLanding.fallbackReason ? ` (${effectiveLanding.fallbackReason})` : ""}`,
-      );
-    } else if (effectiveLanding.status === "undone") {
-      lines.push(
-        `Landing: undone on ${effectiveLanding.targetBranch ?? "branch"} (restored ${shortSha(effectiveLanding.preApplyHeadSha)})`,
-      );
-    } else if (effectiveLanding.status === "failed") {
-      lines.push(
-        `Landing: auto-apply failed (${effectiveLanding.error ?? "unknown error"}); changes remain on ${run.integrationBranch}`,
-      );
-    } else if (effectiveLanding.status === "skipped") {
-      lines.push(
-        `Landing: not auto-applied; changes remain on ${run.integrationBranch}`,
-      );
-    }
+    lines.push(
+      `Pending contract blockers: ${snapshot.pendingContractBlockersCount}`,
+    );
   }
 
   if (tasks.length > 0) {
+    const hasPhases = tasks.some(
+      (t) => typeof t.phase === "string" && t.phase.trim().length > 0,
+    );
     lines.push("Tasks:");
-    for (const task of tasks.slice(0, 20)) {
+    const shownTasks = tasks.slice(0, 20);
+    const formatLiveTaskLine = (task: TaskNode, indent: string): string => {
       const failureReason =
         task.status === "failed" || task.status === "blocked"
           ? extractTaskFailureReason(task, tasks)
@@ -428,69 +320,55 @@ export function buildTroopOrchestratorContext(
         : act
           ? ` — ${act.slice(0, 80)}`
           : "";
-      lines.push(`- ${task.id} [${task.status}] ${task.title}${suffix}`);
+      return `${indent}- ${task.id} [${task.status}] ${task.title}${suffix}`;
+    };
+
+    if (hasPhases) {
+      const phaseOrder: string[] = [];
+      const phaseBuckets = new Map<string, TaskNode[]>();
+      for (const task of shownTasks) {
+        const key = task.phase?.trim() || "(unphased)";
+        let bucket = phaseBuckets.get(key);
+        if (!bucket) {
+          bucket = [];
+          phaseBuckets.set(key, bucket);
+          phaseOrder.push(key);
+        }
+        bucket.push(task);
+      }
+      for (const p of phaseOrder) {
+        lines.push(`  [${p}]`);
+        for (const task of phaseBuckets.get(p)!) {
+          lines.push(formatLiveTaskLine(task, "    "));
+        }
+      }
+    } else {
+      for (const task of shownTasks) {
+        lines.push(formatLiveTaskLine(task, "  "));
+      }
     }
     if (tasks.length > 20) {
-      lines.push(`- ... (+${tasks.length - 20} more)`);
+      lines.push(`  - ... (+${tasks.length - 20} more)`);
     }
   }
 
-  const isLocked = opts?.locked !== false;
-  const unappliedBranch = resolveUnappliedCompletedBranch(snapshot, landing);
-
-  if (!isLocked && !isActive) {
-    lines.push(
-      "",
-      "Orchestrator instructions (historical Troop run — Troop mode is not locked):",
-      "- This is a historical terminal run inspected after exiting Troop mode; direct editing/shell tools remain unlocked.",
-      "- Use `troop_inspect` (`status`, `task`, `diff`, `logs`, `contracts`) for read-only inspection, `troop_control` (`apply`, `undo`) for landing/rollback, or `troop_steer(action: \"followup\")` to start a new Troop-locked wave.",
-    );
-    if (unappliedBranch) {
+  const recentBb = (snapshot.recentBlackboard ?? [])
+    .filter((e) => e.status !== "discarded")
+    .slice(-6);
+  if (recentBb.length > 0) {
+    lines.push("Recent blackboard:");
+    for (const e of recentBb) {
       lines.push(
-        `- Unapplied completed run: commits remain on \`${unappliedBranch}\`. To land them, call \`troop_control(action: "apply")\`, or call \`troop_steer(action: "followup")\` to stack a new wave on top of \`${unappliedBranch}\`.`,
+        `  - [${e.kind}/${e.status}] ${e.taskId}: ${e.summary.slice(0, 140)}`,
       );
     }
-    return lines.join("\n");
   }
 
   lines.push(
     "",
-    "Orchestrator instructions (Troop-locked mode):",
-    "- Troop is the active entrypoint for all work in this session until the user exits with `/troop stop`.",
-    "- WORKSPACE SAFETY GUARDRAIL: Direct file edits and shell execution (`edit`, `write`, `bash`, `powershell`) are locked while this Troop session is active or warm — do NOT directly edit, write, or modify repository files or run shell commands in the main working tree.",
-    "- Tasks use short semantic slugs (e.g. `auth-api`); `troop_inspect`, `troop_steer`, and `troop_control` accept exact IDs, unique prefixes, or unique title keywords.",
-    "- Read-only questions, status checks, and diff/code explanations: answer directly using `troop_inspect` (`status`, `task`, `diff`, `logs`, `contracts`) and read-only tools (`read`, `grep`, `find`, `ls`).",
-    "- Lifecycle and git actions (`apply`, `undo`, `pause`, `resume`, `skip_task`, `approve_proposal`, `reject_proposal`, `amend_contract`, `diagnose`, `stop`): ALWAYS use `troop_control`.",
-  );
-
-  if (isActive) {
-    lines.push(
-      "- In-flight steering & retries: route changes or hints to workers via `troop_steer(action: \"steer_task\" | \"retry_task\")`.",
-    );
-  } else if (run.status === "completed") {
-    if (unappliedBranch) {
-      lines.push(
-        `- Completed run is NOT yet applied (commits are on \`${unappliedBranch}\`): to land changes onto the user's branch, ALWAYS call \`troop_control(action: "apply")\` (NEVER run raw \`git merge\` or shell commands).`,
-        `- Follow-up work: for ANY follow-up implementation, tweak, or bugfix (even a small 1-file change), ALWAYS call \`troop_steer(action: "followup")\` — Wave 2 will stack directly on top of \`${unappliedBranch}\`, size the plan to the request, build in a worktree, verify, and land cleanly with \`/troop undo\`.`,
-      );
-    } else if (effectiveLanding?.status === "applied") {
-      lines.push(
-        "- Completed run is applied: to revert, call `troop_control(action: \"undo\")`. For ANY follow-up implementation, tweak, or bugfix (even a small 1-file change), ALWAYS call `troop_steer(action: \"followup\")` so Troop plans (sized to the request), builds in an isolated worktree, verifies, and lands with `/troop undo`.",
-      );
-    } else {
-      lines.push(
-        "- Follow-up work: for ANY follow-up implementation, tweak, or bugfix (even a small 1-file change), ALWAYS call `troop_steer(action: \"followup\")` so Troop plans (sized to the request), builds in an isolated worktree, verifies, and lands with `/troop undo`.",
-      );
-    }
-  } else {
-    lines.push(
-      "- Run failed: inspect failures with `troop_inspect`, or start a follow-up wave via `troop_steer(action: \"followup\")` to fix/retry cleanly in a worktree.",
-    );
-  }
-
-  lines.push(
-    "- Exiting Troop mode: when the user explicitly asks to leave/exit Troop mode or restore direct editing/shell tools, call `troop_control(action: \"stop\")` (or tell them to run `/troop stop`).",
-    "- When responding to a `pi-troop-wakeup` message, synthesize a concise, helpful human summary (what changed, files/diff stat, verification & landing status, `/troop undo` hint if applied, or concrete next options if paused/failed).",
+    "Wave coordination:",
+    "- Route changes related to this active wave through `troop_update` rather than editing overlapping files in the working tree so auto-landing fast-forwards cleanly.",
+    "- Inspect live details with `troop_inspect` (`status`, `task`, `diff`, `logs`, `contracts`, `blackboard`), evolve the live DAG/contracts/workers with `troop_update`, or control run lifecycle (`pause`, `resume`, `apply`, `undo`, `stop`) with `troop_control`.",
   );
 
   return lines.join("\n");
@@ -515,10 +393,7 @@ function formatDiffSummary(diff: {
   return parts.join("\n\n") || "(no diff)";
 }
 
-function resolveTaskIdOrThrow(
-  tasks: readonly TaskNode[],
-  ref: string,
-): string {
+function resolveTaskIdOrThrow(tasks: readonly TaskNode[], ref: string): string {
   const resolved = resolveTaskByRef(tasks, ref);
   if (!resolved.ok) {
     throw new Error(resolved.error);
@@ -533,18 +408,297 @@ function textResult<T>(text: string, details: T) {
   };
 }
 
+function collectPhases(tasks: readonly { phase?: string }[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const t of tasks) {
+    const p = t.phase?.trim();
+    if (p && !seen.has(p)) {
+      seen.add(p);
+      out.push(p);
+    }
+  }
+  return out;
+}
+
+async function awaitSettledAndFormat(
+  host: TroopOrchestratorHost,
+  ctx: ExtensionContext,
+  ctrl: TroopControllerLike,
+  signal: AbortSignal | undefined,
+  opts?: { autoApplyOverride?: boolean },
+): Promise<{
+  detached: boolean;
+  snapshot: TroopStatusSnapshotLike;
+  landing?: TroopLandingState;
+  summary?: TroopCompletionSummaryLike;
+  text: string;
+}> {
+  const initialSnap = ctrl.getSnapshot();
+  const runId = initialSnap.run.id;
+  const releaseWakeup = host.suppressWakeupForRunId(runId);
+
+  try {
+    if (signal?.aborted) {
+      const snap = ctrl.getSnapshot();
+      return {
+        detached: true,
+        snapshot: snap,
+        text: `Detached from waiting on wave ${snap.run.id} (status: ${snap.run.status}); workers continue running in the background. Use troop_inspect or /troop stop to manage it.`,
+      };
+    }
+
+    let detached = false;
+    let onAbort: (() => void) | undefined;
+    try {
+      const abortPromise = signal
+        ? new Promise<"aborted">((resolve) => {
+            onAbort = () => resolve("aborted");
+            signal.addEventListener("abort", onAbort, { once: true });
+          })
+        : null;
+
+      const settledPromise = ctrl.waitUntilSettled().then(() => "settled" as const);
+      const outcome = abortPromise
+        ? await Promise.race([settledPromise, abortPromise])
+        : await settledPromise;
+
+      if (outcome === "aborted") {
+        detached = true;
+      }
+    } finally {
+      if (signal && onAbort) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    }
+
+    const finalSnap = ctrl.getSnapshot();
+    if (detached) {
+      return {
+        detached: true,
+        snapshot: finalSnap,
+        text: `Detached from waiting on wave ${finalSnap.run.id} (status: ${finalSnap.run.status}); workers continue running in the background.`,
+      };
+    }
+
+    let landing: TroopLandingState | undefined;
+    if (
+      finalSnap.run.status === "completed" ||
+      finalSnap.run.status === "failed"
+    ) {
+      landing = await host.handleTerminal(ctrl, finalSnap, ctx, {
+        autoApplyOverride: opts?.autoApplyOverride,
+      });
+    } else {
+      host.refreshWidget(ctx, finalSnap);
+    }
+
+    let summary: TroopCompletionSummaryLike | undefined;
+    if (typeof ctrl.getCompletionSummary === "function") {
+      try {
+        summary = await ctrl.getCompletionSummary();
+      } catch {
+        // Best-effort completion summary.
+      }
+    }
+
+    const integrated = finalSnap.tasks.filter(
+      (t) => t.status === "integrated",
+    ).length;
+    const failed = finalSnap.tasks.filter((t) => t.status === "failed").length;
+    const lines: string[] = [
+      `Wave ${finalSnap.run.id} settled: ${finalSnap.run.status}${finalSnap.run.pauseReason ? ` (${finalSnap.run.pauseReason})` : ""} — ${integrated}/${finalSnap.tasks.length} integrated${failed > 0 ? `, ${failed} failed` : ""}.`,
+    ];
+
+    if (landing) {
+      if (landing.status === "applied") {
+        lines.push(
+          `Landed on ${landing.targetBranch ?? "current branch"} via ${landing.strategyUsed ?? "ff"} (${shortSha(landing.preApplyHeadSha ?? finalSnap.run.baseCommit)}..${shortSha(landing.appliedHeadSha)}). Use /troop undo to revert.`,
+        );
+      } else if (landing.status === "fallback_branch") {
+        lines.push(
+          `Saved on review branch \`${landing.branchName ?? finalSnap.run.integrationBranch}\`${landing.fallbackReason ? ` (${landing.fallbackReason})` : ""}.`,
+        );
+      } else if (landing.status === "failed") {
+        lines.push(
+          `Auto-apply failed (${landing.error ?? "unknown error"}); changes remain on \`${finalSnap.run.integrationBranch}\`.`,
+        );
+      } else if (landing.status === "skipped") {
+        lines.push(
+          `Not auto-applied (autoApply=false); changes remain on \`${finalSnap.run.integrationBranch}\`.`,
+        );
+      }
+    }
+
+    if (finalSnap.run.status === "paused") {
+      lines.push(
+        `Pause: ${formatPauseReasonMessage(finalSnap.run.pauseReason, finalSnap)}`,
+      );
+      if (finalSnap.triageContext) {
+        const tc = finalSnap.triageContext;
+        lines.push(
+          `Triage: remediationsRemaining=${tc.remediationsRemaining}/${tc.maxAutoRemediations} | amendmentsRemaining=${tc.amendmentsRemaining}/${tc.maxAutoAmendments} | stagnated=${tc.stagnated} | humanDecisionRequired=${tc.humanDecisionRequired}`,
+        );
+        if (tc.failedTasks.length > 0) {
+          lines.push(
+            `Failed tasks: ${tc.failedTasks.map((ft) => `${ft.id} (${ft.reason.slice(0, 120)})`).join("; ")}`,
+          );
+        }
+        if (tc.pendingContractBlockers.length > 0) {
+          lines.push(
+            `Contract blockers: ${tc.pendingContractBlockers.map((b) => `${b.taskId}: ${b.summary.slice(0, 120)}`).join("; ")}`,
+          );
+        }
+      }
+      if (finalSnap.lastDiagnostic?.trim()) {
+        lines.push(`Diagnostic: ${finalSnap.lastDiagnostic.trim().slice(0, 400)}`);
+      }
+    } else if (
+      finalSnap.run.status === "failed" &&
+      finalSnap.lastDiagnostic?.trim()
+    ) {
+      lines.push(`Diagnostic: ${finalSnap.lastDiagnostic.trim().slice(0, 400)}`);
+    }
+
+    if (summary?.diffStat?.trim()) {
+      lines.push("", "Diff stat:", summary.diffStat.trim().slice(0, 1200));
+    }
+
+    return {
+      detached: false,
+      snapshot: finalSnap,
+      landing,
+      summary,
+      text: lines.join("\n"),
+    };
+  } finally {
+    releaseWakeup();
+  }
+}
+
+function summarizeMutationForMilestone(res: MutateDagResult): {
+  title: string;
+  detail?: string;
+} {
+  const parts: string[] = [];
+  if (res.addedTasks && res.addedTasks.length > 0) {
+    parts.push(
+      `+${res.addedTasks.length} task${res.addedTasks.length === 1 ? "" : "s"} (${res.addedTasks.map((t) => t.id).join(", ")})`,
+    );
+  }
+  if (res.updatedTaskIds && res.updatedTaskIds.length > 0) {
+    parts.push(`~${res.updatedTaskIds.length} updated`);
+  }
+  if (res.retriedTaskIds && res.retriedTaskIds.length > 0) {
+    parts.push(`retried ${res.retriedTaskIds.join(", ")}`);
+  }
+  if (res.skippedTaskIds && res.skippedTaskIds.length > 0) {
+    parts.push(`skipped ${res.skippedTaskIds.join(", ")}`);
+  }
+  if (res.steeredResults && res.steeredResults.length > 0) {
+    parts.push(
+      `steered ${res.steeredResults.map((s) => s.taskId).join(", ")}`,
+    );
+  }
+  if (res.approvedProposals && res.approvedProposals.length > 0) {
+    parts.push(
+      `approved ${res.approvedProposals.length} proposal${res.approvedProposals.length === 1 ? "" : "s"}`,
+    );
+  }
+  if (res.rejectedProposalIds && res.rejectedProposalIds.length > 0) {
+    parts.push(
+      `rejected ${res.rejectedProposalIds.length} proposal${res.rejectedProposalIds.length === 1 ? "" : "s"}`,
+    );
+  }
+  if (res.contractVersion !== undefined) {
+    parts.push(`contract v${res.contractVersion}`);
+  }
+  if (res.resumed) {
+    parts.push("resumed");
+  }
+  const detail = parts.join(" · ");
+  return {
+    title: "Plan updated",
+    ...(detail ? { detail } : {}),
+  };
+}
+
+const TaskComplexitySchema = Type.Union([
+  Type.Literal("low"),
+  Type.Literal("medium"),
+  Type.Literal("high"),
+]);
+
+const TaskRiskSchema = Type.Union([
+  Type.Literal("low"),
+  Type.Literal("medium"),
+  Type.Literal("high"),
+]);
+
+const DispatchTaskSchema = Type.Object({
+  id: Type.String({
+    minLength: 1,
+    description:
+      'Short semantic slug matching /^[a-z0-9][a-z0-9_-]*$/ (e.g. "auth-types", "sqlite-adapter").',
+  }),
+  title: Type.String({ minLength: 1 }),
+  phase: Type.Optional(
+    Type.String({
+      description: 'Optional phase label for grouping (e.g. "Phase 1: Core").',
+    }),
+  ),
+  description: Type.String({
+    minLength: 1,
+    description: "Complete worker implementation instructions.",
+  }),
+  ownedPaths: Type.Array(Type.String({ minLength: 1 }), {
+    minItems: 1,
+    description:
+      "Disjoint canonical repo-root-relative POSIX paths/globs this worker may modify.",
+  }),
+  dependsOn: Type.Optional(
+    Type.Array(Type.String({ minLength: 1 }), {
+      description: "Task IDs that must integrate before this task starts.",
+    }),
+  ),
+  acceptanceCriteria: Type.Array(Type.String({ minLength: 1 }), {
+    minItems: 1,
+    description: "Concrete, observable acceptance criteria for this task.",
+  }),
+  complexity: Type.Optional(TaskComplexitySchema),
+  risk: Type.Optional(TaskRiskSchema),
+  skipPerMergeVerify: Type.Optional(
+    Type.Boolean({
+      description:
+        "Allowed ONLY on intermediate breaking-refactor tasks that have at least one downstream dependent.",
+    }),
+  ),
+});
+
 export function registerTroopOrchestratorHooksAndTools(
   pi: ExtensionAPI,
   host: TroopOrchestratorHost,
 ): void {
-  // 1. Dynamic system prompt context injection (zero overhead when idle)
-  //    + defense-in-depth tool_call guardrail while Troop session is locked
+  // 1. Dynamic system prompt context injection (zero overhead when idle, zero tool locking)
   if (typeof pi.on === "function") {
-    pi.on("before_agent_start", (event) => {
+    pi.on("before_agent_start", (event, ctx) => {
+      const rawEv = event as {
+        messageType?: string;
+        message?: { customType?: string };
+      };
+      if (rawEv.messageType === "user") {
+        host.recordTurnOrigin("user", ctx);
+      } else if (
+        rawEv.messageType === "custom" &&
+        (rawEv.message?.customType === undefined ||
+          rawEv.message.customType === TROOP_WAKEUP_MESSAGE_TYPE)
+      ) {
+        host.recordTurnOrigin("custom", ctx);
+      }
+
       const block = buildTroopOrchestratorContext(
         host.getActiveOrWarmSnapshot(),
         host.getLandingState(),
-        { locked: host.isTroopSessionLocked() },
       );
       if (!block) return undefined;
       return {
@@ -552,21 +706,21 @@ export function registerTroopOrchestratorHooksAndTools(
       };
     });
 
-    pi.on("tool_call", (event) => {
-      if (!host.isTroopSessionLocked()) {
-        return undefined;
+    // Track turn origin for queued followUp/steer messages delivered mid-stream
+    // (where before_agent_start does not re-fire).
+    pi.on("message_start", (event, ctx) => {
+      const msg = (event as {
+        message?: { role?: string; customType?: string };
+      }).message;
+      if (!msg) return;
+      if (msg.role === "user") {
+        host.recordTurnOrigin("user", ctx);
+      } else if (
+        msg.role === "custom" &&
+        msg.customType === TROOP_WAKEUP_MESSAGE_TYPE
+      ) {
+        host.recordTurnOrigin("custom", ctx);
       }
-      if (!isTroopBlockedTool(event.toolName)) {
-        return undefined;
-      }
-      return {
-        block: true,
-        reason: buildBlockedToolReason(
-          event.toolName,
-          host.getActiveOrWarmSnapshot(),
-          host.getLandingState(),
-        ),
-      };
     });
   }
 
@@ -574,39 +728,755 @@ export function registerTroopOrchestratorHooksAndTools(
     return;
   }
 
-  // 2. troop_inspect (read-only)
+  // 2. troop_scout (sync, read-only, parallelizable codebase research)
   pi.registerTool({
-    name: "troop_inspect",
-    label: "Troop Inspect",
+    name: "troop_scout",
+    label: "Troop Scout",
     description:
-      "Read-only live view into the active or latest pi-troop swarm run (status, task details, diff, audit logs, or frozen contracts.md).",
+      "Run 1..N parallel read-only troop-scout research subagents (read/grep/find/ls only) to investigate a repository without bloating main-window context, returning structured findings plus a [TROOP REPO CONTEXT] footer (profile/planBeforeDispatch, verify commands, dirty-tree check, repo memory). For small/coupled edits, edit directly with normal Pi tools instead of starting a wave.",
     promptSnippet:
-      "Inspect live or recent pi-troop swarm status, task details, diffs, audit logs, or contracts.",
+      "Run parallel read-only codebase research before designing contracts/tasks for troop_dispatch (edit directly for small/coupled changes).",
     annotations: {
       readOnlyHint: true,
     },
     parameters: Type.Object({
-      action: Type.Enum(["status", "task", "diff", "logs", "contracts"], {
-        description: "What to inspect in the Troop run.",
+      queries: Type.Array(
+        Type.Object({
+          id: Type.Optional(
+            Type.String({
+              description: 'Optional short label (e.g. "storage", "api-callers").',
+            }),
+          ),
+          topic: Type.String({
+            minLength: 1,
+            description: "Short title of the research area.",
+          }),
+          question: Type.String({
+            minLength: 1,
+            description: "Specific architectural/codebase questions to answer.",
+          }),
+          focusPaths: Type.Optional(
+            Type.Array(Type.String({ minLength: 1 }), {
+              description: "Optional repo-relative paths/globs to inspect first.",
+            }),
+          ),
+        }),
+        {
+          minItems: 1,
+          description:
+            "One or more independent research queries executed concurrently up to maxConcurrency.",
+        },
+      ),
+      includeRepoContext: Type.Optional(
+        Type.Boolean({
+          description:
+            "Default true: attach [TROOP REPO CONTEXT] footer with profile, verify commands, dirty-tree status, and repo memory.",
+        }),
+      ),
+    }),
+    async execute(_toolCallId, params, signal, onUpdate, ctx) {
+      const repoRoot = host.resolveRepoRoot(ctx.cwd);
+      if (!repoRoot) {
+        throw new Error(
+          "troop_scout requires a Git repository (could not resolve repo root from cwd).",
+        );
+      }
+      const { runner, rolesError } = host.ensureRunner(ctx);
+      if (!runner) {
+        throw new Error(
+          rolesError ??
+            "troop_scout cannot run: pi-subagents runtime roles are unavailable.",
+        );
+      }
+
+      const activeSnap = host.getActiveOrWarmSnapshot();
+      const isWaveActive =
+        activeSnap !== null && isTroopActiveStatus(activeSnap.run.status);
+      const activeRunId = isWaveActive ? activeSnap.run.id : undefined;
+      const activeGoal = isWaveActive ? activeSnap.run.goal : undefined;
+      const currentRunCostUsd = isWaveActive
+        ? activeSnap.run.budget.estimatedCostUsd
+        : (host.getPreDispatchScoutCostUsd?.() ?? 0);
+      const activeMaxBudgetUsd = isWaveActive
+        ? activeSnap.run.config.maxBudgetUsd
+        : undefined;
+
+      const res = await executeTroopScout(
+        {
+          queries: params.queries,
+          includeRepoContext: params.includeRepoContext,
+        },
+        {
+          repoRoot,
+          cwd: ctx.cwd,
+          runner,
+          activeRunId,
+          activeGoal,
+          hasUI: ctx.hasUI,
+          currentRunCostUsd,
+          ...(activeMaxBudgetUsd !== undefined
+            ? { maxBudgetUsd: activeMaxBudgetUsd }
+            : {}),
+          userConfigOpts: host.getUserConfigOpts(),
+          signal,
+          onUpdate: onUpdate
+            ? (update) => {
+                onUpdate(update);
+              }
+            : undefined,
+        },
+      );
+
+      host.recordScoutUsage(res.usageDelta);
+
+      return textResult(res.text, {
+        ok: res.ok,
+        aborted: res.aborted,
+        ownerRunId: res.ownerRunId,
+        succeeded: res.results.filter((r) => r.ok).length,
+        total: res.results.length,
+        usageDelta: res.usageDelta,
+        results: res.results.map((r) => ({
+          id: r.id,
+          topic: r.topic,
+          ok: r.ok,
+          ...(r.skippedReason ? { skippedReason: r.skippedReason } : {}),
+          ...(r.error ? { error: r.error } : {}),
+        })),
+      });
+    },
+  });
+
+  // 3. troop_dispatch (validate plan + launch wave; async in UI, auto-wait in headless)
+  pi.registerTool({
+    name: "troop_dispatch",
+    label: "Troop Dispatch",
+    description:
+      "Validate a main-window-authored wave plan (frozen contracts.md + acyclic task DAG with disjoint ownedPaths), initialize isolated Git worktrees + SQLite state, and launch parallel troop-worker execution with deterministic merge verification and fresh-context adversarial review. Edit directly for small/coupled 1–2 file changes; use troop_dispatch for multi-file parallelizable work.",
+    promptSnippet:
+      "Validate and launch a parallel pi-troop wave with frozen contracts and disjoint ownedPaths (async in UI; auto-waits in headless).",
+    parameters: Type.Object({
+      goal: Type.String({
+        minLength: 1,
+        description: "Overall wave goal.",
       }),
+      contracts: Type.String({
+        minLength: 1,
+        description:
+          "Full markdown content for contracts.md (v1): shared types, signatures, invariants, file ownership boundaries.",
+      }),
+      tasks: Type.Array(DispatchTaskSchema, {
+        minItems: 1,
+        description:
+          "Acyclic DAG of tasks with disjoint ownedPaths across concurrent tasks.",
+      }),
+      baseRef: Type.Optional(
+        Type.String({
+          description:
+            "Optional git base ref (e.g. unapplied review branch for Wave 2 stacking).",
+        }),
+      ),
+      autoApply: Type.Optional(
+        Type.Boolean({
+          description: "Optional per-wave auto-apply override.",
+        }),
+      ),
+      maxBudgetUsd: Type.Optional(
+        Type.Number({
+          exclusiveMinimum: 0,
+          description:
+            "Optional USD budget cap (can set a cap when unset or tighten an existing configured cap; cannot raise an existing cap).",
+        }),
+      ),
+      wait: Type.Optional(
+        Type.Boolean({
+          description:
+            "Wait until the wave settles (completed, failed, or paused checkpoint). Defaults to false in interactive UI and true in headless mode.",
+        }),
+      ),
+    }),
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      // Defense-in-depth security invariant: reject forbidden fields even if injected dynamically.
+      const rawParams = params as unknown as Record<string, unknown>;
+      for (const forbidden of [
+        "profile",
+        "verifyCommands",
+        "skipVerifier",
+        "trustProjectCommands",
+      ]) {
+        if (forbidden in rawParams && rawParams[forbidden] !== undefined) {
+          throw new Error(
+            `Forbidden parameter "${forbidden}" is not allowed on troop_dispatch.`,
+          );
+        }
+      }
+
+      const repoRoot = host.resolveRepoRoot(ctx.cwd);
+      if (!repoRoot) {
+        throw new Error(
+          "troop_dispatch requires a Git repository (could not resolve repo root from cwd).",
+        );
+      }
+
+      const trimmedGoal = params.goal.trim();
+      if (!trimmedGoal) {
+        throw new Error("troop_dispatch requires a non-empty goal.");
+      }
+      if (!params.contracts.trim()) {
+        throw new Error("troop_dispatch requires non-empty contracts markdown.");
+      }
+      if (!Array.isArray(params.tasks) || params.tasks.length === 0) {
+        throw new Error("troop_dispatch requires at least one task.");
+      }
+
+      const userConfigOpts = host.getUserConfigOpts();
+      const env = userConfigOpts?.env ?? process.env;
+
+      // Frozen dry-run evaluation hook (bench/scout-eval.ts):
+      // run full pre-flight validation and write .pi/troop/dry-run-plan.json without git/worker side effects.
+      if (env.PI_TROOP_DRY_RUN_DISPATCH === "1") {
+        const normalizedTasks = params.tasks.map((t, i) =>
+          validatePlanTaskInput(t, `tasks[${i}]`),
+        );
+        const effective = loadEffectiveConfig(repoRoot, userConfigOpts, {
+          trustProjectCommands: env.PI_TROOP_TRUST_PROJECT_COMMANDS === "1",
+        });
+        const pathOpts = {
+          caseInsensitive:
+            process.platform === "darwin" || process.platform === "win32",
+        };
+        const dagCheck = validateDag(
+          normalizedTasks,
+          effective.config.protectedPaths,
+          pathOpts,
+        );
+        if (!dagCheck.valid) {
+          throw new Error(`Invalid plan DAG: ${dagCheck.errors.join("; ")}`);
+        }
+        const conflicts = findConcurrentOwnedPathConflicts(
+          normalizedTasks,
+          pathOpts,
+        );
+        if (conflicts.length > 0) {
+          throw new Error(formatConcurrentConflictsError(conflicts));
+        }
+        validateIntermediateSkipPerMergeVerify(
+          normalizedTasks,
+          normalizedTasks,
+        );
+
+        const planPath = path.join(
+          repoRoot,
+          ".pi",
+          "troop",
+          "dry-run-plan.json",
+        );
+        const dryRunPayload = {
+          goal: trimmedGoal,
+          contractsMarkdown: params.contracts,
+          tasks: normalizedTasks,
+          swarmRecommendation: {
+            recommended: true,
+            rationale: "Main-window orchestrator dispatched swarm wave.",
+          },
+        };
+        writeFileAtomic(planPath, `${JSON.stringify(dryRunPayload, null, 2)}\n`);
+
+        return textResult(
+          `Dry-run plan validated and written to ${planPath} (${normalizedTasks.length} task${normalizedTasks.length === 1 ? "" : "s"}).`,
+          {
+            ok: true,
+            dryRun: true,
+            planPath,
+            taskCount: normalizedTasks.length,
+          },
+        );
+      }
+
+      const {
+        overrides: mergedConfig,
+        projectCommandsDeclined,
+      } = await resolveRunEffectiveOverridesWithTrust(
+        ctx,
+        repoRoot,
+        {},
+        userConfigOpts,
+      );
+
+      // Tighten-only maxBudgetUsd invariant.
+      if (params.maxBudgetUsd !== undefined) {
+        if (
+          !Number.isFinite(params.maxBudgetUsd) ||
+          params.maxBudgetUsd <= 0
+        ) {
+          throw new Error("maxBudgetUsd must be a positive number.");
+        }
+        if (
+          mergedConfig.maxBudgetUsd !== undefined &&
+          params.maxBudgetUsd > mergedConfig.maxBudgetUsd
+        ) {
+          throw new Error(
+            `Cannot raise configured maxBudgetUsd (${formatUsd(mergedConfig.maxBudgetUsd)}) to ${formatUsd(params.maxBudgetUsd)} via troop_dispatch; maxBudgetUsd can only set a cap when unset or tighten an existing cap.`,
+          );
+        }
+        mergedConfig.maxBudgetUsd = params.maxBudgetUsd;
+      }
+
+      if (params.autoApply !== undefined) {
+        mergedConfig.autoApply = params.autoApply;
+      }
+
+      // Fallback to auto-detected finalVerifyCommands when unset (not explicitly []) and project commands were not declined.
+      if (
+        mergedConfig.finalVerifyCommands === undefined &&
+        !projectCommandsDeclined
+      ) {
+        const detected = detectSuggestedFinalVerifyCommands(repoRoot);
+        if (detected.length > 0) {
+          mergedConfig.finalVerifyCommands = detected;
+        }
+      }
+
+      const shouldWait = params.wait ?? !ctx.hasUI;
+
+      const ctrl = await host.dispatchFromPlan(
+        ctx,
+        {
+          goal: trimmedGoal,
+          contractsMarkdown: params.contracts,
+          tasks: params.tasks,
+        },
+        {
+          config: mergedConfig,
+          baseRef: params.baseRef?.trim() || undefined,
+          autoApplyOverride: mergedConfig.autoApply,
+          wait: shouldWait,
+        },
+      );
+
+      const startedSnap = ctrl.getSnapshot();
+      const phases = collectPhases(startedSnap.tasks);
+
+      if (!shouldWait) {
+        const phaseNote =
+          phases.length > 0 ? ` | phases: ${phases.join(", ")}` : "";
+        const statusLabel =
+          startedSnap.run.status === "paused" && startedSnap.run.pauseReason
+            ? `${startedSnap.run.status} (${startedSnap.run.pauseReason})`
+            : startedSnap.run.status;
+        return textResult(
+          `Dispatched wave ${startedSnap.run.id} (${startedSnap.tasks.length} task${startedSnap.tasks.length === 1 ? "" : "s"}, status: ${statusLabel}, branch: ${startedSnap.run.integrationBranch}${phaseNote}). Progress will stream as scrollback milestones; you will be woken on completion or if triage/decision is needed.`,
+          {
+            ok: true,
+            runId: startedSnap.run.id,
+            status: startedSnap.run.status,
+            ...(startedSnap.run.pauseReason
+              ? { pauseReason: startedSnap.run.pauseReason }
+              : {}),
+            integrationBranch: startedSnap.run.integrationBranch,
+            taskCount: startedSnap.tasks.length,
+            phases,
+          },
+        );
+      }
+
+      const settled = await awaitSettledAndFormat(host, ctx, ctrl, signal, {
+        autoApplyOverride: mergedConfig.autoApply,
+      });
+      return textResult(settled.text, {
+        ok: true,
+        detached: settled.detached,
+        runId: settled.snapshot.run.id,
+        status: settled.snapshot.run.status,
+        ...(settled.snapshot.run.pauseReason
+          ? { pauseReason: settled.snapshot.run.pauseReason }
+          : {}),
+        ...(settled.landing ? { landing: settled.landing } : {}),
+        ...(settled.summary ? { summary: settled.summary } : {}),
+        ...(settled.snapshot.triageContext
+          ? { triageContext: settled.snapshot.triageContext }
+          : {}),
+        integrationBranch: settled.snapshot.run.integrationBranch,
+        taskCount: settled.snapshot.tasks.length,
+        phases,
+      });
+    },
+  });
+
+  // 4. troop_update (sync atomic live-DAG, contract & worker mutation)
+  pi.registerTool({
+    name: "troop_update",
+    label: "Troop Update",
+    description:
+      "Atomically mutate an active or paused wave inside a single locked SQLite transaction: amend contracts.md, add new multi-task flows (with intra-batch dependsOn and beforeTaskIds), update pending/queued/blocked/failed tasks, steer running workers, retry failed tasks (with optional hint or expanded non-protected ownedPaths), skip tasks, approve/reject worker proposals, and resume.",
+    promptSnippet:
+      "Atomically evolve the active/paused wave DAG, amend contracts, steer/retry/skip tasks, or approve/reject proposals.",
+    parameters: Type.Object({
+      amendContracts: Type.Optional(
+        Type.Object({
+          contracts: Type.String({
+            minLength: 1,
+            description: "Full updated contracts.md markdown.",
+          }),
+          summary: Type.String({
+            minLength: 1,
+            description: "1-line summary of what changed.",
+          }),
+          allowBreaking: Type.Optional(
+            Type.Boolean({
+              description:
+                "Required only when removed/modified diff lines exist while >=1 task is already integrated (confirm with user first).",
+            }),
+          ),
+          whitelistedTaskIds: Type.Optional(
+            Type.Array(Type.String({ minLength: 1 }), {
+              description:
+                "In-flight tasks exempt from stale reset during a breaking contract amendment.",
+            }),
+          ),
+        }),
+      ),
+      addTasks: Type.Optional(
+        Type.Array(
+          Type.Object({
+            id: Type.String({ minLength: 1 }),
+            title: Type.String({ minLength: 1 }),
+            phase: Type.Optional(Type.String()),
+            description: Type.String({ minLength: 1 }),
+            ownedPaths: Type.Array(Type.String({ minLength: 1 }), {
+              minItems: 1,
+            }),
+            dependsOn: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+            beforeTaskIds: Type.Optional(
+              Type.Array(Type.String({ minLength: 1 }), {
+                description:
+                  "Existing pending/queued/blocked tasks that should depend on this new task.",
+              }),
+            ),
+            acceptanceCriteria: Type.Array(Type.String({ minLength: 1 }), {
+              minItems: 1,
+            }),
+            complexity: Type.Optional(TaskComplexitySchema),
+            risk: Type.Optional(TaskRiskSchema),
+            skipPerMergeVerify: Type.Optional(Type.Boolean()),
+          }),
+        ),
+      ),
+      updateTasks: Type.Optional(
+        Type.Array(
+          Type.Object({
+            taskId: Type.String({
+              minLength: 1,
+              description:
+                "Target task ID, unique prefix, or unique title keyword (must be pending, unleased ready, blocked, or failed).",
+            }),
+            title: Type.Optional(Type.String({ minLength: 1 })),
+            phase: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+            description: Type.Optional(Type.String({ minLength: 1 })),
+            appendDescription: Type.Optional(Type.String({ minLength: 1 })),
+            ownedPaths: Type.Optional(
+              Type.Array(Type.String({ minLength: 1 }), { minItems: 1 }),
+            ),
+            dependsOn: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+            addDependsOn: Type.Optional(
+              Type.Array(Type.String({ minLength: 1 })),
+            ),
+            acceptanceCriteria: Type.Optional(
+              Type.Array(Type.String({ minLength: 1 }), { minItems: 1 }),
+            ),
+            appendAcceptanceCriteria: Type.Optional(
+              Type.Array(Type.String({ minLength: 1 }), { minItems: 1 }),
+            ),
+            complexity: Type.Optional(TaskComplexitySchema),
+            risk: Type.Optional(TaskRiskSchema),
+          }),
+        ),
+      ),
+      steerTasks: Type.Optional(
+        Type.Array(
+          Type.Object({
+            taskId: Type.String({
+              minLength: 1,
+              description:
+                "Target task ID, unique prefix, or unique title keyword.",
+            }),
+            message: Type.String({
+              minLength: 1,
+              description: "Plain-English steering instruction.",
+            }),
+          }),
+        ),
+      ),
+      retryTasks: Type.Optional(
+        Type.Array(
+          Type.Object({
+            taskId: Type.String({
+              minLength: 1,
+              description:
+                "Target task ID, unique prefix, or unique title keyword.",
+            }),
+            hint: Type.Optional(Type.String({ minLength: 1 })),
+            ownedPaths: Type.Optional(
+              Type.Array(Type.String({ minLength: 1 }), { minItems: 1 }),
+            ),
+          }),
+        ),
+      ),
+      skipTaskIds: Type.Optional(
+        Type.Array(
+          Type.Object({
+            taskId: Type.String({
+              minLength: 1,
+              description:
+                "Target task ID, unique prefix, or unique title keyword.",
+            }),
+            unblockDependents: Type.Optional(Type.Boolean()),
+          }),
+        ),
+      ),
+      approveProposals: Type.Optional(
+        Type.Array(
+          Type.Object({
+            proposalId: Type.String({ minLength: 1 }),
+            dependsOn: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+            blocks: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+            ownedPaths: Type.Optional(
+              Type.Array(Type.String({ minLength: 1 }), { minItems: 1 }),
+            ),
+          }),
+        ),
+      ),
+      rejectProposals: Type.Optional(
+        Type.Array(
+          Type.Object({
+            proposalId: Type.String({ minLength: 1 }),
+            reason: Type.Optional(Type.String()),
+          }),
+        ),
+      ),
+      resume: Type.Optional(
+        Type.Boolean({
+          description:
+            "Resume the wave if paused. Defaults to true when paused on a triageable failure/blocker.",
+        }),
+      ),
+      wait: Type.Optional(
+        Type.Boolean({
+          description:
+            "Wait until the wave settles after mutating/resuming. Defaults to false in interactive UI and true in headless mode when execution resumes.",
+        }),
+      ),
+    }),
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      const ctrl = await host.getController(ctx, { allowTerminal: false });
+      if (!ctrl) {
+        return textResult("No active or paused pi-troop wave to update.", {
+          ok: false,
+        });
+      }
+      if (typeof ctrl.mutateDag !== "function") {
+        throw new Error(
+          "This controller instance does not support atomic mutateDag updates.",
+        );
+      }
+
+      const beforeSnap = ctrl.getSnapshot();
+      const tasks = beforeSnap.tasks;
+
+      // Resolve flexible task references (exact ID, unique prefix, or unique title keyword) cleanly up front.
+      const addedTaskIds = new Set(
+        (params.addTasks ?? [])
+          .map((t) => (typeof t.id === "string" ? t.id.trim() : ""))
+          .filter((id) => id.length > 0),
+      );
+      const resolvedUpdateTasks = params.updateTasks?.map((u) => ({
+        ...u,
+        taskId: resolveTaskIdOrThrow(tasks, u.taskId),
+      }));
+      const resolvedSteerTasks = params.steerTasks?.map((s) => {
+        const trimmedRef = s.taskId.trim();
+        if (addedTaskIds.has(trimmedRef)) {
+          return { ...s, taskId: trimmedRef };
+        }
+        return {
+          ...s,
+          taskId: resolveTaskIdOrThrow(tasks, s.taskId),
+        };
+      });
+      const resolvedRetryTasks = params.retryTasks?.map((r) => ({
+        ...r,
+        taskId: resolveTaskIdOrThrow(tasks, r.taskId),
+      }));
+      const resolvedSkipTaskIds = params.skipTaskIds?.map((s) => ({
+        ...s,
+        taskId: resolveTaskIdOrThrow(tasks, s.taskId),
+      }));
+
+      const isTriageablePause =
+        beforeSnap.run.status === "paused" &&
+        beforeSnap.run.pauseReason !== undefined &&
+        TRIAGEABLE_PAUSE_REASONS.has(beforeSnap.run.pauseReason);
+      const effectiveResume =
+        params.resume !== undefined ? params.resume : isTriageablePause;
+
+      const mutationInput: MutateDagInput = {
+        ...(params.amendContracts !== undefined
+          ? { amendContracts: params.amendContracts }
+          : {}),
+        ...(params.addTasks !== undefined ? { addTasks: params.addTasks } : {}),
+        ...(resolvedUpdateTasks !== undefined
+          ? { updateTasks: resolvedUpdateTasks }
+          : {}),
+        ...(resolvedSteerTasks !== undefined
+          ? { steerTasks: resolvedSteerTasks }
+          : {}),
+        ...(resolvedRetryTasks !== undefined
+          ? { retryTasks: resolvedRetryTasks }
+          : {}),
+        ...(resolvedSkipTaskIds !== undefined
+          ? { skipTaskIds: resolvedSkipTaskIds }
+          : {}),
+        ...(params.approveProposals !== undefined
+          ? { approveProposals: params.approveProposals }
+          : {}),
+        ...(params.rejectProposals !== undefined
+          ? { rejectProposals: params.rejectProposals }
+          : {}),
+        resume: effectiveResume,
+        isAutonomousTurn: host.isAutonomousTurn(ctx),
+      };
+
+      const preSuppressWait = params.wait ?? (!ctx.hasUI && effectiveResume);
+      const releaseWakeup = preSuppressWait
+        ? host.suppressWakeupForRunId(beforeSnap.run.id)
+        : null;
+
+      try {
+        const res = await ctrl.mutateDag(mutationInput);
+
+        if (!res.ok) {
+          if (res.requiresConfirmation) {
+            const affected =
+              res.affectedIntegratedTasks &&
+              res.affectedIntegratedTasks.length > 0
+                ? res.affectedIntegratedTasks.join(", ")
+                : "(none)";
+            const diffBlock = res.contractsUnifiedDiff
+              ? `\n\nContracts diff:\n\`\`\`diff\n${res.contractsUnifiedDiff.slice(0, 4000)}\n\`\`\``
+              : "";
+            return textResult(
+              `Breaking contract amendment requires user confirmation (already-integrated tasks: ${affected}). Confirm with the user, then re-call troop_update with allowBreaking: true and any reconciliation addTasks.${diffBlock}`,
+              {
+                ...res,
+              },
+            );
+          }
+          if (res.humanDecisionRequired) {
+            return textResult(
+              `Autonomous update halted (humanDecisionRequired: true): ${res.reason ?? "Human decision required."} Present the root cause and options to the user and wait for their reply.`,
+              {
+                ...res,
+              },
+            );
+          }
+          return textResult(
+            `Update rejected: ${res.reason ?? "unknown reason"}`,
+            { ...res },
+          );
+        }
+
+        const afterSnap = ctrl.getSnapshot();
+        if (res.resumed || afterSnap.run.status !== "paused") {
+          host.clearHandledPauseKey();
+        }
+
+        const milestone = summarizeMutationForMilestone(res);
+        const integrated = afterSnap.tasks.filter(
+          (t) => t.status === "integrated",
+        ).length;
+        host.emitPlanUpdatedMilestone(
+          afterSnap.run.id,
+          milestone.title,
+          milestone.detail,
+          { integrated, total: afterSnap.tasks.length },
+        );
+        host.syncAndRefresh(ctx, afterSnap);
+
+        const shouldWait =
+          params.wait ?? (!ctx.hasUI && Boolean(res.resumed));
+
+        if (shouldWait) {
+          const settled = await awaitSettledAndFormat(host, ctx, ctrl, signal);
+          const prefix = milestone.detail
+            ? `Updated wave ${afterSnap.run.id} (${milestone.detail}).\n\n`
+            : `Updated wave ${afterSnap.run.id}.\n\n`;
+          return textResult(`${prefix}${settled.text}`, {
+            ...res,
+            runId: settled.snapshot.run.id,
+            detached: settled.detached,
+            status: settled.snapshot.run.status,
+            ...(settled.snapshot.run.pauseReason
+              ? { pauseReason: settled.snapshot.run.pauseReason }
+              : {}),
+            ...(settled.landing ? { landing: settled.landing } : {}),
+            ...(settled.summary ? { summary: settled.summary } : {}),
+            ...(settled.snapshot.triageContext
+              ? { triageContext: settled.snapshot.triageContext }
+              : {}),
+          });
+        }
+
+        const summaryLine = milestone.detail
+          ? `Updated wave ${afterSnap.run.id} (${milestone.detail}). Run status: ${afterSnap.run.status}.`
+          : `Updated wave ${afterSnap.run.id}. Run status: ${afterSnap.run.status}.`;
+        return textResult(summaryLine, {
+          ...res,
+          runId: afterSnap.run.id,
+          status: afterSnap.run.status,
+        });
+      } finally {
+        releaseWakeup?.();
+      }
+    },
+  });
+
+  // 5. troop_inspect (sync, read-only — includes blackboard)
+  pi.registerTool({
+    name: "troop_inspect",
+    label: "Troop Inspect",
+    description:
+      "Read-only live view into the active or latest pi-troop wave (status, task details, diff, audit logs, frozen contracts.md, or worker blackboard entries).",
+    promptSnippet:
+      "Inspect live or recent pi-troop wave status, task details, diffs, audit logs, contracts, or blackboard.",
+    annotations: {
+      readOnlyHint: true,
+    },
+    parameters: Type.Object({
+      action: Type.Enum(
+        ["status", "task", "diff", "logs", "contracts", "blackboard"],
+        {
+          description: "What to inspect in the Troop wave.",
+        },
+      ),
       taskId: Type.Optional(
         Type.String({
           description:
-            "Task ID, unique prefix, or unique title keyword (required for action='task', optional for action='diff').",
+            "Task ID, unique prefix, or unique title keyword (required for action='task', optional for action='diff' or action='blackboard').",
         }),
       ),
       limit: Type.Optional(
         Type.Integer({
           minimum: 1,
           maximum: 200,
-          description: "Max audit log events for action='logs' (default 20).",
+          description:
+            "Max entries for action='logs' or action='blackboard' (default 20, max 200).",
         }),
       ),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const ctrl = await host.getController(ctx, { allowTerminal: true });
       if (!ctrl) {
-        return textResult("No active or recent pi-troop run found.", {
+        return textResult("No active or recent pi-troop wave found.", {
           ok: false,
           action: params.action,
         });
@@ -673,7 +1543,8 @@ export function registerTroopOrchestratorHooksAndTools(
           );
         }
         case "contracts": {
-          const body = snap.contractsMarkdown?.trim() || "(no contracts frozen yet)";
+          const body =
+            snap.contractsMarkdown?.trim() || "(no contracts frozen yet)";
           return textResult(
             `Contract v${snap.run.contractVersion} (run ${snap.run.id}):\n\n${body}`,
             {
@@ -683,175 +1554,64 @@ export function registerTroopOrchestratorHooksAndTools(
             },
           );
         }
+        case "blackboard": {
+          const limit = Math.min(Math.max(1, params.limit ?? 20), 200);
+          const rawTaskRef = params.taskId?.trim();
+          const resolvedTaskId = rawTaskRef
+            ? resolveTaskIdOrThrow(snap.tasks, rawTaskRef)
+            : undefined;
+          const entries =
+            typeof ctrl.getBlackboard === "function"
+              ? ctrl.getBlackboard({
+                  ...(resolvedTaskId ? { taskId: resolvedTaskId } : {}),
+                  limit,
+                })
+              : (snap.recentBlackboard ?? [])
+                  .filter(
+                    (e) => !resolvedTaskId || e.taskId === resolvedTaskId,
+                  )
+                  .slice(-limit);
+          return textResult(
+            formatBlackboardEntries(entries, {
+              runId: snap.run.id,
+              taskId: resolvedTaskId,
+            }),
+            {
+              ok: true,
+              action: "blackboard",
+              count: entries.length,
+              ...(resolvedTaskId ? { taskId: resolvedTaskId } : {}),
+              entries,
+            },
+          );
+        }
       }
     },
   });
 
-  // 3. troop_steer
-  pi.registerTool({
-    name: "troop_steer",
-    label: "Troop Steer",
-    description:
-      "Steer a running/queued worker task in plain English, retry a failed task with a user hint (auto-resuming if paused on task_failed), or launch a follow-up swarm run after completion.",
-    promptSnippet:
-      "Steer or retry pi-troop tasks in plain English, or start a follow-up swarm wave.",
-    parameters: Type.Object({
-      action: Type.Enum(["steer_task", "retry_task", "followup"], {
-        description:
-          "steer_task: steer an active/queued task; retry_task: retry a failed task with a hint; followup: launch a new follow-up swarm run.",
-      }),
-      taskId: Type.Optional(
-        Type.String({
-          description:
-            "Target task ID, unique prefix, or unique title keyword (required for steer_task and retry_task).",
-        }),
-      ),
-      message: Type.String({
-        minLength: 1,
-        description:
-          "Plain-English steering instruction, retry hint, or follow-up swarm goal.",
-      }),
-    }),
-    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const msg = params.message.trim();
-      if (!msg) {
-        throw new Error("troop_steer requires a non-empty message.");
-      }
-
-      if (params.action === "followup") {
-        const started = await host.startFollowupRun(ctx, msg);
-        const stackNote = started.stackedOnBranch
-          ? ` Stacked on top of unapplied branch \`${started.stackedOnBranch}\` so prior wave commits are preserved.`
-          : "";
-        return textResult(
-          `Started follow-up swarm run ${started.runId} (${started.taskCount} tasks, status: ${started.status}).${stackNote} Mid-run milestones will stream into chat and changes will auto-apply on completion.`,
-          {
-            ok: true,
-            action: "followup",
-            ...started,
-          },
-        );
-      }
-
-      const rawTaskRef = params.taskId?.trim();
-      if (!rawTaskRef) {
-        throw new Error(
-          `troop_steer(action="${params.action}") requires a non-empty taskId.`,
-        );
-      }
-
-      const ctrl = await host.getController(ctx, { allowTerminal: false });
-      if (!ctrl) {
-        return textResult("No active pi-troop run to steer.", {
-          ok: false,
-          action: params.action,
-        });
-      }
-
-      const taskId = resolveTaskIdOrThrow(ctrl.getSnapshot().tasks, rawTaskRef);
-
-      if (params.action === "steer_task") {
-        const steerRes = (await ctrl.steerTask(
-          taskId,
-          msg,
-        )) as SteerTaskResultLike | void;
-        host.syncAndRefresh(ctx, ctrl.getSnapshot());
-        const mode = steerRes?.mode ?? "live";
-        const modeLabel =
-          mode === "retry_with_note"
-            ? "scheduled worker retry with steering note (delegation fallback)"
-            : mode === "queued_note"
-              ? "queued steering note for next attempt"
-              : "sent live steering message";
-        return textResult(`Task ${taskId}: ${modeLabel}.`, {
-          ok: true,
-          action: "steer_task",
-          taskId,
-          mode,
-          message: msg,
-        });
-      }
-
-      // action === "retry_task"
-      await ctrl.retryTask(taskId, { hint: msg });
-      let autoResumed = false;
-      const afterRetrySnap = ctrl.getSnapshot();
-      if (
-        afterRetrySnap.run.status === "paused" &&
-        afterRetrySnap.run.pauseReason === "task_failed"
-      ) {
-        await ctrl.resume({});
-        autoResumed = true;
-      }
-      const finalSnap = ctrl.getSnapshot();
-      host.syncAndRefresh(ctx, finalSnap);
-      return textResult(
-        `Queued retry for task ${taskId} with hint${autoResumed ? " and auto-resumed the swarm run" : ""}. Run status: ${finalSnap.run.status}.`,
-        {
-          ok: true,
-          action: "retry_task",
-          taskId,
-          autoResumed,
-          runStatus: finalSnap.run.status,
-        },
-      );
-    },
-  });
-
-  // 4. troop_control
+  // 6. troop_control (narrowed strictly to run-level lifecycle switches)
   pi.registerTool({
     name: "troop_control",
     label: "Troop Control",
     description:
-      "Execute Troop lifecycle and governance actions requested by the user: pause, resume (optionally raising maxBudgetUsd), skip_task, approve_proposal, reject_proposal, amend_contract, diagnose, apply, undo, or stop. Never modifies protectedPaths or shell command trust.",
+      "Execute run-level pi-troop lifecycle switches: pause, resume (optionally raising maxBudgetUsd, raising/uncapping maxTotalSpawns, or reloading trusted worktreeSetupCommand after setup_required), apply, undo, or stop.",
     promptSnippet:
-      "Control the active/recent pi-troop run (pause, resume, skip_task, approve/reject proposal, amend_contract, diagnose, apply, undo, stop).",
+      "Control the active/recent pi-troop wave lifecycle (pause, resume, apply, undo, stop).",
     parameters: Type.Object({
-      action: Type.Enum(
-        [
-          "pause",
-          "resume",
-          "skip_task",
-          "approve_proposal",
-          "reject_proposal",
-          "amend_contract",
-          "diagnose",
-          "apply",
-          "undo",
-          "stop",
-        ],
-        {
-          description: "Control action to execute.",
-        },
-      ),
-      taskId: Type.Optional(
-        Type.String({
-          description:
-            "Task ID, unique prefix, or unique title keyword (required for skip_task).",
-        }),
-      ),
-      proposalId: Type.Optional(
-        Type.String({
-          description:
-            "Proposal ID (required for approve_proposal / reject_proposal).",
-        }),
-      ),
-      reason: Type.Optional(
-        Type.String({
-          description:
-            "Optional reason (for reject_proposal) or feedback (for amend_contract).",
-        }),
-      ),
-      allowBreaking: Type.Optional(
-        Type.Boolean({
-          description:
-            "For amend_contract: set true only after user confirms resetting already-integrated tasks.",
-        }),
-      ),
+      action: Type.Enum(["pause", "resume", "apply", "undo", "stop"], {
+        description: "Lifecycle action to execute.",
+      }),
       maxBudgetUsd: Type.Optional(
         Type.Number({
           exclusiveMinimum: 0,
-          description: "Optional new USD budget cap (for resume).",
+          description:
+            "Optional new USD budget cap (for operator-directed resume only; rejected on autonomous turns).",
+        }),
+      ),
+      maxTotalSpawns: Type.Optional(
+        Type.Union([Type.Integer({ minimum: 1 }), Type.Null()], {
+          description:
+            "Optional new spawn ceiling (positive integer, or null to uncap) for operator-directed resume only (rejected on autonomous turns).",
         }),
       ),
       stopActive: Type.Optional(
@@ -859,33 +1619,34 @@ export function registerTroopOrchestratorHooksAndTools(
           description: "Stop active workers immediately when pausing.",
         }),
       ),
-      unblockDependents: Type.Optional(
-        Type.Boolean({
-          description: "Unblock dependent tasks when skipping a task.",
-        }),
-      ),
       force: Type.Optional(
         Type.Boolean({
-          description: "Also clean up worktrees/branches when stopping.",
+          description: "Also clean up worktrees and branches when stopping.",
+        }),
+      ),
+      wait: Type.Optional(
+        Type.Boolean({
+          description:
+            "For resume: wait until the wave settles. Defaults to false in interactive UI and true in headless mode.",
         }),
       ),
     }),
-    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const allowTerminal =
         params.action === "apply" ||
         params.action === "undo" ||
         params.action === "stop";
       const ctrl = await host.getController(ctx, { allowTerminal });
       if (!ctrl) {
-        if (params.action === "stop" && host.isTroopSessionLocked()) {
+        if (params.action === "stop" && host.getActiveOrWarmSnapshot()) {
           host.clearController(ctx);
-          return textResult(
-            "Exited pi-troop session and restored direct editing/shell tools.",
-            { ok: true, action: "stop" },
-          );
+          return textResult("Cleared warm pi-troop wave state.", {
+            ok: true,
+            action: "stop",
+          });
         }
         return textResult(
-          `No pi-troop run available for action "${params.action}".`,
+          `No pi-troop wave available for action "${params.action}".`,
           { ok: false, action: params.action },
         );
       }
@@ -898,14 +1659,59 @@ export function registerTroopOrchestratorHooksAndTools(
           host.syncAndRefresh(ctx, snap);
           return textResult(
             stopActive
-              ? `Paused run ${snap.run.id} (active workers stopped).`
-              : `Pausing run ${snap.run.id} (draining active workers).`,
+              ? `Paused wave ${snap.run.id} (active workers stopped).`
+              : `Pausing wave ${snap.run.id} (draining active workers).`,
             { ok: true, action: "pause", runId: snap.run.id, stopActive },
           );
         }
 
         case "resume": {
-          const resumeOpts: { maxBudgetUsd?: number } = {};
+          const beforeSnap = ctrl.getSnapshot();
+          const isAutonomous = host.isAutonomousTurn(ctx);
+          const pauseReason = beforeSnap.run.pauseReason;
+
+          if (isAutonomous) {
+            if (
+              params.maxBudgetUsd !== undefined ||
+              params.maxTotalSpawns !== undefined
+            ) {
+              return textResult(
+                `Autonomous resume halted (humanDecisionRequired: true): raising or modifying maxBudgetUsd/maxTotalSpawns requires explicit user approval. Present the current budget/spawn state (${formatPauseReasonMessage(pauseReason, beforeSnap)}) to the user and wait for their reply.`,
+                {
+                  ok: false,
+                  humanDecisionRequired: true,
+                  action: "resume",
+                  pauseReason,
+                },
+              );
+            }
+
+            const isHumanCheckpoint =
+              beforeSnap.run.status === "paused" &&
+              ((pauseReason !== undefined &&
+                HUMAN_CHECKPOINT_PAUSE_REASONS.has(pauseReason)) ||
+                beforeSnap.triageContext?.humanDecisionRequired !== false);
+            if (isHumanCheckpoint) {
+              return textResult(
+                `Autonomous resume halted (humanDecisionRequired: true): wave ${beforeSnap.run.id} is paused on a human checkpoint (${pauseReason ?? "paused"}). ${formatPauseReasonMessage(pauseReason, beforeSnap)} — ask the user how to proceed and wait for their reply.`,
+                {
+                  ok: false,
+                  humanDecisionRequired: true,
+                  action: "resume",
+                  pauseReason,
+                },
+              );
+            }
+          }
+
+          const resumeOpts: {
+            maxBudgetUsd?: number;
+            maxTotalSpawns?: number | null;
+            worktreeSetupCommand?: string;
+            isAutonomousTurn?: boolean;
+          } = {
+            isAutonomousTurn: isAutonomous,
+          };
           if (params.maxBudgetUsd !== undefined) {
             if (
               !Number.isFinite(params.maxBudgetUsd) ||
@@ -915,152 +1721,121 @@ export function registerTroopOrchestratorHooksAndTools(
             }
             resumeOpts.maxBudgetUsd = params.maxBudgetUsd;
           }
-          await ctrl.resume(resumeOpts);
-          const snap = ctrl.getSnapshot();
-          host.syncAndRefresh(ctx, snap);
-          return textResult(
-            `Resumed run ${snap.run.id}${resumeOpts.maxBudgetUsd !== undefined ? ` (maxBudgetUsd=${formatUsd(resumeOpts.maxBudgetUsd)})` : ""}.`,
-            {
-              ok: true,
-              action: "resume",
-              runId: snap.run.id,
-              ...(resumeOpts.maxBudgetUsd !== undefined
-                ? { maxBudgetUsd: resumeOpts.maxBudgetUsd }
-                : {}),
-            },
-          );
-        }
-
-        case "skip_task": {
-          const rawTaskRef = params.taskId?.trim();
-          if (!rawTaskRef) {
-            throw new Error(
-              'troop_control(action="skip_task") requires a non-empty taskId.',
-            );
+          if (params.maxTotalSpawns !== undefined) {
+            if (
+              params.maxTotalSpawns !== null &&
+              (!Number.isInteger(params.maxTotalSpawns) ||
+                params.maxTotalSpawns < 1)
+            ) {
+              throw new Error(
+                "maxTotalSpawns must be a positive integer or null.",
+              );
+            }
+            resumeOpts.maxTotalSpawns = params.maxTotalSpawns;
           }
-          const taskId = resolveTaskIdOrThrow(
-            ctrl.getSnapshot().tasks,
-            rawTaskRef,
-          );
-          const unblockDependents = Boolean(params.unblockDependents);
-          await ctrl.skipTask(taskId, { unblockDependents });
-          const snap = ctrl.getSnapshot();
-          host.syncAndRefresh(ctx, snap);
-          return textResult(
-            `Skipped task ${taskId}${unblockDependents ? " (dependents unblocked)" : ""}.`,
-            { ok: true, action: "skip_task", taskId, unblockDependents },
-          );
-        }
 
-        case "approve_proposal": {
-          const proposalId = params.proposalId?.trim();
-          if (!proposalId) {
-            throw new Error(
-              'troop_control(action="approve_proposal") requires a non-empty proposalId.',
-            );
+          // setup_required recovery: reload effective trusted project config and forward newly configured worktreeSetupCommand.
+          if (pauseReason === "setup_required") {
+            const repoRoot = host.resolveRepoRoot(ctx.cwd);
+            if (repoRoot) {
+              const { overrides } = await resolveRunEffectiveOverridesWithTrust(
+                ctx,
+                repoRoot,
+                {},
+                host.getUserConfigOpts(),
+              );
+              const reloadedCmd = overrides.worktreeSetupCommand?.trim();
+              if (reloadedCmd) {
+                resumeOpts.worktreeSetupCommand = reloadedCmd;
+              }
+            }
           }
-          const { proposal, task } = await ctrl.approveProposal(proposalId);
-          host.syncAndRefresh(ctx, ctrl.getSnapshot());
-          return textResult(
-            `Approved proposal ${proposal.id} -> admitted task ${task.id} [${task.status}]: ${task.title}.`,
-            {
-              ok: true,
-              action: "approve_proposal",
-              proposalId: proposal.id,
-              taskId: task.id,
-            },
-          );
-        }
 
-        case "reject_proposal": {
-          const proposalId = params.proposalId?.trim();
-          if (!proposalId) {
-            throw new Error(
-              'troop_control(action="reject_proposal") requires a non-empty proposalId.',
-            );
-          }
-          const rejected = await ctrl.rejectProposal(
-            proposalId,
-            params.reason?.trim() || undefined,
-          );
-          host.syncAndRefresh(ctx, ctrl.getSnapshot());
-          return textResult(
-            `Rejected proposal ${rejected.id}${rejected.rejectionReason ? `: ${rejected.rejectionReason}` : "."}`,
-            { ok: true, action: "reject_proposal", proposalId: rejected.id },
-          );
-        }
+          const shouldWait = params.wait ?? !ctx.hasUI;
+          const releaseWakeup = shouldWait
+            ? host.suppressWakeupForRunId(beforeSnap.run.id)
+            : null;
 
-        case "amend_contract": {
-          const feedback = params.reason?.trim() || undefined;
-          const draft = await ctrl.draftAmendment(feedback);
-          const beforeSnap = ctrl.getSnapshot();
-          const nextVersion = beforeSnap.run.contractVersion + 1;
-          const staleIntegrated = beforeSnap.tasks
-            .filter(
-              (t) =>
-                t.status === "integrated" &&
-                (t.integratedContractVersion ?? 0) < nextVersion,
-            )
-            .map((t) => t.id);
-          const isBreaking =
-            staleIntegrated.length > 0 || draft.reconciliationTasks.length > 0;
-          if (isBreaking && params.allowBreaking !== true) {
+          try {
+            host.clearHandledPauseKey();
+            await ctrl.resume(resumeOpts);
+            const snap = ctrl.getSnapshot();
+            host.syncAndRefresh(ctx, snap);
+
+            if (shouldWait) {
+              const settled = await awaitSettledAndFormat(
+                host,
+                ctx,
+                ctrl,
+                signal,
+              );
+              return textResult(
+                `Resumed wave ${snap.run.id}.\n\n${settled.text}`,
+                {
+                  ok: true,
+                  action: "resume",
+                  runId: settled.snapshot.run.id,
+                  detached: settled.detached,
+                  status: settled.snapshot.run.status,
+                  ...(settled.snapshot.run.pauseReason
+                    ? { pauseReason: settled.snapshot.run.pauseReason }
+                    : {}),
+                  ...(settled.landing ? { landing: settled.landing } : {}),
+                  ...(settled.summary ? { summary: settled.summary } : {}),
+                  ...(settled.snapshot.triageContext
+                    ? { triageContext: settled.snapshot.triageContext }
+                    : {}),
+                  ...(resumeOpts.maxBudgetUsd !== undefined
+                    ? { maxBudgetUsd: resumeOpts.maxBudgetUsd }
+                    : {}),
+                  ...(resumeOpts.maxTotalSpawns !== undefined
+                    ? { maxTotalSpawns: resumeOpts.maxTotalSpawns }
+                    : {}),
+                  ...(resumeOpts.worktreeSetupCommand
+                    ? { worktreeSetupCommand: resumeOpts.worktreeSetupCommand }
+                    : {}),
+                },
+              );
+            }
+
+            const extras: string[] = [];
+            if (resumeOpts.maxBudgetUsd !== undefined) {
+              extras.push(`maxBudgetUsd=${formatUsd(resumeOpts.maxBudgetUsd)}`);
+            }
+            if (resumeOpts.maxTotalSpawns !== undefined) {
+              extras.push(
+                `maxTotalSpawns=${resumeOpts.maxTotalSpawns === null ? "unlimited" : resumeOpts.maxTotalSpawns}`,
+              );
+            }
+            if (resumeOpts.worktreeSetupCommand) {
+              extras.push(
+                `worktreeSetupCommand="${resumeOpts.worktreeSetupCommand}"`,
+              );
+            }
             return textResult(
-              [
-                `Drafted breaking contract amendment (${draft.summary}).`,
-                `Stale already-integrated tasks: ${staleIntegrated.length > 0 ? staleIntegrated.join(", ") : "none"}.`,
-                `Reconciliation tasks: ${draft.reconciliationTasks.length}.`,
-                'Ask the user to confirm, then re-invoke troop_control(action="amend_contract", allowBreaking=true) or have them run /troop.',
-              ].join("\n"),
+              `Resumed wave ${snap.run.id}${extras.length > 0 ? ` (${extras.join(", ")})` : ""}.`,
               {
-                ok: false,
-                requiresConfirmation: true,
-                action: "amend_contract",
-                staleIntegrated,
-                reconciliationTasksCount: draft.reconciliationTasks.length,
-                summary: draft.summary,
+                ok: true,
+                action: "resume",
+                runId: snap.run.id,
+                status: snap.run.status,
+                ...(snap.run.pauseReason
+                  ? { pauseReason: snap.run.pauseReason }
+                  : {}),
+                ...(resumeOpts.maxBudgetUsd !== undefined
+                  ? { maxBudgetUsd: resumeOpts.maxBudgetUsd }
+                  : {}),
+                ...(resumeOpts.maxTotalSpawns !== undefined
+                  ? { maxTotalSpawns: resumeOpts.maxTotalSpawns }
+                  : {}),
+                ...(resumeOpts.worktreeSetupCommand
+                  ? { worktreeSetupCommand: resumeOpts.worktreeSetupCommand }
+                  : {}),
               },
             );
+          } finally {
+            releaseWakeup?.();
           }
-          const applied = await ctrl.applyAmendment(draft);
-          let snap = ctrl.getSnapshot();
-          if (snap.run.status === "paused") {
-            await ctrl.resume();
-            snap = ctrl.getSnapshot();
-          }
-          host.syncAndRefresh(ctx, snap);
-          const addedTaskIds = applied.addedTasks.map((t) => t.id);
-          return textResult(
-            `Applied contract amendment v${applied.run.contractVersion} (reset ${applied.resetTaskIds.length} stale task(s), added ${addedTaskIds.length} reconciliation task(s)) and run is now ${snap.run.status}.`,
-            {
-              ok: true,
-              action: "amend_contract",
-              contractVersion: applied.run.contractVersion,
-              resetTaskIds: applied.resetTaskIds,
-              addedTaskIds,
-              status: snap.run.status,
-            },
-          );
-        }
-
-        case "diagnose": {
-          const draft = await ctrl.diagnose();
-          const added = await ctrl.applyDiagnosis(draft);
-          let snap = ctrl.getSnapshot();
-          if (snap.run.status === "paused") {
-            await ctrl.resume();
-            snap = ctrl.getSnapshot();
-          }
-          host.syncAndRefresh(ctx, snap);
-          return textResult(
-            `Diagnosed failure and admitted ${added.length} remediation task(s); run is now ${snap.run.status}.`,
-            {
-              ok: true,
-              action: "diagnose",
-              addedTaskIds: added.map((t) => t.id),
-              status: snap.run.status,
-            },
-          );
         }
 
         case "apply": {
@@ -1117,7 +1892,7 @@ export function registerTroopOrchestratorHooksAndTools(
             });
             host.refreshWidget(ctx, postSnap);
             return textResult(
-              `Applied swarm changes via ${strategy} (${shortSha(preSha)}..${shortSha(headSha)}). Use /troop undo to revert.`,
+              `Applied wave changes via ${strategy} (${shortSha(preSha)}..${shortSha(headSha)}). Use /troop undo to revert.`,
               { ok: true, action: "apply", strategy, result: res },
             );
           }
@@ -1132,7 +1907,7 @@ export function registerTroopOrchestratorHooksAndTools(
           });
           host.refreshWidget(ctx, freshSnap);
           return textResult(
-            `Saved swarm changes to branch ${res.branchName ?? freshSnap.run.integrationBranch}${res.fallbackReason ? ` (${res.fallbackReason})` : ""}.`,
+            `Saved wave changes to branch ${res.branchName ?? freshSnap.run.integrationBranch}${res.fallbackReason ? ` (${res.fallbackReason})` : ""}.`,
             { ok: true, action: "apply", strategy, result: res },
           );
         }
@@ -1151,7 +1926,7 @@ export function registerTroopOrchestratorHooksAndTools(
               ? ` Manual command: \`${res.manualCommand}\``
               : "";
             return textResult(
-              `Could not undo run ${snap.run.id}: ${res.error ?? "preconditions not met"}.${manual}`,
+              `Could not undo wave ${snap.run.id}: ${res.error ?? "preconditions not met"}.${manual}`,
               { ok: false, action: "undo", result: res },
             );
           }
@@ -1159,7 +1934,7 @@ export function registerTroopOrchestratorHooksAndTools(
           host.emitUndoMilestone(freshSnap.run.id, res);
           host.refreshWidget(ctx, freshSnap);
           return textResult(
-            `Reverted swarm wave ${freshSnap.run.id}${res.branchName ? ` on ${res.branchName}` : ""} (${shortSha(res.revertedFromSha)} -> ${shortSha(res.restoredHeadSha)}).`,
+            `Reverted wave ${freshSnap.run.id}${res.branchName ? ` on ${res.branchName}` : ""} (${shortSha(res.revertedFromSha)} -> ${shortSha(res.restoredHeadSha)}).`,
             { ok: true, action: "undo", result: res },
           );
         }
@@ -1187,8 +1962,13 @@ export function registerTroopOrchestratorHooksAndTools(
           }
           host.clearController(ctx);
           return textResult(
-            `Stopped pi-troop run ${snap.run.id}${params.force ? " (cleaned worktrees & branches)" : ""}.`,
-            { ok: true, action: "stop", runId: snap.run.id, force: Boolean(params.force) },
+            `Stopped pi-troop wave ${snap.run.id}${params.force ? " (cleaned worktrees & branches)" : ""}.`,
+            {
+              ok: true,
+              action: "stop",
+              runId: snap.run.id,
+              force: Boolean(params.force),
+            },
           );
         }
       }

@@ -1,6 +1,7 @@
 import { DEFAULT_PROTECTED_PATHS, assertValidId } from "./config.ts";
 import {
   ownedPathSetsOverlap,
+  patternsOverlap,
   validateOwnedPaths,
   type PathMatchOptions,
 } from "./paths.ts";
@@ -16,6 +17,16 @@ export interface DagTaskInput {
   id: string;
   dependsOn: readonly string[];
   ownedPaths: readonly string[];
+}
+
+export interface ConcurrentPathCheckTask extends DagTaskInput {
+  status?: TaskStatus;
+}
+
+export interface ConcurrentOwnedPathConflict {
+  taskA: string;
+  taskB: string;
+  overlappingPatterns: Array<{ patternA: string; patternB: string }>;
 }
 
 export interface DagValidationResult {
@@ -221,6 +232,81 @@ export function validateDag(
     depths,
     topologicalOrder,
   };
+}
+
+/**
+ * Computes transitive `dependsOn` reachability across the full graph and checks
+ * every pair of non-terminal tasks (ignoring `integrated` and `skipped` tasks).
+ * Returns every pair `(taskA, taskB)` that lacks a transitive dependency edge
+ * in either direction AND whose `ownedPaths` overlap.
+ */
+export function findConcurrentOwnedPathConflicts(
+  tasks: readonly ConcurrentPathCheckTask[],
+  opts?: PathMatchOptions,
+): ConcurrentOwnedPathConflict[] {
+  const byId = new Map<string, ConcurrentPathCheckTask>();
+  for (const t of tasks) {
+    byId.set(t.id, t);
+  }
+
+  const ancestorCache = new Map<string, Set<string>>();
+  const getAncestors = (taskId: string): Set<string> => {
+    const cached = ancestorCache.get(taskId);
+    if (cached) return cached;
+
+    const visited = new Set<string>();
+    const stack: string[] = [...(byId.get(taskId)?.dependsOn ?? [])];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      if (cur === taskId || visited.has(cur)) continue;
+      visited.add(cur);
+      const node = byId.get(cur);
+      if (node) {
+        for (const dep of node.dependsOn) {
+          if (!visited.has(dep)) {
+            stack.push(dep);
+          }
+        }
+      }
+    }
+    ancestorCache.set(taskId, visited);
+    return visited;
+  };
+
+  const nonTerminal = tasks.filter(
+    (t) => t.status !== "integrated" && t.status !== "skipped",
+  );
+
+  const conflicts: ConcurrentOwnedPathConflict[] = [];
+  for (let i = 0; i < nonTerminal.length; i++) {
+    const a = nonTerminal[i];
+    const ancestorsA = getAncestors(a.id);
+    for (let j = i + 1; j < nonTerminal.length; j++) {
+      const b = nonTerminal[j];
+      const ancestorsB = getAncestors(b.id);
+      if (ancestorsA.has(b.id) || ancestorsB.has(a.id)) {
+        continue;
+      }
+      if (!ownedPathSetsOverlap(a.ownedPaths, b.ownedPaths, opts)) {
+        continue;
+      }
+      const overlappingPatterns: Array<{ patternA: string; patternB: string }> =
+        [];
+      for (const pa of a.ownedPaths) {
+        for (const pb of b.ownedPaths) {
+          if (patternsOverlap(pa, pb, opts)) {
+            overlappingPatterns.push({ patternA: pa, patternB: pb });
+          }
+        }
+      }
+      conflicts.push({
+        taskA: a.id,
+        taskB: b.id,
+        overlappingPatterns,
+      });
+    }
+  }
+  return conflicts;
 }
 
 export function recomputeTaskStates(

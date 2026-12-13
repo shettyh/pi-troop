@@ -1,8 +1,11 @@
 import { execFile } from "node:child_process";
-import { rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { promisify } from "node:util";
 import { buildCleanGitEnv } from "../src/io.ts";
 import type { TroopProfile } from "../src/types.ts";
+import type { PersistedTroopConfig } from "../src/user-config.ts";
 import { createEmptyBucketCounts } from "./attribution.ts";
 import {
   discoverPiSubagentsExtensionPath,
@@ -78,20 +81,58 @@ function profileForArm(arm: CompareArm): TroopProfile | undefined {
   }
 }
 
-function escapeTroopQuotedArg(value: string): string {
-  return value
-    .replace(/\s*\n\s*/g, " ")
-    .trim()
-    .replace(/\\/g, "\\\\")
-    .replace(/"/g, '\\"');
-}
-
 function formatModelSpec(model?: string, thinking?: string): string | undefined {
   if (!model) return undefined;
   const trimmed = model.trim();
   if (!trimmed) return undefined;
   if (!thinking || trimmed.includes(":")) return trimmed;
   return `${trimmed}:${thinking.trim()}`;
+}
+
+/**
+ * Builds an isolated global config JSON object for a `pi-troop` compare arm,
+ * passed via `PI_TROOP_GLOBAL_CONFIG` so the materialized scenario repo stays
+ * 100% clean and avoids untrusted project-command prompts.
+ */
+export function buildArmGlobalConfig(
+  profile: TroopProfile,
+  opts: Pick<
+    CompareArmExecutionOptions,
+    "model" | "thinking" | "maxBudgetUsd" | "concurrency"
+  > = {},
+): PersistedTroopConfig {
+  const cfg: PersistedTroopConfig = {
+    profile,
+    autoApply: true,
+  };
+  if (opts.maxBudgetUsd !== undefined) {
+    cfg.maxBudgetUsd = opts.maxBudgetUsd;
+  }
+  if (opts.concurrency !== undefined) {
+    cfg.maxConcurrency = opts.concurrency;
+  }
+  const modelSpec = formatModelSpec(opts.model, opts.thinking);
+  if (modelSpec) {
+    cfg.roleModels = {
+      "troop-scout": { model: modelSpec },
+      "troop-worker": { model: modelSpec },
+      "troop-verifier": { model: modelSpec },
+    };
+  }
+  return cfg;
+}
+
+/**
+ * Builds the natural user prompt passed to `pi -p --mode json` for a `pi-troop`
+ * compare arm under RFC-0004 (no `/troop run` bypass).
+ */
+export function buildComparePrompt(goal: string, forceSwarm = false): string {
+  if (!forceSwarm) return goal;
+  return [
+    goal,
+    "",
+    "Use pi-troop (`troop_scout` and `troop_dispatch`) to execute this as a parallel swarm.",
+  ].join("\n");
 }
 
 async function gitQuiet(cwd: string, args: readonly string[]): Promise<string> {
@@ -223,57 +264,49 @@ export async function executeLiveCompareArm(
       opts.piSubagentsPath,
     );
 
-    const troopParts: string[] = [
-      `/troop run "${escapeTroopQuotedArg(scenario.goal)}"`,
-      "--yes",
-      "--profile",
-      profile,
-    ];
-    if (opts.forceSwarm) {
-      troopParts.push("--force-swarm");
-    }
-    if (opts.maxBudgetUsd !== undefined) {
-      troopParts.push("--max-budget", String(opts.maxBudgetUsd));
-    }
-    if (opts.concurrency !== undefined) {
-      troopParts.push("--concurrency", String(opts.concurrency));
-    }
-    const modelSpec = formatModelSpec(opts.model, opts.thinking);
-    if (modelSpec) {
-      troopParts.push(
-        "--scout-model",
-        modelSpec,
-        "--worker-model",
-        modelSpec,
-        "--verifier-model",
-        modelSpec,
+    const tempCfgDir = mkdtempSync(path.join(tmpdir(), "pi-troop-compare-cfg-"));
+    const tempConfigPath = path.join(tempCfgDir, "troop.json");
+
+    let res: Awaited<ReturnType<typeof runPiCommand>>;
+    try {
+      writeFileSync(
+        tempConfigPath,
+        `${JSON.stringify(buildArmGlobalConfig(profile, opts), null, 2)}\n`,
+        "utf8",
       );
-    }
 
-    const args: string[] = [
-      "-p",
-      "--mode",
-      "json",
-      "--no-session",
-      "--no-skills",
-      "--no-prompt-templates",
-      "--no-themes",
-      "--no-mcp",
-    ];
-    if (piSubagentsPath) {
-      args.push("--no-extensions", "-e", piSubagentsPath, "-e", piTroopRoot);
-    } else {
-      args.push("-e", piTroopRoot);
-    }
-    if (opts.model) args.push("--model", opts.model);
-    if (opts.thinking) args.push("--thinking", opts.thinking);
-    args.push("--", troopParts.join(" "));
+      const args: string[] = [
+        "-p",
+        "--mode",
+        "json",
+        "--no-session",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-themes",
+        "--no-mcp",
+        "--no-context-files",
+      ];
+      if (piSubagentsPath) {
+        args.push("--no-extensions", "-e", piSubagentsPath, "-e", piTroopRoot);
+      } else {
+        args.push("-e", piTroopRoot);
+      }
+      if (opts.model) args.push("--model", opts.model);
+      if (opts.thinking) args.push("--thinking", opts.thinking);
+      args.push("--", buildComparePrompt(scenario.goal, opts.forceSwarm));
 
-    const res = await runPiCommand({
-      cwd: repoRoot,
-      args,
-      timeoutMs: opts.timeoutMs ?? 900_000,
-    });
+      res = await runPiCommand({
+        cwd: repoRoot,
+        args,
+        timeoutMs: opts.timeoutMs ?? 900_000,
+        env: {
+          PI_TROOP_GLOBAL_CONFIG: tempConfigPath,
+          PI_TROOP_TRUST_PROJECT_COMMANDS: "1",
+        },
+      });
+    } finally {
+      rmSync(tempCfgDir, { recursive: true, force: true });
+    }
 
     const latestRunId = findLatestRunId(repoRoot);
     let metrics: SwarmRunMetrics | undefined;
@@ -322,7 +355,7 @@ export async function executeLiveCompareArm(
       ).toFixed(6),
     );
     const humanInterventions = metrics?.status === "paused" ? 1 : 0;
-    const singleAgentFastPath = metrics?.review.singleAgentFastPath === true;
+    const singleAgentFastPath = !latestRunId;
 
     return {
       scenarioId: scenario.id,

@@ -4,14 +4,17 @@ import {
   DEFAULT_PROTECTED_PATHS,
   assertValidId,
   generateRunId,
+  resolveRunConfig,
 } from "../config.ts";
 import {
+  findConcurrentOwnedPathConflicts,
   isFailureOutcome,
   isMergeEligible,
   recomputeTaskStates,
   selectNextMergeTask,
+  validateDag,
 } from "../dag.ts";
-import { formatDurationMs, formatUsd } from "../format-utils.ts";
+import { formatDurationMs } from "../format-utils.ts";
 import { writeFileAtomic } from "../io.ts";
 import {
   admitProposalInTransaction,
@@ -20,9 +23,11 @@ import {
   type ProposalArbitrationResult,
 } from "../proposals.ts";
 import { updateRepoMemoryFromRun } from "../repo-memory.ts";
-import { TroopStore, findActiveRun, isRunTerminal } from "../store.ts";
+import { TroopStore, findActiveRun, getRunDir, isRunTerminal } from "../store.ts";
 import type {
   ApplyAmendmentResult,
+  BlackboardEntry,
+  BudgetState,
   ContractAmendmentDraft,
   PauseReason,
   ProposalSpliceDiagnostics,
@@ -39,6 +44,7 @@ import type {
   TroopEvent,
   TroopFollowupContext,
   TroopStatusSnapshot,
+  TroopTriageContext,
   UndoApplyResult,
 } from "../types.ts";
 import {
@@ -53,20 +59,23 @@ import {
 import { WorkerBridgeHost } from "./bridge-host.ts";
 import {
   applyContractAmendment,
-  applyContractAmendmentAutonomous,
   applyDiagnosisDraft,
   approveAndFreezeContract,
   computeFailureSignature,
   diagnoseRun,
-  diagnoseRunAutonomous,
   draftContractAmendment,
-  draftContractAmendmentAutonomous,
-  listStaleIntegratedTasksForAmendment,
   listStaleTasksForAmendment,
   persistDraft,
   rescoutContract,
   runScoutSession,
 } from "./contract-lifecycle.ts";
+import {
+  TRIAGEABLE_PAUSE_REASONS,
+  formatConcurrentConflictsError,
+  mutateDagImpl,
+  validateIntermediateSkipPerMergeVerify,
+  validatePlanTaskInput,
+} from "./dag-mutations.ts";
 import { runFinalVerification, runMergeLane } from "./merge-pipeline.ts";
 import { reconcileRunOnOpen } from "./recovery.ts";
 import {
@@ -85,7 +94,11 @@ import {
   type AuditEventPayload,
   type CleanOptions,
   type ControllerHost,
+  type CreateFromPlanInput,
+  type CreateFromPlanOptions,
   type EscalationContext,
+  type MutateDagInput,
+  type MutateDagResult,
   type PauseOptions,
   type PinnedRunIntegrity,
   type PinnedTaskFlags,
@@ -108,6 +121,13 @@ const DEFAULT_AUDIT_LOGS_LIMIT = 20;
 const MAX_AUDIT_LOGS_LIMIT = 200;
 const DEFAULT_VERIFIER_RETRY_BACKOFF_MS = 250;
 const DEFAULT_MAX_VERIFIER_RETRIES = 2;
+const HUMAN_CHECKPOINT_PAUSE_REASONS: ReadonlySet<PauseReason> = new Set([
+  "budget_exceeded",
+  "spawn_ceiling",
+  "setup_required",
+  "proposal_review",
+  "integrity_error",
+]);
 
 export class TroopController {
   readonly runId: string;
@@ -135,12 +155,11 @@ export class TroopController {
   private readonly followupContext?: TroopFollowupContext;
   private lastDiagnostic?: string;
   private lastEscalation?: EscalationContext;
-  private readonly remediatedKeys = new Set<string>();
   private readonly consecutiveVerifierErrorTasks = new Set<string>();
+  private readonly stoppingTaskIds = new Set<string>();
 
   private mergeLanePromise: Promise<void> | null = null;
   private finalVerifyPromise: Promise<void> | null = null;
-  private autoHealPromise: Promise<void> | null = null;
   private pendingDrainPauseReason: PauseReason | null = null;
   private verifyAbortController = new AbortController();
   private tickScheduled = false;
@@ -296,6 +315,7 @@ export class TroopController {
       getFollowupContext: () => this.followupContext,
       getLastDiagnostic: () => this.lastDiagnostic,
       setLastDiagnostic: (diag) => this.setLastDiagnostic(diag),
+      clearLastDiagnostic: () => this.clearLastDiagnostic(),
       loadPersistedDiagnostic: () => this.loadPersistedDiagnostic(),
       recordLastEscalation: (ctx) => {
         this.lastEscalation = ctx;
@@ -312,6 +332,28 @@ export class TroopController {
         this.pendingDrainPauseReason = reason;
       },
       getVerifyAbortSignal: () => this.verifyAbortController.signal,
+      resetVerifyAbortController: () => {
+        this.verifyAbortController = new AbortController();
+      },
+      abortVerifyForMutation: () => {
+        this.verifyAbortController.abort();
+        const runIds = this.sessions.collectDelegationRunIdsByPrefix(
+          "final:verify:",
+        );
+        this.verifyAbortController = new AbortController();
+        return runIds;
+      },
+      isMergeLaneActive: () => this.mergeLanePromise !== null,
+      getExtraHeldTaskIds: () => this.stoppingTaskIds,
+      markTaskStopping: (taskId) => {
+        this.stoppingTaskIds.add(taskId);
+      },
+      unmarkTaskStopping: (taskId) => {
+        this.stoppingTaskIds.delete(taskId);
+      },
+      computeTriageContext: (run, tasks) =>
+        this.computeTriageContext(run, tasks),
+      steerTask: (taskId, message) => this.steerTask(taskId, message),
       applyRecomputedStates: () => this.applyRecomputedStates(),
       appendAudit: (payload) => this.appendAudit(payload),
       emitStateChange: () => this.emitStateChange(),
@@ -338,6 +380,229 @@ export class TroopController {
     opts: TroopControllerOptions,
   ): Promise<WorktreeManager> {
     return opts.worktreeManager ?? WorktreeManager.create(opts.cwd ?? opts.repoRoot);
+  }
+
+  static async createFromPlan(
+    plan: CreateFromPlanInput,
+    opts: CreateFromPlanOptions,
+  ): Promise<TroopController> {
+    if (!plan || typeof plan !== "object" || Array.isArray(plan)) {
+      throw new Error("Plan must be an object with goal, contractsMarkdown, and tasks");
+    }
+    const trimmedGoal = typeof plan.goal === "string" ? plan.goal.trim() : "";
+    if (!trimmedGoal) {
+      throw new Error("Goal must be a non-empty string");
+    }
+    if (
+      typeof plan.contractsMarkdown !== "string" ||
+      plan.contractsMarkdown.trim().length === 0
+    ) {
+      throw new Error("contractsMarkdown must be a non-empty string");
+    }
+    if (!Array.isArray(plan.tasks) || plan.tasks.length === 0) {
+      throw new Error("Plan must contain at least one task");
+    }
+
+    const normalizedTasks = plan.tasks.map((t, i) =>
+      validatePlanTaskInput(t, `tasks[${i}]`),
+    );
+
+    const worktree = await TroopController.resolveWorktreeManager(opts);
+    const active = findActiveRun(worktree.repoRoot);
+    if (active) {
+      throw new Error(
+        `Active pi-troop run "${active.id}" (${active.status}) already exists in ${worktree.repoRoot}. Use /troop status, /troop resume, or /troop stop first.`,
+      );
+    }
+
+    const runnerWithCaps = opts.runner as RunnerAdapter & {
+      supportsRpcSuppressNotify?: () => boolean;
+    };
+    const mergedConfig = resolveRunConfig({
+      ...opts.config,
+      ...(opts.config?.maxVerifierRetries === undefined
+        ? { maxVerifierRetries: DEFAULT_MAX_VERIFIER_RETRIES }
+        : {}),
+      ...(opts.config?.workerExecutionMode === undefined &&
+      runnerWithCaps.supportsRpcSuppressNotify?.() === true
+        ? { workerExecutionMode: "rpc_detached" }
+        : {}),
+    });
+
+    const pathOpts = { caseInsensitive: worktree.caseInsensitive };
+    const dagCheck = validateDag(
+      normalizedTasks,
+      mergedConfig.protectedPaths,
+      pathOpts,
+    );
+    if (!dagCheck.valid) {
+      throw new Error(`Invalid plan DAG: ${dagCheck.errors.join("; ")}`);
+    }
+
+    const conflicts = findConcurrentOwnedPathConflicts(normalizedTasks, pathOpts);
+    if (conflicts.length > 0) {
+      throw new Error(formatConcurrentConflictsError(conflicts));
+    }
+
+    validateIntermediateSkipPerMergeVerify(normalizedTasks, normalizedTasks);
+
+    for (const cachePath of mergedConfig.preserveVerifyCachePaths ?? []) {
+      const check = await worktree.isPreservableVerifyCachePath(
+        worktree.repoRoot,
+        cachePath,
+        mergedConfig.protectedPaths,
+      );
+      if (!check.valid) {
+        const reason =
+          check.error ?? `Invalid preserveVerifyCachePath "${cachePath}"`;
+        const hint = reason.includes("not ignored by Git")
+          ? `Add "${cachePath}" to .gitignore or remove it from preserveVerifyCachePaths.`
+          : `Remove or fix "${cachePath}" in preserveVerifyCachePaths (must be a canonical, untracked, Git-ignored path outside protectedPaths).`;
+        throw new Error(`${reason}. ${hint}`);
+      }
+    }
+
+    const baseCommit = await worktree.resolveCommitRef(opts.baseRef ?? "HEAD");
+    const targetBranch = await worktree.getCurrentBranch();
+
+    if (!mergedConfig.worktreeSetupCommand?.trim()) {
+      const preFlight = await worktree.checkDependencyProvisioningPreFlight(
+        mergedConfig,
+        {
+          baseCommit,
+          targetSha: baseCommit,
+          taskOwnedPaths: normalizedTasks.flatMap((t) => t.ownedPaths),
+        },
+      );
+      if (preFlight.blocked) {
+        const detail =
+          preFlight.reason ??
+          "Worktree dependency provisioning requires worktreeSetupCommand";
+        throw new Error(
+          `Cannot dispatch wave: ${detail}. Configure worktreeSetupCommand via /troop configure set worktreeSetupCommand "<cmd>" --project and retry.`,
+        );
+      }
+    }
+
+    // All pre-flight validations passed; now initialize Git branches, worktree, and SQLite store.
+    await worktree.ensureGitExclude();
+    const runId = generateRunId();
+    const runDir = getRunDir(worktree.repoRoot, runId);
+    let store: TroopStore | undefined;
+    let controller: TroopController | undefined;
+    let branchesCreated = false;
+    let loopStarted = false;
+
+    try {
+      await worktree.initIntegrationBranch(runId, baseCommit);
+      branchesCreated = true;
+      await worktree.ensureVerifyWorktree(runId, baseCommit);
+
+      store = new TroopStore(worktree.repoRoot, runId);
+      controller = new TroopController(runId, store, worktree, opts);
+
+      const { sha256: contractHash } = store.writeContracts(
+        plan.contractsMarkdown,
+      );
+
+      const sanitizeBudgetNum = (v: unknown): number =>
+        typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0;
+      const hasInitialBudget = opts.initialBudget !== undefined;
+      const seededBudget: BudgetState | undefined = hasInitialBudget
+        ? {
+            spawnsUsed: Math.floor(
+              sanitizeBudgetNum(opts.initialBudget?.spawnsUsed),
+            ),
+            inputTokens: Math.floor(
+              sanitizeBudgetNum(opts.initialBudget?.inputTokens),
+            ),
+            outputTokens: Math.floor(
+              sanitizeBudgetNum(opts.initialBudget?.outputTokens),
+            ),
+            estimatedCostUsd: sanitizeBudgetNum(
+              opts.initialBudget?.estimatedCostUsd,
+            ),
+          }
+        : undefined;
+
+      const createdRun = store.transaction(() => {
+        let run = store!.createRun({
+          goal: trimmedGoal,
+          baseCommit,
+          targetBranch,
+          config: mergedConfig,
+          status: "running",
+          contractVersion: 1,
+          contractSha256: contractHash,
+          expectedIntegrationSha: baseCommit,
+        });
+        if (seededBudget) {
+          run = store!.updateRun({ budget: seededBudget });
+        }
+        store!.insertTasks(
+          normalizedTasks.map((t) => ({
+            id: t.id,
+            title: t.title,
+            phase: t.phase,
+            description: t.description,
+            dependsOn: [...t.dependsOn],
+            ownedPaths: [...t.ownedPaths],
+            acceptanceCriteria: [...t.acceptanceCriteria],
+            skipPerMergeVerify: t.skipPerMergeVerify,
+            skipVerifier: false,
+            complexity: t.complexity,
+            risk: t.risk,
+            proposalDepth: 0,
+            leaseHeld: false,
+            status: "pending",
+            worktreeBranch: taskBranch(runId, t.id),
+          })),
+        );
+        controller!.applyRecomputedStates();
+        return run;
+      });
+
+      controller.pinFromStore(createdRun, store.listTasks());
+      await controller.bridgeHost.install();
+
+      controller.appendAudit({
+        type: "run_created",
+        goal: trimmedGoal,
+        baseCommit: createdRun.baseCommit,
+      });
+      controller.appendAudit({
+        type: "contract_frozen",
+        contractVersion: 1,
+        contractSha256: contractHash,
+        taskCount: normalizedTasks.length,
+      });
+      controller.emitStateChange();
+      loopStarted = true;
+      await controller.startLoop();
+      return controller;
+    } catch (err) {
+      if (controller) {
+        if (loopStarted) {
+          await controller.abort().catch(() => {});
+        }
+        await controller.shutdown().catch(() => {});
+      } else if (store) {
+        try {
+          store.close();
+        } catch {
+          // Ignore close error on rollback.
+        }
+      }
+      if (branchesCreated) {
+        await worktree.cleanupRunWorktrees(runId, true).catch(() => {});
+      }
+      try {
+        rmSync(runDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup of failed run dir.
+      }
+      throw err;
+    }
   }
 
   static async startScout(
@@ -460,7 +725,6 @@ export class TroopController {
 
     const controller = new TroopController(runId, store, worktree, opts);
     try {
-      controller.hydrateAutonomyStateFromEvents();
       await reconcileRunOnOpen(controller.host);
     } catch (err) {
       await controller.shutdown();
@@ -514,6 +778,23 @@ export class TroopController {
     return applyContractAmendment(this.host, draft, opts);
   }
 
+  mutateDag(mutation: MutateDagInput): Promise<MutateDagResult> {
+    return mutateDagImpl(this.host, mutation);
+  }
+
+  getBlackboard(opts?: { taskId?: string; limit?: number }): BlackboardEntry[] {
+    this.requireRun();
+    const limit =
+      opts?.limit !== undefined && Number.isFinite(opts.limit)
+        ? Math.min(MAX_AUDIT_LOGS_LIMIT, Math.max(1, Math.floor(opts.limit)))
+        : undefined;
+    return this.store.readBlackboard({
+      includeProvisional: true,
+      ...(opts?.taskId !== undefined ? { taskId: opts.taskId } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+  }
+
   // -------------------------------------------------------------------------
   // Scheduling Loop & Settling
   // -------------------------------------------------------------------------
@@ -528,9 +809,6 @@ export class TroopController {
       const run = this.requireRun();
       if (run.status !== "running") {
         this.maybeResolveSettled(run);
-        return;
-      }
-      if (this.autoHealPromise) {
         return;
       }
 
@@ -575,7 +853,7 @@ export class TroopController {
 
       // 1. Unless draining toward a pause, start serialized merge lane and dispatch ready workers.
       if (!this.pendingDrainPauseReason) {
-        if (!this.mergeLanePromise) {
+        if (!this.mergeLanePromise && !this.finalVerifyPromise) {
           const nextMerge = selectNextMergeTask(this.store.listTasks());
           if (nextMerge) {
             this.store.updateTask(nextMerge.id, { status: "verifying" });
@@ -650,8 +928,7 @@ export class TroopController {
           activeWorkerCount === 0 &&
           verifyingCount === 0 &&
           !this.mergeLanePromise &&
-          !this.finalVerifyPromise &&
-          !this.autoHealPromise
+          !this.finalVerifyPromise
         ) {
           const reason = this.pendingDrainPauseReason;
           this.pendingDrainPauseReason = null;
@@ -669,6 +946,7 @@ export class TroopController {
         activeWorkerCount === 0 &&
         verifyingCount === 0 &&
         !this.mergeLanePromise &&
+        !this.finalVerifyPromise &&
         mergeEligibleCount === 0
       ) {
         const actionablePendingProposals = this.store
@@ -696,26 +974,35 @@ export class TroopController {
               to: "verifying_final",
             });
             this.emitStateChange();
+            const verifySignal = this.verifyAbortController.signal;
             this.finalVerifyPromise = runFinalVerification(this.host)
               .catch(async (err) => {
                 if (this.closed) return;
                 const msg = err instanceof Error ? err.message : String(err);
-                try {
-                  const liveRun = this.requireRun();
-                  const intSha =
-                    this.pinned?.expectedIntegrationSha ??
-                    liveRun.expectedIntegrationSha;
-                  await this.worktree.resetVerifyWorktree(
-                    this.runId,
-                    intSha,
-                    liveRun.config,
-                    { baseCommit: liveRun.baseCommit },
-                  );
-                } catch {
-                  // Best-effort verify worktree reset on unexpected final-verify error.
+                if (!verifySignal.aborted) {
+                  try {
+                    const liveRun = this.requireRun();
+                    const intSha =
+                      this.pinned?.expectedIntegrationSha ??
+                      liveRun.expectedIntegrationSha;
+                    await this.worktree.resetVerifyWorktree(
+                      this.runId,
+                      intSha,
+                      liveRun.config,
+                      { baseCommit: liveRun.baseCommit },
+                    );
+                  } catch {
+                    // Best-effort verify worktree reset on unexpected final-verify error.
+                  }
                 }
                 await this.withLock(async () => {
-                  if (this.closed) return;
+                  if (
+                    this.closed ||
+                    verifySignal.aborted ||
+                    this.requireRun().status !== "verifying_final"
+                  ) {
+                    return;
+                  }
                   const diag = `Final verification error: ${msg}`;
                   this.setLastDiagnostic(diag);
                   this.appendAudit({
@@ -724,14 +1011,18 @@ export class TroopController {
                     message: msg,
                   });
                   this.emitAlert(diag, "error");
-                  if (this.requireRun().status === "verifying_final") {
-                    this.transitionToPausedLocked("final_verify_failed");
-                  }
+                  this.transitionToPausedLocked("final_verify_failed");
                 });
               })
               .finally(() => {
                 this.finalVerifyPromise = null;
-                this.scheduleTick();
+                if (this.closed) return;
+                const live = this.store.getRun();
+                if (live && isSettledRunStatus(live.status)) {
+                  this.maybeResolveSettled(live);
+                } else {
+                  this.scheduleTick();
+                }
               });
           }
           return;
@@ -744,6 +1035,22 @@ export class TroopController {
 
         if (nonSkipped.length === 0) {
           await this.completeRunLocked();
+          return;
+        }
+
+        const anyReady = afterTasks.some((t) => t.status === "ready");
+        if (!anyReady && this.stoppingTaskIds.size === 0) {
+          const stuckTasks = nonSkipped.filter(
+            (t) => t.status !== "integrated",
+          );
+          const stuckDesc = stuckTasks
+            .map((t) => `${t.id} (${t.status})`)
+            .join(", ");
+          const diag = `Wave cannot make further progress: remaining non-integrated tasks are blocked or unmergeable: ${stuckDesc}. Skip/unblock, update dependencies, or retry tasks to proceed.`;
+          this.setLastDiagnostic(diag);
+          this.emitAlert(diag, "warning");
+          this.transitionToPausedLocked("task_failed");
+          return;
         }
       }
     });
@@ -752,10 +1059,10 @@ export class TroopController {
   waitUntilSettled(): Promise<SwarmRun> {
     const run = this.requireRun();
     if (
-      isSettledRunStatus(run.status) &&
-      !this.mergeLanePromise &&
-      !this.finalVerifyPromise &&
-      !this.autoHealPromise
+      this.closed ||
+      (isSettledRunStatus(run.status) &&
+        !this.mergeLanePromise &&
+        !this.finalVerifyPromise)
     ) {
       return Promise.resolve(run);
     }
@@ -814,8 +1121,7 @@ export class TroopController {
       if (
         activeCount === 0 &&
         !this.mergeLanePromise &&
-        !this.finalVerifyPromise &&
-        !this.autoHealPromise
+        !this.finalVerifyPromise
       ) {
         const pending = this.pendingDrainPauseReason ?? reason;
         this.pendingDrainPauseReason = null;
@@ -838,6 +1144,39 @@ export class TroopController {
         throw new Error(
           `Cannot resume run "${this.runId}": integration branch diverged externally (integrity_error). Inspect with /troop diff or /troop status --logs, then stop with /troop stop.`,
         );
+      }
+
+      if (opts?.isAutonomousTurn === true) {
+        if (
+          opts.maxBudgetUsd === null ||
+          (opts.maxBudgetUsd !== undefined &&
+            run.config.maxBudgetUsd !== undefined &&
+            opts.maxBudgetUsd > run.config.maxBudgetUsd)
+        ) {
+          throw new Error(
+            `Cannot raise or clear maxBudgetUsd during an autonomous turn (humanDecisionRequired).`,
+          );
+        }
+        if (
+          opts.maxTotalSpawns === null ||
+          (opts.maxTotalSpawns !== undefined &&
+            run.config.maxTotalSpawns !== undefined &&
+            opts.maxTotalSpawns > run.config.maxTotalSpawns)
+        ) {
+          throw new Error(
+            `Cannot raise or clear maxTotalSpawns during an autonomous turn (humanDecisionRequired).`,
+          );
+        }
+        const triage = this.computeTriageContext(run, this.store.listTasks());
+        if (
+          (run.pauseReason !== undefined &&
+            HUMAN_CHECKPOINT_PAUSE_REASONS.has(run.pauseReason)) ||
+          triage.humanDecisionRequired === true
+        ) {
+          throw new Error(
+            `Cannot autonomously resume run "${this.runId}": humanDecisionRequired is true (pauseReason: "${run.pauseReason ?? "unknown"}"). Wait for operator confirmation before resuming.`,
+          );
+        }
       }
 
       const nextConfig: RunConfig = { ...run.config };
@@ -891,7 +1230,10 @@ export class TroopController {
           { ...run, config: nextConfig },
           this.getInitialTaskCount(),
         );
-        if (run.budget.spawnsUsed >= effectiveMaxSpawns) {
+        if (
+          effectiveMaxSpawns !== undefined &&
+          run.budget.spawnsUsed >= effectiveMaxSpawns
+        ) {
           throw new Error(
             `Spawn ceiling still reached (${run.budget.spawnsUsed} >= ${effectiveMaxSpawns}). Pass --max-spawns <n|none> greater than ${run.budget.spawnsUsed} (or none/unlimited) to resume.`,
           );
@@ -906,7 +1248,9 @@ export class TroopController {
       const updated = this.store.updateRun({
         status: "running",
         pauseReason: null,
-        lastFailureSignature: null,
+        ...(opts?.isAutonomousTurn === true
+          ? {}
+          : { lastFailureSignature: null }),
         config: nextConfig,
       });
 
@@ -919,9 +1263,11 @@ export class TroopController {
         from: "paused",
         to: "running",
         reason:
-          opts?.worktreeSetupCommand !== undefined
-            ? "Resumed by operator (updated worktreeSetupCommand)"
-            : "Resumed by operator",
+          opts?.isAutonomousTurn === true
+            ? "Resumed autonomously"
+            : opts?.worktreeSetupCommand !== undefined
+              ? "Resumed by operator (updated worktreeSetupCommand)"
+              : "Resumed by operator",
       });
       this.emitStateChange();
       return updated;
@@ -1126,6 +1472,7 @@ export class TroopController {
           {
             id: taskId!,
             title: input.title,
+            phase: input.phase,
             description: input.description,
             dependsOn: input.dependsOn ? [...input.dependsOn] : [],
             ownedPaths: [...input.ownedPaths],
@@ -1799,9 +2146,11 @@ export class TroopController {
     const mergeQueueDepth = tasks.filter((t) =>
       isMergeEligible(t, taskMap),
     ).length;
-    const blackboardCount = this.store.readBlackboard({
+    const allBlackboard = this.store.readBlackboard({
       includeProvisional: true,
-    }).length;
+    });
+    const blackboardCount = allBlackboard.length;
+    const recentBlackboard = allBlackboard.slice(-12);
     const pendingProposalsCount = this.store
       .listProposals({ status: "pending" })
       .filter((p) => taskMap.get(p.proposedByTaskId)?.status === "integrated")
@@ -1820,10 +2169,15 @@ export class TroopController {
       (t) => t.status === "verifying",
     )?.id;
     const lastDiagnostic = this.lastDiagnostic;
+    const triageContext =
+      run.status === "paused" && run.pauseReason !== undefined
+        ? this.computeTriageContext(run, tasks)
+        : undefined;
     return {
       run,
       tasks,
       blackboardCount,
+      recentBlackboard,
       contractsMarkdown,
       activeWorkers,
       mergeQueueDepth,
@@ -1835,6 +2189,7 @@ export class TroopController {
       ...(activeVerifyingTaskId !== undefined
         ? { activeVerifyingTaskId }
         : {}),
+      ...(triageContext !== undefined ? { triageContext } : {}),
     };
   }
 
@@ -1950,6 +2305,7 @@ export class TroopController {
       taskSummaries.push({
         id: t.id,
         title: t.title,
+        ...(t.phase ? { phase: t.phase } : {}),
         status: t.status,
         ...(summary ? { summary } : {}),
         ...(error ? { error } : {}),
@@ -2025,6 +2381,81 @@ export class TroopController {
     };
   }
 
+  async recordExternalBudget(
+    source: string,
+    delta: Partial<BudgetState>,
+  ): Promise<SwarmRun | null> {
+    return this.withLock(async () => {
+      if (this.closed) return null;
+      const run = this.store.getRun();
+      if (!run) return null;
+
+      const sanitizeNonNegInt = (v: unknown): number =>
+        typeof v === "number" && Number.isFinite(v) && v > 0
+          ? Math.floor(v)
+          : 0;
+      const sanitizeNonNegFloat = (v: unknown): number =>
+        typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0;
+
+      const spawnsDelta = sanitizeNonNegInt(delta.spawnsUsed);
+      const inputDelta = sanitizeNonNegInt(delta.inputTokens);
+      const outputDelta = sanitizeNonNegInt(delta.outputTokens);
+      const costDelta = sanitizeNonNegFloat(delta.estimatedCostUsd);
+
+      if (
+        spawnsDelta === 0 &&
+        inputDelta === 0 &&
+        outputDelta === 0 &&
+        costDelta === 0
+      ) {
+        return run;
+      }
+
+      const nextBudget: BudgetState = {
+        spawnsUsed: run.budget.spawnsUsed + spawnsDelta,
+        inputTokens: run.budget.inputTokens + inputDelta,
+        outputTokens: run.budget.outputTokens + outputDelta,
+        estimatedCostUsd: run.budget.estimatedCostUsd + costDelta,
+      };
+      const updated = this.store.updateRun({ budget: nextBudget });
+      const trimmedSource = source.trim() || "external";
+
+      this.appendAudit({
+        type: "budget_updated",
+        role: "troop-scout",
+        runnerRunId: trimmedSource,
+        usage: {
+          inputTokens: inputDelta,
+          outputTokens: outputDelta,
+          costUsd: costDelta,
+        },
+        totalBudget: updated.budget,
+      });
+      this.emitStateChange();
+
+      if (
+        updated.status === "running" ||
+        updated.status === "verifying_final"
+      ) {
+        const initialTaskCount = this.getInitialTaskCount();
+        const ceiling = checkCeilingsLocked(updated, initialTaskCount);
+        if (ceiling) {
+          const effectiveMaxSpawns = getEffectiveMaxTotalSpawns(
+            updated,
+            initialTaskCount,
+          );
+          const alertMsg =
+            ceiling === "budget_exceeded"
+              ? `Budget ceiling reached after ${trimmedSource} ($${updated.budget.estimatedCostUsd.toFixed(4)} >= $${updated.config.maxBudgetUsd})`
+              : `Spawn ceiling reached after ${trimmedSource} (${updated.budget.spawnsUsed} >= ${effectiveMaxSpawns})`;
+          this.initiateDrainPauseLocked(ceiling, alertMsg);
+        }
+      }
+
+      return this.requireRun();
+    });
+  }
+
   async shutdown(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
@@ -2035,13 +2466,26 @@ export class TroopController {
     await this.bridgeHost.uninstall();
 
     await Promise.allSettled(
-      [
-        this.mergeLanePromise,
-        this.finalVerifyPromise,
-        this.autoHealPromise,
-      ].filter(Boolean) as Promise<void>[],
+      [this.mergeLanePromise, this.finalVerifyPromise].filter(
+        Boolean,
+      ) as Promise<void>[],
     );
     await this.lockChain.catch(() => {});
+    if (this.settledWaiters.length > 0) {
+      let latestRun: SwarmRun | undefined;
+      try {
+        latestRun = this.store.getRun();
+      } catch {
+        // Ignore store read error during shutdown.
+      }
+      const waiters = this.settledWaiters;
+      this.settledWaiters = [];
+      if (latestRun) {
+        for (const resolve of waiters) {
+          resolve(latestRun);
+        }
+      }
+    }
     this.store.close();
   }
 
@@ -2088,8 +2532,7 @@ export class TroopController {
     if (
       activeCount === 0 &&
       !this.mergeLanePromise &&
-      !this.finalVerifyPromise &&
-      !this.autoHealPromise
+      !this.finalVerifyPromise
     ) {
       const pendingReason = this.pendingDrainPauseReason;
       this.pendingDrainPauseReason = null;
@@ -2120,7 +2563,6 @@ export class TroopController {
       !isSettledRunStatus(run.status) ||
       this.mergeLanePromise ||
       this.finalVerifyPromise ||
-      this.autoHealPromise ||
       this.settledWaiters.length === 0
     ) {
       return;
@@ -2140,394 +2582,187 @@ export class TroopController {
     return Math.max(1, initialTasks.length);
   }
 
-  private hydrateAutonomyStateFromEvents(): void {
-    for (const ev of this.store.readEvents()) {
-      if (
-        ev.type === "recovery_action" &&
-        ev.action === "auto_remediation_started" &&
-        ev.details
-      ) {
-        const keyMatch = ev.details.match(/\[key=([^\]]+)\]/);
-        if (keyMatch?.[1]) {
-          this.remediatedKeys.add(keyMatch[1]);
-        }
+  private computeTriageContext(
+    run: SwarmRun,
+    tasks: readonly TaskNode[],
+  ): TroopTriageContext {
+    const pauseReason: PauseReason = run.pauseReason ?? "user";
+    const remediationsUsed = run.autoRemediationsUsed ?? 0;
+    const maxAutoRemediations = run.config.maxAutoRemediations ?? 2;
+    const remediationsRemaining = Math.max(
+      0,
+      maxAutoRemediations - remediationsUsed,
+    );
+    const amendmentsUsed = run.autoAmendmentsUsed ?? 0;
+    const maxAutoAmendments = run.config.maxAutoAmendments ?? 1;
+    const amendmentsRemaining = Math.max(
+      0,
+      maxAutoAmendments - amendmentsUsed,
+    );
+
+    const failedTasks = tasks
+      .filter((t) => t.status === "failed")
+      .map((t) => {
+        const last =
+          t.attempts.length > 0 ? t.attempts[t.attempts.length - 1] : undefined;
+        return {
+          id: t.id,
+          title: t.title,
+          reason: last?.summary ?? "Task failed",
+          ...(last?.outcome ? { lastAttemptOutcome: last.outcome } : {}),
+        };
+      });
+
+    const pendingContractBlockers = this.store.listPendingContractBlockers();
+    const diagnostic = this.lastDiagnostic ?? this.loadPersistedDiagnostic();
+
+    let failureSignature: string | undefined;
+    if (pauseReason === "final_verify_failed") {
+      if (diagnostic) {
+        failureSignature = computeFailureSignature(
+          "final_verify_failed",
+          "final_verify",
+          diagnostic,
+        );
+      }
+    } else if (pauseReason === "task_failed") {
+      if (failedTasks.length > 0) {
+        const sortedFailed = [...failedTasks].sort((a, b) =>
+          a.id.localeCompare(b.id),
+        );
+        const target = sortedFailed.map((t) => t.id).join(",");
+        const errText = sortedFailed
+          .map((t) => `${t.id}:${t.lastAttemptOutcome ?? ""}:${t.reason}`)
+          .join("\n");
+        failureSignature = computeFailureSignature(
+          "task_failed",
+          target,
+          errText,
+        );
+      } else if (diagnostic) {
+        failureSignature = computeFailureSignature(
+          "task_failed",
+          "task_failed",
+          diagnostic,
+        );
+      }
+    } else if (pauseReason === "verifier_escalation") {
+      const escalatedTaskId =
+        this.store.getLastEscalatedTaskId() ??
+        this.lastEscalation?.taskId ??
+        "verifier_escalation";
+      const errText = diagnostic ?? this.lastEscalation?.summary ?? "";
+      failureSignature = computeFailureSignature(
+        "verifier_escalation",
+        escalatedTaskId,
+        errText,
+      );
+    } else if (pauseReason === "contract_amendment") {
+      if (pendingContractBlockers.length > 0) {
+        const target = pendingContractBlockers.map((b) => b.taskId).join(",");
+        const errText = pendingContractBlockers
+          .map((b) => `${b.taskId}:${b.summary}`)
+          .join("\n");
+        failureSignature = computeFailureSignature(
+          "contract_amendment",
+          target,
+          errText,
+        );
+      } else if (diagnostic) {
+        failureSignature = computeFailureSignature(
+          "contract_amendment",
+          "contract_amendment",
+          diagnostic,
+        );
       }
     }
+
+    const stagnated = Boolean(
+      failureSignature &&
+        run.lastFailureSignature &&
+        failureSignature === run.lastFailureSignature,
+    );
+
+    const ceiling = checkCeilingsLocked(run, this.getInitialTaskCount());
+    const isTriageable = TRIAGEABLE_PAUSE_REASONS.has(pauseReason);
+    let humanDecisionRequired: boolean;
+    if (!isTriageable || ceiling !== null) {
+      humanDecisionRequired = true;
+    } else if (pauseReason === "contract_amendment") {
+      humanDecisionRequired =
+        stagnated || remediationsRemaining <= 0 || amendmentsRemaining <= 0;
+    } else if (pauseReason === "task_failed" && failedTasks.length === 0) {
+      humanDecisionRequired = true;
+    } else {
+      humanDecisionRequired = stagnated || remediationsRemaining <= 0;
+    }
+
+    return {
+      pauseReason,
+      remediationsUsed,
+      maxAutoRemediations,
+      remediationsRemaining,
+      amendmentsUsed,
+      maxAutoAmendments,
+      amendmentsRemaining,
+      ...(failureSignature !== undefined ? { failureSignature } : {}),
+      stagnated,
+      humanDecisionRequired,
+      failedTasks,
+      pendingContractBlockers,
+      ...(diagnostic !== undefined ? { diagnostic } : {}),
+    };
   }
 
   private handleFinalVerifyFailedLocked(
     diagnostic: string,
-    failedCommand: string,
-    errorText: string,
+    _failedCommand: string,
+    _errorText: string,
   ): void {
     const live = this.requireRun();
     if (live.status !== "verifying_final") return;
+    // Never overwrite run.lastFailureSignature on pause; persist diagnostic and
+    // transition cleanly to paused so the main window triages with triageContext.
     this.setLastDiagnostic(diagnostic);
-    this.tryStartAutoRemediationLocked("final_verify_failed", {
-      diagnostic,
-      failingTarget: failedCommand,
-      errorText,
-    });
+    this.transitionToPausedLocked("final_verify_failed");
   }
 
   private maybeAutoHealOrPauseLocked(reason: PauseReason): void {
-    if (reason === "contract_amendment") {
-      this.tryStartAutoAmendmentLocked();
-      return;
-    }
-    if (
-      reason === "verifier_escalation" ||
-      reason === "task_failed" ||
-      reason === "final_verify_failed"
-    ) {
-      this.tryStartAutoRemediationLocked(reason);
-      return;
-    }
-    this.transitionToPausedLocked(reason);
-  }
-
-  private tryStartAutoRemediationLocked(
-    reason: "final_verify_failed" | "verifier_escalation" | "task_failed",
-    override?: {
-      diagnostic: string;
-      failingTarget: string;
-      errorText: string;
-    },
-  ): void {
     const run = this.requireRun();
-    if (isRunTerminal(run.status) || this.autoHealPromise) return;
+    if (isRunTerminal(run.status)) return;
 
-    const maxAutoRemediations = run.config.maxAutoRemediations ?? 2;
-    const used = run.autoRemediationsUsed ?? 0;
-    if (maxAutoRemediations <= 0 || used >= maxAutoRemediations) {
-      this.transitionToPausedLocked(reason);
-      return;
-    }
-
-    const ceiling = checkCeilingsLocked(run, this.getInitialTaskCount());
-    if (ceiling) {
-      this.transitionToPausedLocked(ceiling);
-      return;
-    }
-
-    let diagnostic = override?.diagnostic ?? this.lastDiagnostic ?? "";
-    let failingTarget = override?.failingTarget ?? reason;
-    let errorText = override?.errorText ?? diagnostic;
-    let guardKey: string | undefined;
-    let beforeTaskId: string | undefined;
-    let resetFailedTaskId: string | undefined;
-    let auditTaskId: string | undefined;
-
-    if (reason === "verifier_escalation") {
-      const escalatedTaskId =
-        this.lastEscalation?.taskId ?? this.store.getLastEscalatedTaskId();
-      if (!escalatedTaskId) {
-        this.transitionToPausedLocked(reason);
-        return;
-      }
-      const upstreamId = this.lastEscalation?.upstreamTaskId ?? "";
-      guardKey = `escalation:${escalatedTaskId}:${upstreamId}`;
-      if (this.remediatedKeys.has(guardKey)) {
-        this.transitionToPausedLocked(reason);
-        return;
-      }
-      beforeTaskId = escalatedTaskId;
-      auditTaskId = escalatedTaskId;
-      failingTarget = `${escalatedTaskId}:${upstreamId}`;
-      if (!diagnostic) {
-        diagnostic =
-          this.lastEscalation?.summary ??
-          `Verifier escalated task "${escalatedTaskId}" (upstream_bug).`;
-      }
-      errorText = diagnostic;
-    } else if (reason === "task_failed") {
-      const failedTask = this.store
+    if (reason === "task_failed" && !this.lastDiagnostic) {
+      const failedTasks = this.store
         .listTasks()
-        .find((t) => t.status === "failed");
-      if (!failedTask) {
-        this.transitionToPausedLocked(reason);
-        return;
-      }
-      guardKey = `task_failed:${failedTask.id}`;
-      if (this.remediatedKeys.has(guardKey)) {
-        this.transitionToPausedLocked(reason);
-        return;
-      }
-      resetFailedTaskId = failedTask.id;
-      auditTaskId = failedTask.id;
-      failingTarget = failedTask.id;
-      const lastAttempt =
-        failedTask.attempts[failedTask.attempts.length - 1];
-      const retryCtx = this.store.getTaskRetryContext(failedTask.id);
-      const diagLines = [
-        `Task "${failedTask.id}" ("${failedTask.title}") failed after exhausting retries.`,
-        `Owned paths: ${failedTask.ownedPaths.join(", ")}`,
-        lastAttempt
-          ? `Last attempt #${lastAttempt.attempt} outcome: ${lastAttempt.outcome}\n${lastAttempt.summary}`
-          : "",
-        retryCtx?.violatingPaths?.length
-          ? `Scope violating paths: ${retryCtx.violatingPaths.join(", ")}`
-          : "",
-        retryCtx?.failedCommand
-          ? `Failed command: ${retryCtx.failedCommand} (exit ${retryCtx.exitCode ?? "unknown"})`
-          : "",
-      ].filter(Boolean);
-      diagnostic = diagLines.join("\n");
-      errorText = lastAttempt?.summary ?? diagnostic;
-      this.setLastDiagnostic(diagnostic);
-    }
-
-    const failureSignature = computeFailureSignature(
-      reason,
-      failingTarget,
-      errorText,
-    );
-    if (run.lastFailureSignature && run.lastFailureSignature === failureSignature) {
-      const stagnationMsg = `Auto-remediation halted (${reason}): identical failure signature repeated (${failureSignature.slice(0, 12)}).`;
-      this.setLastDiagnostic(`${stagnationMsg}\n${diagnostic}`);
-      this.appendAudit({
-        type: "recovery_action",
-        action: "auto_remediation_stagnation_halted",
-        ...(auditTaskId ? { taskId: auditTaskId } : {}),
-        details: stagnationMsg,
-      });
-      this.emitAlert(stagnationMsg, "warning");
-      this.transitionToPausedLocked(reason);
-      return;
-    }
-
-    if (run.status === "verifying_final") {
-      this.store.updateRun({
-        status: "running",
-        pauseReason: null,
-        autoRemediationsUsed: used + 1,
-        lastFailureSignature: failureSignature,
-      });
-      this.appendAudit({
-        type: "run_status_changed",
-        from: "verifying_final",
-        to: "running",
-        reason: `Auto-remediating ${reason} (${used + 1}/${maxAutoRemediations})`,
-      });
-    } else {
-      this.store.updateRun({
-        autoRemediationsUsed: used + 1,
-        lastFailureSignature: failureSignature,
-      });
-    }
-
-    if (guardKey) {
-      this.remediatedKeys.add(guardKey);
-    }
-
-    const keyTag = guardKey ? ` [key=${guardKey}]` : "";
-    const spendStr = formatUsd(run.budget.estimatedCostUsd);
-    const startMsg = `Auto-remediation ${used + 1}/${maxAutoRemediations} started for ${reason}${auditTaskId ? ` (${auditTaskId})` : ""} (spend: ${spendStr})${keyTag}`;
-    this.appendAudit({
-      type: "recovery_action",
-      action: "auto_remediation_started",
-      ...(auditTaskId ? { taskId: auditTaskId } : {}),
-      details: startMsg,
-    });
-    this.emitAlert(startMsg, "info");
-    this.emitStateChange();
-
-    const diagPromptText = diagnostic;
-    const targetBeforeId = beforeTaskId;
-    const targetFailedId = resetFailedTaskId;
-    const targetAuditTaskId = auditTaskId;
-
-    this.autoHealPromise = (async () => {
-      try {
-        const draft = await diagnoseRunAutonomous(this.host, diagPromptText);
-        if (this.closed) return;
-        const liveRun = this.requireRun();
-        if (
-          liveRun.status !== "running" ||
-          this.pendingDrainPauseReason !== null
-        ) {
-          return;
-        }
-        await applyDiagnosisDraft(this.host, draft, {
-          beforeTaskId: targetBeforeId,
-          resetFailedTaskId: targetFailedId,
-          isAutoRemediation: true,
+        .filter((t) => t.status === "failed");
+      if (failedTasks.length > 0) {
+        const blocks = failedTasks.map((failedTask) => {
+          const lastAttempt =
+            failedTask.attempts[failedTask.attempts.length - 1];
+          const retryCtx = this.store.getTaskRetryContext(failedTask.id);
+          return [
+            `Task "${failedTask.id}" ("${failedTask.title}") failed after exhausting retries.`,
+            `Owned paths: ${failedTask.ownedPaths.join(", ")}`,
+            lastAttempt
+              ? `Last attempt #${lastAttempt.attempt} outcome: ${lastAttempt.outcome}\n${lastAttempt.summary}`
+              : "",
+            retryCtx?.violatingPaths?.length
+              ? `Scope violating paths: ${retryCtx.violatingPaths.join(", ")}`
+              : "",
+            retryCtx?.failedCommand
+              ? `Failed command: ${retryCtx.failedCommand} (exit ${retryCtx.exitCode ?? "unknown"})`
+              : "",
+          ]
+            .filter(Boolean)
+            .join("\n");
         });
-      } catch (err) {
-        if (this.closed) return;
-        const errMsg = err instanceof Error ? err.message : String(err);
-        await this.withLock(async () => {
-          if (this.closed) return;
-          const liveRun = this.requireRun();
-          if (liveRun.status !== "running") {
-            return;
-          }
-          const failDiag = `Auto-remediation for ${reason} rejected/failed: ${errMsg}\n${diagPromptText}`;
-          this.setLastDiagnostic(failDiag);
-          this.appendAudit({
-            type: "recovery_action",
-            action: "auto_remediation_failed",
-            ...(targetAuditTaskId ? { taskId: targetAuditTaskId } : {}),
-            details: errMsg,
-          });
-          this.emitAlert(
-            `Auto-remediation failed (${reason}): ${errMsg}`,
-            "warning",
-          );
-          if (this.pendingDrainPauseReason !== null) {
-            const pending = this.pendingDrainPauseReason;
-            this.pendingDrainPauseReason = null;
-            this.transitionToPausedLocked(pending);
-          } else {
-            this.transitionToPausedLocked(reason);
-          }
-        });
+        this.setLastDiagnostic(blocks.join("\n\n"));
       }
-    })().finally(() => {
-      this.autoHealPromise = null;
-      if (this.closed) return;
-      const live = this.store.getRun();
-      if (live && isSettledRunStatus(live.status)) {
-        this.maybeResolveSettled(live);
-      } else {
-        this.scheduleTick();
-      }
-    });
-  }
-
-  private tryStartAutoAmendmentLocked(): void {
-    const run = this.requireRun();
-    if (isRunTerminal(run.status) || this.autoHealPromise) return;
-
-    const maxAutoAmendments = run.config.maxAutoAmendments ?? 1;
-    const used = run.autoAmendmentsUsed ?? 0;
-    if (maxAutoAmendments <= 0 || used >= maxAutoAmendments) {
-      this.transitionToPausedLocked("contract_amendment");
-      return;
     }
 
-    // Deterministic check BEFORE spawning amend scout: auto-amendment is ONLY
-    // permitted when zero already-integrated tasks are stale.
-    const staleIntegrated = listStaleIntegratedTasksForAmendment(this.host);
-    if (staleIntegrated.length > 0) {
-      const affectedIds = staleIntegrated.map((t) => t.id).join(", ");
-      const msg = `Contract amendment requires human review: ${staleIntegrated.length} already-integrated task(s) would become stale (${affectedIds}).`;
-      const prevDiag = this.lastDiagnostic;
-      this.setLastDiagnostic(prevDiag ? `${msg}\n${prevDiag}` : msg);
-      this.emitAlert(msg, "warning");
-      this.transitionToPausedLocked("contract_amendment");
-      return;
-    }
-
-    const ceiling = checkCeilingsLocked(run, this.getInitialTaskCount());
-    if (ceiling) {
-      this.transitionToPausedLocked(ceiling);
-      return;
-    }
-
-    const spendStr = formatUsd(run.budget.estimatedCostUsd);
-    const startMsg = `Auto-amendment ${used + 1}/${maxAutoAmendments} started (0 integrated tasks affected, spend: ${spendStr})`;
-    this.appendAudit({
-      type: "recovery_action",
-      action: "auto_amendment_started",
-      details: startMsg,
-    });
-    this.emitAlert(startMsg, "info");
-
-    this.autoHealPromise = (async () => {
-      try {
-        const draft = await draftContractAmendmentAutonomous(this.host);
-        if (this.closed) return;
-        const liveRun = this.requireRun();
-        if (
-          liveRun.status !== "running" ||
-          this.pendingDrainPauseReason !== null
-        ) {
-          return;
-        }
-
-        // Re-verify deterministic eligibility after draft completes:
-        // 0 already-integrated tasks stale, 0 reconciliation tasks, protectedPaths untouched.
-        const currentStaleIntegrated =
-          listStaleIntegratedTasksForAmendment(this.host);
-        if (currentStaleIntegrated.length > 0) {
-          throw new Error(
-            `Amendment invalidates ${currentStaleIntegrated.length} already-integrated task(s): ${currentStaleIntegrated.map((t) => t.id).join(", ")}`,
-          );
-        }
-        if (draft.reconciliationTasks.length > 0) {
-          throw new Error(
-            `Amendment requires ${draft.reconciliationTasks.length} reconciliation task(s) for integrated work`,
-          );
-        }
-
-        // Persist the counter before applying so a crash/shutdown after apply
-        // cannot lose the increment and allow extra auto-amendments.
-        await this.withLock(async () => {
-          if (this.closed) return;
-          const currentUsed = this.requireRun().autoAmendmentsUsed ?? 0;
-          this.store.updateRun({ autoAmendmentsUsed: currentUsed + 1 });
-        });
-
-        const applied = await applyContractAmendmentAutonomous(
-          this.host,
-          draft,
-          { whitelistedTaskIds: [] },
-        );
-        await this.withLock(async () => {
-          if (this.closed) return;
-          const appliedMsg = `Auto-applied additive contract amendment v${applied.run.contractVersion - 1} -> v${applied.run.contractVersion}: ${draft.summary}`;
-          this.appendAudit({
-            type: "recovery_action",
-            action: "auto_amendment_applied",
-            details: appliedMsg,
-          });
-          this.emitAlert(appliedMsg, "info");
-          this.emitStateChange();
-        });
-      } catch (err) {
-        if (this.closed) return;
-        const errMsg = err instanceof Error ? err.message : String(err);
-        await this.withLock(async () => {
-          if (this.closed) return;
-          const liveRun = this.requireRun();
-          if (liveRun.status !== "running") {
-            return;
-          }
-          const prevDiag = this.lastDiagnostic;
-          this.setLastDiagnostic(
-            prevDiag
-              ? `Auto-amendment deferred to human review: ${errMsg}\n${prevDiag}`
-              : `Auto-amendment deferred to human review: ${errMsg}`,
-          );
-          this.appendAudit({
-            type: "recovery_action",
-            action: "auto_amendment_rejected",
-            details: errMsg,
-          });
-          this.emitAlert(
-            `Contract amendment requires human review: ${errMsg}`,
-            "warning",
-          );
-          if (this.pendingDrainPauseReason !== null) {
-            const pending = this.pendingDrainPauseReason;
-            this.pendingDrainPauseReason = null;
-            this.transitionToPausedLocked(pending);
-          } else {
-            this.transitionToPausedLocked("contract_amendment");
-          }
-        });
-      }
-    })().finally(() => {
-      this.autoHealPromise = null;
-      if (this.closed) return;
-      const live = this.store.getRun();
-      if (live && isSettledRunStatus(live.status)) {
-        this.maybeResolveSettled(live);
-      } else {
-        this.scheduleTick();
-      }
-    });
+    // Main-window triage delegation: never spawn hidden diagnosis/amendment scouts
+    // and never overwrite run.lastFailureSignature upon pausing.
+    this.transitionToPausedLocked(reason);
   }
 
   private async recycleStalledWorker(info: ChildStallInfo): Promise<void> {

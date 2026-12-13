@@ -1,6 +1,4 @@
 export {
-  TROOP_ALL_SUBCOMMAND_SPECS,
-  TROOP_LEGACY_SUBCOMMAND_SPECS,
   TROOP_SUBCOMMAND_SPECS,
   REMOVED_SUBCOMMAND_HINTS,
   RETIRED_FLAG_HINTS,
@@ -11,15 +9,11 @@ export {
   type TroopCommand,
 } from "./cli/parse.ts";
 export {
-  parseAmendmentFromEditor,
-  parseEditedContractsMarkdown,
-  serializeAmendmentForEditor,
-} from "./cli/editor-codec.ts";
-export {
   extractTaskFailureReason,
   formatAmendmentApplied,
   formatAmendmentDraft,
   formatAuditLogs,
+  formatBlackboardEntries,
   formatContractReviewSummary,
   formatContractsExcerpt,
   formatEffectiveConfig,

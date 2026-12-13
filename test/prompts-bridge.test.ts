@@ -211,26 +211,19 @@ describe("JSON schemas & system prompts", () => {
     assert.equal(VERIFIER_VERDICT_JSON_SCHEMA.type, "object");
   });
 
-  it("includes key RFC-0001 guardrails in role system prompts", () => {
-    assert.match(TROOP_SCOUT_SYSTEM_PROMPT, /Wave-0/i);
-    assert.match(TROOP_SCOUT_SYSTEM_PROMPT, /swarmRecommendation/);
-    assert.match(TROOP_SCOUT_SYSTEM_PROMPT, /suggestedWorktreeSetupCommand/);
-    assert.match(
-      TROOP_SCOUT_SYSTEM_PROMPT,
-      /suggestedWorktreeSetupCommand[\s\S]*npm --prefix[\s\S]*package-lock\.json[\s\S]*pnpm-workspace\.yaml/,
-    );
-    assert.match(TROOP_SCOUT_SYSTEM_PROMPT, /suggestedPreserveVerifyCachePaths/);
-    assert.match(
-      TROOP_SCOUT_SYSTEM_PROMPT,
-      /suggestedPreserveVerifyCachePaths[\s\S]*\.gitignore/,
-    );
+  it("includes key guardrails in role system prompts (RFC-0004 read-only scout researcher + worker/verifier)", () => {
+    assert.match(TROOP_SCOUT_SYSTEM_PROMPT, /read-only codebase researcher/i);
+    assert.match(TROOP_SCOUT_SYSTEM_PROMPT, /read, grep, find, and ls/i);
+    assert.match(TROOP_SCOUT_SYSTEM_PROMPT, /Relevant Files/i);
+    assert.match(TROOP_SCOUT_SYSTEM_PROMPT, /Key Types, Signatures & Contracts/i);
+    assert.match(TROOP_SCOUT_SYSTEM_PROMPT, /Call Sites & Dependencies/i);
+    assert.match(TROOP_SCOUT_SYSTEM_PROMPT, /Risks & Gotchas/i);
+    assert.match(TROOP_SCOUT_SYSTEM_PROMPT, /Suggested File-Ownership Boundaries/i);
+    assert.doesNotMatch(TROOP_SCOUT_SYSTEM_PROMPT, /ScoutDraft/);
     assert.match(TROOP_WORKER_SYSTEM_PROMPT, /ownedPaths/);
     assert.match(TROOP_WORKER_SYSTEM_PROMPT, /contract_blocker/);
     assert.match(TROOP_VERIFIER_SYSTEM_PROMPT, /escalation/);
     assert.match(TROOP_VERIFIER_SYSTEM_PROMPT, /nonBlockingNotes/);
-    assert.match(TROOP_SCOUT_SYSTEM_PROMPT, /semantic slugs/i);
-    assert.match(TROOP_SCOUT_SYSTEM_PROMPT, /complexity/);
-    assert.match(TROOP_SCOUT_SYSTEM_PROMPT, /risk/);
     const taskProps = (
       (SCOUT_DRAFT_JSON_SCHEMA.properties as Record<string, Record<string, unknown>>)
         .tasks.items as Record<string, Record<string, unknown>>

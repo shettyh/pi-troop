@@ -12,13 +12,17 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { getRunBridge, readWorkerBinding } from "../src/bridge.ts";
-import { TroopController } from "../src/controller.ts";
+import {
+  TroopController,
+  type CreateFromPlanTaskInput,
+} from "../src/controller.ts";
 import { buildCleanGitEnv as buildBaseCleanGitEnv } from "../src/io.ts";
 import { UnixSocketBridgeClient } from "../src/ipc-bridge.ts";
 import { FakeRunnerAdapter, type FakeRunHandle } from "../src/runner/fake.ts";
 import { TroopStore, getRunDir, listRuns } from "../src/store.ts";
 import type {
   RunConfig,
+  ScoutTaskDraft,
   SpawnRequest,
   TroopExtensionBinding,
   VerifierVerdict,
@@ -276,6 +280,23 @@ function applyReferenceStepFiles(cwd: string, step: ReferenceWorkerStep): void {
     rmSync(fullPath, { force: true });
   }
   writeFilesMap(cwd, step.files);
+}
+
+function toPlanTaskInput(task: ScoutTaskDraft): CreateFromPlanTaskInput {
+  return {
+    id: task.id,
+    title: task.title,
+    ...(task.phase !== undefined ? { phase: task.phase } : {}),
+    description: task.description,
+    ownedPaths: [...task.ownedPaths],
+    dependsOn: [...task.dependsOn],
+    acceptanceCriteria: [...task.acceptanceCriteria],
+    ...(task.complexity !== undefined ? { complexity: task.complexity } : {}),
+    ...(task.risk !== undefined ? { risk: task.risk } : {}),
+    ...(task.skipPerMergeVerify !== undefined
+      ? { skipPerMergeVerify: task.skipPerMergeVerify }
+      : {}),
+  };
 }
 
 function selectReferenceStep(
@@ -637,8 +658,6 @@ export async function runReferenceSmoke(
       nonBlockingNotes: ["Reference smoke verification passed"],
     };
 
-    let scoutSpawnCount = 0;
-    let amendmentDraftIndex = 0;
     let amendmentsApplied = 0;
     let reloaded = false;
     let udsRequestsVerified = 0;
@@ -703,26 +722,9 @@ export async function runReferenceSmoke(
       handle: FakeRunHandle,
     ): Promise<void> => {
       if (req.agent === "troop-scout") {
-        scoutSpawnCount++;
-        if (scoutSpawnCount === 1) {
-          handle.complete({
-            structuredOutput: scenario.reference.draft,
-            usage: { inputTokens: 1000, outputTokens: 400, costUsd: 0.01 },
-          });
-          return;
-        }
-        const amendPlan = scenario.reference.amendments?.[amendmentDraftIndex];
-        if (!amendPlan) {
-          handle.fail(
-            `Unexpected amendment troop-scout spawn (#${scoutSpawnCount}) in scenario "${scenario.id}"`,
-          );
-          return;
-        }
-        amendmentDraftIndex++;
-        handle.complete({
-          structuredOutput: amendPlan.draft,
-          usage: { inputTokens: 900, outputTokens: 350, costUsd: 0.01 },
-        });
+        handle.fail(
+          `Unexpected troop-scout spawn in RFC-0004 reference smoke for scenario "${scenario.id}"`,
+        );
         return;
       }
 
@@ -799,31 +801,35 @@ export async function runReferenceSmoke(
       onSpawn: handleSpawn,
     });
 
-    const { controller: startedController, draft: scouted } =
-      await TroopController.startScout(scenario.goal, {
-        repoRoot,
-        runner: runner1,
-        worktreeManager: wm,
-        config: configOverrides,
-      });
-    controller = startedController;
-
+    const draft = scenario.reference.draft;
     const rawPerMerge =
       scenario.perMergeVerifyCommands.length > 0
         ? scenario.perMergeVerifyCommands
-        : scouted.suggestedPerMergeVerifyCommands;
+        : draft.suggestedPerMergeVerifyCommands;
     const rawFinal =
       scenario.finalVerifyCommands.length > 0
         ? scenario.finalVerifyCommands
-        : scouted.suggestedFinalVerifyCommands;
+        : draft.suggestedFinalVerifyCommands;
 
-    const freezeOverrides: Partial<RunConfig> = {
+    const runConfigOverrides: Partial<RunConfig> = {
       ...configOverrides,
       perMergeVerifyCommands: sanitizeNestedTestCommands(rawPerMerge),
       finalVerifyCommands: sanitizeNestedTestCommands(rawFinal),
     };
 
-    await controller.approveAndFreeze(scouted, freezeOverrides);
+    controller = await TroopController.createFromPlan(
+      {
+        goal: scenario.goal,
+        contractsMarkdown: draft.contractsMarkdown,
+        tasks: draft.tasks.map(toPlanTaskInput),
+      },
+      {
+        repoRoot,
+        runner: runner1,
+        worktreeManager: wm,
+        config: runConfigOverrides,
+      },
+    );
 
     if (detachedReloadPlan) {
       const survivingTaskId = detachedReloadPlan.survivingTaskId;
@@ -1002,15 +1008,28 @@ export async function runReferenceSmoke(
       amendmentApplyIndex < (scenario.reference.amendments?.length ?? 0)
     ) {
       const amendPlan = scenario.reference.amendments![amendmentApplyIndex++]!;
-      const drafted = await controller.draftAmendment(amendPlan.guidance);
-      await controller.applyAmendment(
-        drafted,
-        amendPlan.whitelistedTaskIds
-          ? { whitelistedTaskIds: amendPlan.whitelistedTaskIds }
-          : undefined,
-      );
+      const whitelistedTaskIds =
+        amendPlan.whitelistedTaskIds ??
+        amendPlan.draft.staleTaskDispositions
+          .filter((d) => d.action === "whitelist")
+          .map((d) => d.taskId);
+      const addTasks = amendPlan.draft.reconciliationTasks.map(toPlanTaskInput);
+      const mutRes = await controller.mutateDag({
+        amendContracts: {
+          contracts: amendPlan.draft.amendedContractsMarkdown,
+          summary: amendPlan.draft.summary,
+          allowBreaking: true,
+          ...(whitelistedTaskIds.length > 0 ? { whitelistedTaskIds } : {}),
+        },
+        ...(addTasks.length > 0 ? { addTasks } : {}),
+        resume: true,
+      });
+      if (!mutRes.ok) {
+        throw new Error(
+          `mutateDag amendment failed for scenario "${scenario.id}": ${mutRes.reason ?? "unknown error"}`,
+        );
+      }
       amendmentsApplied++;
-      await controller.resume();
       settled = await controller.waitUntilSettled();
     }
 

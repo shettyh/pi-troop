@@ -121,7 +121,7 @@ export function assertWizardScopeAllowed(
 }
 
 export interface ResolveRunEffectiveOverridesOptions {
-  /** CLI `--trust-project-commands`: honor untrusted project shell commands for this run. */
+  /** Honor untrusted project shell commands for this run (e.g. via PI_TROOP_TRUST_PROJECT_COMMANDS=1). */
   trustProjectCommands?: boolean;
 }
 
@@ -138,7 +138,8 @@ export interface ResolveRunEffectiveOverridesResult {
  * untrusted project shell commands were explicitly declined.
  *
  * Headless sessions (`!ctx.hasUI`) fail loudly when `.pi/troop.json` contains
- * untrusted shell commands unless `--trust-project-commands` is passed.
+ * untrusted shell commands unless `PI_TROOP_TRUST_PROJECT_COMMANDS=1` (or
+ * `opts.trustProjectCommands`) is set.
  */
 export async function resolveRunEffectiveOverridesWithTrust(
   ctx: ExtensionContext,
@@ -147,8 +148,13 @@ export async function resolveRunEffectiveOverridesWithTrust(
   userConfigOpts?: UserConfigOptions,
   opts?: ResolveRunEffectiveOverridesOptions,
 ): Promise<ResolveRunEffectiveOverridesResult> {
+  const env = userConfigOpts?.env ?? process.env;
+  const trustedViaEnv = env.PI_TROOP_TRUST_PROJECT_COMMANDS === "1";
+  const trustProjectCommandsForRun =
+    opts?.trustProjectCommands === true || trustedViaEnv;
+
   let effective = loadEffectiveConfig(repoRoot, userConfigOpts, {
-    trustProjectCommands: opts?.trustProjectCommands === true,
+    trustProjectCommands: trustProjectCommandsForRun,
   });
   let projectCommandsDeclined = false;
   if (effective.deprecationWarnings.length > 0) {
@@ -158,8 +164,11 @@ export async function resolveRunEffectiveOverridesWithTrust(
     );
   }
   if (effective.projectCommandsTrustedViaFlag) {
+    const sourceLabel = trustedViaEnv
+      ? "PI_TROOP_TRUST_PROJECT_COMMANDS=1"
+      : "trust override";
     ctx.ui.notify(
-      "Honoring project shell commands from .pi/troop.json for this run (--trust-project-commands; trust not persisted).",
+      `Honoring project shell commands from .pi/troop.json for this run (${sourceLabel}; trust not persisted).`,
       "info",
     );
   }
@@ -168,7 +177,7 @@ export async function resolveRunEffectiveOverridesWithTrust(
     const details = formatUntrustedProjectCommandsDetails(untrusted);
     if (!ctx.hasUI) {
       throw new Error(
-        `Refusing to start: .pi/troop.json contains untrusted project shell commands and this session is non-interactive.\n${details}\nRe-run with --trust-project-commands to honor them for this run, trust them once interactively, or remove them from .pi/troop.json.`,
+        `Refusing to start: .pi/troop.json contains untrusted project shell commands and this session is non-interactive.\n${details}\nSet PI_TROOP_TRUST_PROJECT_COMMANDS=1 to honor them for this run, trust them once interactively, or remove them from .pi/troop.json.`,
       );
     }
     const ok = await ctx.ui.confirm(
@@ -204,7 +213,8 @@ export async function resolveRunEffectiveOverridesWithTrust(
  * JSON / CLI keys always win over profile defaults).
  *
  * Headless sessions (`!ctx.hasUI`) fail loudly when `.pi/troop.json` contains
- * untrusted shell commands unless `--trust-project-commands` is passed.
+ * untrusted shell commands unless `PI_TROOP_TRUST_PROJECT_COMMANDS=1` (or
+ * `opts.trustProjectCommands`) is set.
  */
 export async function resolveRunEffectiveOverrides(
   ctx: ExtensionContext,

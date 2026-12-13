@@ -283,7 +283,7 @@ export const DEPRECATED_PERSISTED_KEYS: Readonly<Record<string, string>> =
     workerExecutionMode:
       "the worker execution mode is auto-selected (rpc_detached when pi-subagents advertises suppressNotify, else delegation)",
     maxTotalSpawns:
-      "the spawn ceiling is derived automatically (max(32, tasks x 5)); use maxBudgetUsd for cost control",
+      "spawns are unlimited by default; use maxBudgetUsd for cost control",
     stallTimeoutMs: "stalls are handled by a fixed 2-stage watchdog",
     maxProposedTasksPerRun: "it is a fixed internal safety bound (8)",
     maxProposalDepth: "it is a fixed internal safety bound (2)",
@@ -349,8 +349,8 @@ export type ConfigSource = "default" | "profile" | "global" | "project";
 
 export interface LoadEffectiveConfigOptions {
   /**
-   * Honor untrusted project shell commands for this load only (CLI
-   * `--trust-project-commands`). Trust is not persisted.
+   * Honor untrusted project shell commands for this load only (e.g. via
+   * `PI_TROOP_TRUST_PROJECT_COMMANDS=1`). Trust is not persisted.
    */
   trustProjectCommands?: boolean;
 }
@@ -379,7 +379,7 @@ export interface EffectiveConfigResult {
   /** Non-fatal warnings for retired keys / legacy forms found in config files. */
   deprecationWarnings: string[];
   untrustedProjectShellCommands?: UntrustedProjectShellCommands;
-  /** True when untrusted project shell commands were honored via `--trust-project-commands`. */
+  /** True when untrusted project shell commands were honored via `PI_TROOP_TRUST_PROJECT_COMMANDS=1` or `trustProjectCommands`. */
   projectCommandsTrustedViaFlag?: boolean;
 }
 

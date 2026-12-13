@@ -976,3 +976,57 @@ export function buildFinalVerifierPrompt(
 
   return sections.join("\n\n");
 }
+
+export interface ScoutResearchPromptInput {
+  topic: string;
+  question: string;
+  focusPaths?: readonly string[];
+  subdirPrefix?: string;
+  activeGoal?: string;
+}
+
+export function buildScoutResearchPrompt(
+  input: ScoutResearchPromptInput,
+): string {
+  const sections: string[] = [
+    `# Codebase Research Assignment: ${input.topic.trim()}`,
+    `## Research Question\n${input.question.trim()}`,
+  ];
+
+  if (input.focusPaths && input.focusPaths.length > 0) {
+    const cleaned = input.focusPaths
+      .map((p) => p.trim())
+      .filter((p) => p.length > 0);
+    if (cleaned.length > 0) {
+      sections.push(
+        `## Focus Paths (Inspect First)\n${cleaned.map((p) => `- \`${p}\``).join("\n")}`,
+      );
+    }
+  }
+
+  if (input.subdirPrefix?.trim()) {
+    sections.push(
+      `## Subdirectory Context\nActive working subdirectory: \`${input.subdirPrefix.trim()}\`. Cite all paths as canonical repo-root-relative POSIX paths.`,
+    );
+  }
+
+  if (input.activeGoal?.trim()) {
+    sections.push(
+      `## Active Wave Context\nCurrent wave goal: ${input.activeGoal.trim()}`,
+    );
+  }
+
+  sections.push(
+    [
+      "## Expected Report Format (Concise Structured Markdown)",
+      "- **Summary**: Direct answer to the research question.",
+      "- **Relevant Files**: Repo-root-relative paths and what each file owns.",
+      "- **Key Types, Signatures & Contracts**: Concrete exported types/interfaces/functions relevant to this topic.",
+      "- **Call Sites & Dependencies**: Callers, imports, wiring entrypoints, and related tests.",
+      "- **Risks & Gotchas**: Invariants, edge cases, config/build traps, or breaking-change hazards.",
+      "- **Suggested File-Ownership Boundaries**: Disjoint repo-root-relative path clusters for parallel workers (noting high-contention wiring files).",
+    ].join("\n"),
+  );
+
+  return sections.join("\n\n");
+}

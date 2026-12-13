@@ -1,8 +1,5 @@
 import { randomUUID } from "node:crypto";
-import {
-  computeDynamicMaxTotalSpawns,
-  resolveWorkerModelForTask,
-} from "../config.ts";
+import { resolveWorkerModelForTask } from "../config.ts";
 import {
   countFailedAttempts,
   countInterruptedAttempts,
@@ -36,11 +33,9 @@ import {
 
 export function getEffectiveMaxTotalSpawns(
   run: SwarmRun,
-  initialTaskCount = 1,
-): number {
-  return (
-    run.config.maxTotalSpawns ?? computeDynamicMaxTotalSpawns(initialTaskCount)
-  );
+  _initialTaskCount = 1,
+): number | undefined {
+  return run.config.maxTotalSpawns;
 }
 
 export function checkCeilingsLocked(
@@ -48,7 +43,10 @@ export function checkCeilingsLocked(
   initialTaskCount = 1,
 ): PauseReason | null {
   const effectiveMaxSpawns = getEffectiveMaxTotalSpawns(run, initialTaskCount);
-  if (run.budget.spawnsUsed >= effectiveMaxSpawns) {
+  if (
+    effectiveMaxSpawns !== undefined &&
+    run.budget.spawnsUsed >= effectiveMaxSpawns
+  ) {
     return "spawn_ceiling";
   }
   if (
@@ -487,6 +485,9 @@ export async function dispatchReadyTasksLocked(
 
   const tasks = host.store.listTasks();
   const heldTaskIds = host.store.listHeldTaskIds();
+  for (const id of host.getExtraHeldTaskIds()) {
+    heldTaskIds.add(id);
+  }
   const candidates = selectNextDispatchTasks(tasks, run.config, {
     caseInsensitive: host.worktree.caseInsensitive,
     heldTaskIds,

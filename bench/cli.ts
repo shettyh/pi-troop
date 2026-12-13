@@ -65,7 +65,7 @@ function formatHelpText(): string {
     "  node bench/cli.ts init <scenarioId> [--dir <path>] [--json]",
     "  node bench/cli.ts grade <scenarioId> --repo <path> [--ref <ref>] [--run-id <runId>] [--check-fp] [--json]",
     "  node bench/cli.ts smoke [scenarioId] [--json]",
-    "  node bench/cli.ts scout-eval [--replay] [--case <id1,id2>] [--category <cat1,cat2>] [--model <m>] [--thinking <t>] [--concurrency <n>] [--timeout <ms>] [--out <path>] [--json]",
+    "  node bench/cli.ts scout-eval [--replay] [--case <id1,id2>] [--category <cat1,cat2>] [--model <m>] [--thinking <t>] [--concurrency <n>] [--timeout <ms>] [--pi-subagents <path>] [--out <path>] [--json]",
     "  node bench/cli.ts compare [scenarioId1,scenarioId2] [--arms single,troop-balanced] [--model <m>] [--thinking <t>] [--max-budget <usd>] [--concurrency <n>] [--timeout <ms>] [--force-swarm] [--check-fp] [--pi-subagents <path>] [--out <path>] [--json]",
     "  node bench/cli.ts help",
     "",
@@ -395,8 +395,8 @@ export async function runCli(
         const escapedGoal = singleLineGoal
           .replace(/\\/g, "\\\\")
           .replace(/"/g, '\\"');
-        const troopCommand = `/troop run "${escapedGoal}"`;
-        const gradeCommand = `node ${shellQuote(cliPath)} grade ${scenario.id} --repo ${shellQuote(repoRoot)} --ref troop/<runId>/integration`;
+        const troopCommand = `/troop "${escapedGoal}"`;
+        const gradeCommand = `node ${shellQuote(cliPath)} grade ${scenario.id} --repo ${shellQuote(repoRoot)}`;
 
         if (parsed.booleans.has("--json")) {
           writeOut(
@@ -425,8 +425,9 @@ export async function runCli(
           "Live Pi dogfooding instructions:",
           `  1. cd ${shellQuote(repoRoot)}`,
           `  2. pi -e ${shellQuote(piTroopRoot)}`,
-          `  3. ${troopCommand}`,
-          "  4. Grade the integration branch (or omit --ref after /troop apply):",
+          `  3. Paste the goal directly in Pi, or use the interactive shortcut:`,
+          `     ${troopCommand}`,
+          "  4. Grade HEAD (after auto-apply) or pass --ref troop/<runId>/integration:",
           `     ${gradeCommand}`,
           "",
         ];
@@ -547,6 +548,7 @@ export async function runCli(
             "--thinking",
             "--concurrency",
             "--timeout",
+            "--pi-subagents",
             "--out",
           ]),
           new Set(["--replay", "--json"]),
@@ -605,6 +607,9 @@ export async function runCli(
             : {}),
           ...(concurrency !== undefined ? { concurrency } : {}),
           ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          ...(parsed.values.get("--pi-subagents")
+            ? { piSubagentsPath: parsed.values.get("--pi-subagents") }
+            : {}),
           onCaseFinished: (res, done, total) => {
             if (!jsonMode && mode === "live") {
               const status = res.score

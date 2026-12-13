@@ -1,54 +1,31 @@
-import {
-  MAX_SUBAGENT_TIMEOUT_MS,
-  VALID_PROFILES,
-  VALID_PROPOSAL_POLICIES,
-} from "../config.ts";
-import type {
-  ProposalPolicy,
-  RoleModelOverride,
-  RunConfig,
-  TroopProfile,
-  TroopRole,
-} from "../types.ts";
-import {
-  parseModelThinkingSpec,
-  parseToolBudgetValue,
-} from "../user-config.ts";
-import type { ApplyIntegrationMode } from "../worktree.ts";
-
 export interface SubcommandSpec {
   name: string;
   usage: string;
   description: string;
 }
 
-const PLAN_RUN_PRIMARY_FLAGS =
-  "[--plan] [--no-apply] [--yes] [--profile <fast|balanced|thorough>] [--max-budget <usd|none>] [--concurrency <n>] [--trust-project-commands]";
-
-const PLAN_RUN_COMMON_FLAGS =
-  "[--profile <fast|balanced|thorough>] [--concurrency <n>] [--max-budget <usd|none>] [--force-swarm] [--trust-project-commands] [--subagent-timeout <ms|none>] [--scout-tool-budget <soft/hard|hard|none>] [--verifier-tool-budget <soft/hard|hard|none>] [--no-verifier] [--proposal-policy <human_gate|auto_admit>] [--scout-model <m[:t]>] [--worker-model <m[:t]>] [--verifier-model <m[:t]>]";
-
 export const TROOP_SUBCOMMAND_SPECS: readonly SubcommandSpec[] = Object.freeze([
   {
     name: "status",
-    usage: "/troop status [taskId] [--logs [limit]]",
+    usage: "/troop status [taskRef] [--logs [limit]]",
     description:
-      "Show run status, tasks with failure reasons, and budget; pass a taskId for task details or --logs for recent audit events",
+      "Show wave status, phases, tasks with failure reasons, and budget; pass a taskRef for task details or --logs for audit events",
   },
   {
     name: "diff",
-    usage: "/troop diff [taskId]",
+    usage: "/troop diff [taskRef]",
     description: "Show diff for the integration branch or a specific task",
   },
   {
     name: "undo",
     usage: "/troop undo",
-    description: "Safely revert the most recently auto-applied swarm wave",
+    description: "Safely revert the most recently applied swarm wave",
   },
   {
     name: "stop",
     usage: "/troop stop [--force]",
-    description: "Stop the active swarm run immediately (alias: exit)",
+    description:
+      "Immediately abort the active wave (--force also cleans worktrees & branches; alias: exit)",
   },
   {
     name: "configure",
@@ -59,105 +36,97 @@ export const TROOP_SUBCOMMAND_SPECS: readonly SubcommandSpec[] = Object.freeze([
   },
   {
     name: "help",
-    usage: "/troop help [--all]",
-    description:
-      "Show /troop command help (--all includes headless/scripting aliases)",
+    usage: "/troop help",
+    description: "Show /troop command and orchestrator tool overview",
   },
 ]);
 
-/** Minimal headless/scripting aliases (shown only by `/troop help --all`). */
-export const TROOP_LEGACY_SUBCOMMAND_SPECS: readonly SubcommandSpec[] =
-  Object.freeze([
-    {
-      name: "plan",
-      usage: `/troop plan <goal> ${PLAN_RUN_COMMON_FLAGS}`,
-      description:
-        'Alias for /troop "<goal>" --plan: scout, review contracts, then run and auto-apply on approval',
-    },
-    {
-      name: "run",
-      usage: `/troop run <goal> [--yes] [--plan] [--no-apply] ${PLAN_RUN_COMMON_FLAGS}`,
-      description:
-        'Alias for /troop "<goal>" (contract review unless --yes)',
-    },
-    {
-      name: "approve",
-      usage: "/troop approve",
-      description:
-        "Approve and freeze the pending contract_review draft and start the swarm (headless)",
-    },
-    {
-      name: "apply",
-      usage: "/troop apply [auto|ff|merge|cherry-pick|branch] [branchName]",
-      description: "Manually land a completed run's integration branch",
-    },
-    {
-      name: "pause",
-      usage: "/troop pause [--stop-active]",
-      description:
-        "Pause dispatching (drains active workers unless --stop-active)",
-    },
-    {
-      name: "resume",
-      usage:
-        '/troop resume [--max-budget <usd|none>] [--max-spawns <n|none>] [--worktree-setup "<cmd>"]',
-      description:
-        "Resume a paused run (optionally raising caps or setting a worktree setup command)",
-    },
-    {
-      name: "abort",
-      usage: "/troop abort",
-      description: "Abort the active swarm run (scripted alias of /troop stop)",
-    },
-    {
-      name: "clean",
-      usage: "/troop clean [--delete-branches]",
-      description: "Clean up worktrees and temporary refs for the run",
-    },
-  ]);
-
-export const TROOP_ALL_SUBCOMMAND_SPECS: readonly SubcommandSpec[] =
-  Object.freeze([...TROOP_SUBCOMMAND_SPECS, ...TROOP_LEGACY_SUBCOMMAND_SPECS]);
-
 /**
- * Manual DAG-surgery subcommands removed by RFC-0003 Option A, mapped to the
- * replacement surfaced in the parse error.
+ * Legacy and retired slash subcommands, mapped to their RFC-0004 replacement
+ * surfaced cleanly at parse time.
  */
 export const REMOVED_SUBCOMMAND_HINTS: Readonly<Record<string, string>> =
   Object.freeze({
+    plan: 'Use /troop --plan "<goal>" in chat (or ask Pi to plan and confirm before calling troop_dispatch).',
+    run: 'Use /troop "<goal>" in chat, or ask Pi directly (headless: pass the prompt to `pi -p` so Pi calls troop_scout + troop_dispatch).',
+    approve:
+      "Plans are now confirmed conversationally in chat and launched directly via troop_dispatch.",
+    apply:
+      'Ask Pi to land the wave via troop_control(action: "apply") (or inspect first with /troop diff).',
+    pause:
+      'Ask Pi to pause the wave via troop_control(action: "pause") (or use /troop stop to abort).',
+    resume:
+      'Ask Pi to resume the wave via troop_control(action: "resume") or mutate and resume via troop_update.',
+    abort:
+      "Use /troop stop (add --force to also clean worktrees and branches).",
+    clean:
+      "Use /troop stop --force to abort and clean up worktrees and branches (clean landings clean up automatically).",
     "add-task":
-      'Describe the missing work to Pi in chat (it can start a follow-up wave), or start a new run with /troop "<goal>".',
-    fail: "Use /troop stop to end the run (add --force to also clean worktrees and branches).",
+      "Describe the new task or flow to Pi in chat — it will add it atomically via troop_update.",
+    fail: "Use /troop stop to end the wave (add --force to also clean worktrees and branches).",
     review:
-      "Run bare /troop to reopen contract review (headless: /troop approve or /troop abort).",
-    inspect: "Use /troop status <taskId>.",
-    logs: "Use /troop status --logs [limit].",
+      "Review contracts and tasks directly in chat with Pi before troop_dispatch.",
+    inspect:
+      "Use /troop status [taskRef] (or ask Pi to inspect via troop_inspect).",
+    logs: "Use /troop status --logs [limit] (or troop_inspect(action: \"logs\")).",
     retry:
-      'Run bare /troop for recovery actions on a paused run, or ask Pi naturally (e.g. "retry task <id> with a hint").',
-    skip: 'Run bare /troop for recovery actions on a paused run, or ask Pi naturally (e.g. "skip task <id>").',
+      "Ask Pi in chat to retry the task (with optional hint or expanded ownedPaths) via troop_update.",
+    skip: "Ask Pi in chat to skip the task via troop_update.",
     proposals:
-      "Run bare /troop to review pending task proposals, or ask Pi to approve/reject them.",
+      "Ask Pi in chat to review and approve/reject pending worker proposals via troop_update.",
     amend:
-      "Run bare /troop to review a pending contract amendment, or ask Pi naturally.",
+      "Ask Pi in chat to amend contracts.md atomically via troop_update.",
     diagnose:
-      "Diagnosis and remediation run automatically; run bare /troop for recovery actions, or ask Pi naturally.",
+      "Pi triages failures directly via troop_inspect + troop_update.",
     steer:
-      'Tell Pi in chat what the worker should change (e.g. "tell task <id> to use the new API").',
+      'Tell Pi in chat what the worker should change — it will steer the task via troop_update.',
   });
 
-/** CLI flags retired by RFC-0003 Phase B, mapped to their replacement. */
+/** Retired goal-command CLI flags, mapped to their RFC-0004 replacement. */
 export const RETIRED_FLAG_HINTS: Readonly<Record<string, string>> =
   Object.freeze({
     "--worker-mode":
-      "the worker execution mode is auto-selected (rpc_detached when pi-subagents supports it, else delegation)",
+      "worker execution mode is auto-selected (rpc_detached when pi-subagents supports it, else delegation)",
     "--scout-thinking":
-      "use inline thinking on the model, e.g. --scout-model provider/model:high, or --profile",
+      "configure scout.model via /troop configure set scout.model provider/model:high",
     "--worker-thinking":
-      "use inline thinking on the model, e.g. --worker-model provider/model:high, or --profile",
+      "configure worker.model via /troop configure set worker.model provider/model:high",
     "--verifier-thinking":
-      "use inline thinking on the model, e.g. --verifier-model provider/model:high, or --profile",
+      "configure verifier.model via /troop configure set verifier.model provider/model:high",
     "--max-spawns":
-      "the spawn ceiling is derived automatically; use --max-budget for cost control",
+      "spawns are unlimited by default; use maxBudgetUsd via /troop configure or troop_dispatch for cost control",
+    "--force-swarm":
+      "Pi decides directly in the main window when to call troop_dispatch; just ask Pi to dispatch a swarm wave",
+    "--no-apply":
+      "configure autoApply via /troop configure or ask Pi to pass autoApply: false to troop_dispatch",
+    "--apply":
+      "configure autoApply via /troop configure or ask Pi to pass autoApply: true to troop_dispatch",
+    "--yes":
+      "omit --plan (or set profile=balanced/fast in /troop configure) so Pi dispatches directly without gating",
+    "-y": "omit --plan (or set profile=balanced/fast in /troop configure) so Pi dispatches directly without gating",
+    "--profile": "set profile via /troop configure set profile <fast|balanced|thorough>",
+    "--concurrency":
+      "set maxConcurrency via /troop configure set maxConcurrency <n>",
+    "--max-budget":
+      "set maxBudgetUsd via /troop configure or mention your budget cap in chat for troop_dispatch",
+    "--trust-project-commands":
+      "confirm interactively on troop_dispatch, or set PI_TROOP_TRUST_PROJECT_COMMANDS=1 in headless mode",
+    "--no-verifier":
+      "verification policy is controlled by profile/verifierPolicy via /troop configure",
+    "--proposal-policy":
+      "set proposalPolicy via /troop configure set proposalPolicy <human_gate|auto_admit>",
+    "--subagent-timeout":
+      "set subagentTimeoutMs via /troop configure set subagentTimeoutMs <ms|none>",
+    "--scout-model":
+      "set scout.model via /troop configure set scout.model <provider/model[:thinking]>",
+    "--worker-model":
+      "set worker.model via /troop configure set worker.model <provider/model[:thinking]>",
+    "--verifier-model":
+      "set verifier.model via /troop configure set verifier.model <provider/model[:thinking]>",
+    "--scout-tool-budget":
+      "troop_scout queries are read-only and unbounded by default",
+    "--verifier-tool-budget":
+      "set verifierToolBudget via /troop configure set verifierToolBudget <soft/hard|hard|none>",
   });
 
 function removedSubcommandError(sub: string): TroopCommand {
@@ -168,26 +137,10 @@ function removedSubcommandError(sub: string): TroopCommand {
 }
 
 export type TroopCommand =
-  | { kind: "help"; all?: boolean }
+  | { kind: "help" }
+  | { kind: "goal"; goal: string; plan: boolean }
   | { kind: "undo" }
   | { kind: "stop"; force: boolean }
-  | {
-      kind: "plan";
-      goal: string;
-      configOverrides: Partial<RunConfig>;
-      trustProjectCommands?: true;
-      forceSwarm?: true;
-    }
-  | {
-      kind: "run";
-      goal: string;
-      yes: boolean;
-      configOverrides: Partial<RunConfig>;
-      trustProjectCommands?: true;
-      forceSwarm?: true;
-      /** True when --yes/-y was passed explicitly (suppresses profile plan gate). */
-      explicitYes?: true;
-    }
   | { kind: "configure"; action: "wizard" }
   | { kind: "configure"; action: "show" }
   | {
@@ -208,23 +161,8 @@ export type TroopCommand =
       action: "reset";
       scope: "global" | "project";
     }
-  | { kind: "approve" }
   | { kind: "status"; taskId?: string; logs?: true; limit?: number }
   | { kind: "diff"; taskId?: string }
-  | {
-      kind: "apply";
-      mode?: ApplyIntegrationMode | "auto";
-      branchName?: string;
-    }
-  | { kind: "pause"; stopActive: boolean }
-  | {
-      kind: "resume";
-      maxBudgetUsd?: number | null;
-      maxTotalSpawns?: number | null;
-      worktreeSetupCommand?: string;
-    }
-  | { kind: "abort" }
-  | { kind: "clean"; deleteBranches: boolean }
   | { kind: "error"; message: string };
 
 interface DetailedToken {
@@ -317,306 +255,50 @@ function parsePositiveInt(
   return { ok: true, value: n };
 }
 
-function parseClearablePositiveInt(
-  raw: string | undefined,
-  flag: string,
-  max?: number,
-): ParseResult<number | null> {
-  const errMsg =
-    max !== undefined
-      ? `${flag} requires an integer between 1 and ${max} or none/unlimited`
-      : `${flag} requires a positive integer or none/unlimited`;
-  if (raw === undefined || raw.trim().length === 0) {
-    return {
-      ok: false,
-      error: errMsg,
-    };
-  }
-  const trimmed = raw.trim();
-  const lower = trimmed.toLowerCase();
-  if (lower === "none" || lower === "unlimited") {
-    return { ok: true, value: null };
-  }
-  if (!/^\d+$/.test(trimmed)) {
-    return {
-      ok: false,
-      error: errMsg,
-    };
-  }
-  const n = Number(trimmed);
-  if (!Number.isSafeInteger(n) || n < 1 || (max !== undefined && n > max)) {
-    return {
-      ok: false,
-      error: errMsg,
-    };
-  }
-  return { ok: true, value: n };
-}
-
-function parseClearablePositiveNumber(
-  raw: string | undefined,
-  flag: string,
-): ParseResult<number | null> {
-  if (raw === undefined || raw.trim().length === 0) {
-    return {
-      ok: false,
-      error: `${flag} requires a positive number or none/unlimited`,
-    };
-  }
-  const trimmed = raw.trim();
-  const lower = trimmed.toLowerCase();
-  if (lower === "none" || lower === "unlimited") {
-    return { ok: true, value: null };
-  }
-  const n = Number(trimmed);
-  if (!Number.isFinite(n) || n <= 0) {
-    return {
-      ok: false,
-      error: `${flag} requires a positive number or none/unlimited`,
-    };
-  }
-  return { ok: true, value: n };
-}
-
-const VALID_PROPOSAL_POLICY_SET = new Set<string>(VALID_PROPOSAL_POLICIES);
-const VALID_PROFILE_SET = new Set<string>(VALID_PROFILES);
-
-function parseEnumFlag<T extends string>(
-  raw: string | undefined,
-  flag: string,
-  allowed: readonly T[],
-  allowedSet: ReadonlySet<string>,
-): ParseResult<T> {
-  if (raw === undefined || raw.length === 0) {
-    return {
-      ok: false,
-      error: `${flag} requires a value: ${allowed.join(" or ")}`,
-    };
-  }
-  if (!allowedSet.has(raw)) {
-    return {
-      ok: false,
-      error: `Invalid ${flag} "${raw}". Expected one of: ${allowed.join(", ")}`,
-    };
-  }
-  return { ok: true, value: raw as T };
-}
-
-const ROLE_MODEL_FLAGS: Readonly<Record<string, TroopRole>> = Object.freeze({
-  "--scout-model": "troop-scout",
-  "--worker-model": "troop-worker",
-  "--verifier-model": "troop-verifier",
-});
-
-function applyRoleModelFlag(
-  configOverrides: Partial<RunConfig>,
-  role: TroopRole,
-  flag: string,
-  raw: string | undefined,
-): { ok: true } | { ok: false; error: string } {
-  if (raw === undefined || raw.trim().length === 0) {
-    return {
-      ok: false,
-      error: `${flag} requires a model specification (e.g. provider/model, provider/model:high, or inherit)`,
-    };
-  }
-  let spec;
-  try {
-    spec = parseModelThinkingSpec(raw);
-  } catch (err) {
-    return {
-      ok: false,
-      error: `${flag}: ${err instanceof Error ? err.message : String(err)}`,
-    };
-  }
-  configOverrides.roleModels = configOverrides.roleModels ?? {};
-  const existing: RoleModelOverride = {
-    ...(configOverrides.roleModels[role] ?? {}),
-  };
-  if (spec.clear) {
-    existing.model = undefined;
-    existing.thinking = undefined;
-  } else {
-    existing.model = spec.model;
-    existing.thinking = spec.thinking;
-  }
-  configOverrides.roleModels[role] = existing;
-  return { ok: true };
-}
-
-const TOOL_BUDGET_FLAGS: Readonly<
-  Record<string, "scoutToolBudget" | "verifierToolBudget">
-> = Object.freeze({
-  "--scout-tool-budget": "scoutToolBudget",
-  "--verifier-tool-budget": "verifierToolBudget",
-});
-
-function applyToolBudgetFlag(
-  configOverrides: Partial<RunConfig>,
-  field: "scoutToolBudget" | "verifierToolBudget",
-  flag: string,
-  raw: string | undefined,
-): { ok: true } | { ok: false; error: string } {
-  if (raw === undefined || raw.trim().length === 0) {
-    return {
-      ok: false,
-      error: `${flag} requires a tool budget (<soft>/<hard>, <hard>, or none/unlimited)`,
-    };
-  }
-  let parsed;
-  try {
-    parsed = parseToolBudgetValue(raw, field);
-  } catch (err) {
-    return {
-      ok: false,
-      error: `${flag}: ${err instanceof Error ? err.message : String(err)}`,
-    };
-  }
-  configOverrides[field] = parsed ?? undefined;
-  return { ok: true };
-}
-
 function splitFlagEquals(tok: string): { flag: string; inlineValue?: string } {
   const eq = tok.indexOf("=");
   if (eq === -1) return { flag: tok };
   return { flag: tok.slice(0, eq), inlineValue: tok.slice(eq + 1) };
 }
 
-function parsePlanOrRun(
-  sub: "default" | "plan" | "run",
-  rest: readonly DetailedToken[],
-): TroopCommand {
-  const configOverrides: Partial<RunConfig> = {};
+function parseGoalShortcut(tokens: readonly DetailedToken[]): TroopCommand {
   const goalParts: string[] = [];
-  let yes = sub === "default";
-  let explicitYes = false;
-  let trustProjectCommands = false;
-  let forceSwarm = false;
-  let forcePlan = sub === "plan";
+  let plan = false;
 
-  for (let i = 0; i < rest.length; i++) {
-    const { value: tok, quoted } = rest[i];
+  for (let i = 0; i < tokens.length; i++) {
+    const { value: tok, quoted } = tokens[i];
     if (quoted) {
       goalParts.push(tok);
       continue;
     }
-    const { flag, inlineValue } = splitFlagEquals(tok);
-    const readInlineOrNext = (): string | undefined =>
-      inlineValue !== undefined ? inlineValue : rest[++i]?.value;
-
+    const { flag } = splitFlagEquals(tok);
+    if (tok === "--plan") {
+      plan = true;
+      continue;
+    }
     if (Object.hasOwn(RETIRED_FLAG_HINTS, flag)) {
       return {
         kind: "error",
         message: `Flag ${flag} was retired: ${RETIRED_FLAG_HINTS[flag]}.`,
       };
     }
-
-    if (flag === "--concurrency") {
-      const parsed = parsePositiveInt(readInlineOrNext(), "--concurrency");
-      if (!parsed.ok) return { kind: "error", message: parsed.error };
-      configOverrides.maxConcurrency = parsed.value;
-    } else if (flag === "--profile") {
-      const parsed = parseEnumFlag<TroopProfile>(
-        readInlineOrNext(),
-        "--profile",
-        VALID_PROFILES,
-        VALID_PROFILE_SET,
-      );
-      if (!parsed.ok) return { kind: "error", message: parsed.error };
-      configOverrides.profile = parsed.value;
-    } else if (tok === "--trust-project-commands") {
-      trustProjectCommands = true;
-    } else if (tok === "--force-swarm") {
-      forceSwarm = true;
-    } else if (flag === "--max-budget") {
-      const parsed = parseClearablePositiveNumber(
-        readInlineOrNext(),
-        "--max-budget",
-      );
-      if (!parsed.ok) return { kind: "error", message: parsed.error };
-      configOverrides.maxBudgetUsd = parsed.value ?? undefined;
-    } else if (flag === "--subagent-timeout") {
-      const parsed = parseClearablePositiveInt(
-        readInlineOrNext(),
-        "--subagent-timeout",
-        MAX_SUBAGENT_TIMEOUT_MS,
-      );
-      if (!parsed.ok) return { kind: "error", message: parsed.error };
-      configOverrides.subagentTimeoutMs = parsed.value ?? undefined;
-    } else if (tok === "--no-verifier") {
-      configOverrides.requireFreshVerifier = false;
-    } else if (sub !== "plan" && tok === "--plan") {
-      forcePlan = true;
-      yes = false;
-    } else if (sub !== "plan" && tok === "--no-apply") {
-      configOverrides.autoApply = false;
-    } else if (sub !== "plan" && tok === "--apply") {
-      configOverrides.autoApply = true;
-    } else if (flag === "--proposal-policy") {
-      const parsed = parseEnumFlag<ProposalPolicy>(
-        readInlineOrNext(),
-        "--proposal-policy",
-        VALID_PROPOSAL_POLICIES,
-        VALID_PROPOSAL_POLICY_SET,
-      );
-      if (!parsed.ok) return { kind: "error", message: parsed.error };
-      configOverrides.proposalPolicy = parsed.value;
-    } else if (Object.hasOwn(TOOL_BUDGET_FLAGS, flag)) {
-      const res = applyToolBudgetFlag(
-        configOverrides,
-        TOOL_BUDGET_FLAGS[flag],
-        flag,
-        readInlineOrNext(),
-      );
-      if (!res.ok) return { kind: "error", message: res.error };
-    } else if (Object.hasOwn(ROLE_MODEL_FLAGS, flag)) {
-      const res = applyRoleModelFlag(
-        configOverrides,
-        ROLE_MODEL_FLAGS[flag],
-        flag,
-        readInlineOrNext(),
-      );
-      if (!res.ok) return { kind: "error", message: res.error };
-    } else if (sub !== "plan" && (tok === "--yes" || tok === "-y")) {
-      yes = true;
-      explicitYes = true;
-    } else if (tok.startsWith("-")) {
-      const cmdLabel = sub === "default" ? "/troop" : `/troop ${sub}`;
-      return { kind: "error", message: `Unknown flag "${tok}" for ${cmdLabel}` };
-    } else {
-      goalParts.push(tok);
+    if (tok.startsWith("-")) {
+      return {
+        kind: "error",
+        message: `Unknown flag "${tok}" for /troop. Usage: /troop [--plan] "<goal>"`,
+      };
     }
+    goalParts.push(tok);
   }
 
   const goal = goalParts.join(" ").trim();
   if (!goal) {
-    const usage =
-      sub === "default"
-        ? `Usage: /troop "<goal>" ${PLAN_RUN_PRIMARY_FLAGS} (advanced: /troop help --all)`
-        : `Usage: /troop ${sub} <goal>${sub === "run" ? " [--yes] [--plan] [--no-apply]" : ""} ${PLAN_RUN_COMMON_FLAGS}`;
-    return { kind: "error", message: usage };
-  }
-
-  if (forcePlan) {
-    const planCmd: Extract<TroopCommand, { kind: "plan" }> = {
-      kind: "plan",
-      goal,
-      configOverrides,
+    return {
+      kind: "error",
+      message: 'Usage: /troop [--plan] "<goal>"',
     };
-    if (trustProjectCommands) planCmd.trustProjectCommands = true;
-    if (forceSwarm) planCmd.forceSwarm = true;
-    return planCmd;
   }
-  const cmd: Extract<TroopCommand, { kind: "run" }> = {
-    kind: "run",
-    goal,
-    yes,
-    configOverrides,
-  };
-  if (trustProjectCommands) cmd.trustProjectCommands = true;
-  if (forceSwarm) cmd.forceSwarm = true;
-  if (explicitYes) cmd.explicitYes = true;
-  return cmd;
+  return { kind: "goal", goal, plan };
 }
 
 function extractConfigureScope(
@@ -695,21 +377,7 @@ function parseConfigureCommand(rest: readonly string[]): TroopCommand {
   };
 }
 
-const VALID_APPLY_MODES = new Set<ApplyIntegrationMode | "auto">([
-  "auto",
-  "ff",
-  "merge",
-  "cherry-pick",
-  "branch",
-]);
-
-const ZERO_ARG_COMMANDS = new Set<"approve" | "abort" | "undo">([
-  "approve",
-  "abort",
-  "undo",
-]);
-
-const STATUS_USAGE = "Usage: /troop status [taskId] [--logs [limit]]";
+const STATUS_USAGE = "Usage: /troop status [taskRef] [--logs [limit]]";
 
 function parseStatusCommand(rest: readonly string[]): TroopCommand {
   let taskId: string | undefined;
@@ -721,7 +389,11 @@ function parseStatusCommand(rest: readonly string[]): TroopCommand {
     if (flag === "--logs") {
       logs = true;
       let raw = inlineValue;
-      if (raw === undefined && rest[i + 1] !== undefined && /^\d+$/.test(rest[i + 1])) {
+      if (
+        raw === undefined &&
+        rest[i + 1] !== undefined &&
+        /^\d+$/.test(rest[i + 1])
+      ) {
         raw = rest[++i];
       }
       if (raw !== undefined) {
@@ -748,7 +420,7 @@ function parseStatusCommand(rest: readonly string[]): TroopCommand {
   if (taskId !== undefined && logs) {
     return {
       kind: "error",
-      message: `Pass either a taskId or --logs, not both. ${STATUS_USAGE}`,
+      message: `Pass either a taskRef or --logs, not both. ${STATUS_USAGE}`,
     };
   }
   const cmd: Extract<TroopCommand, { kind: "status" }> = { kind: "status" };
@@ -771,7 +443,7 @@ export function parseTroopCommand(args: string): TroopCommand {
 
   const [first, ...restDetailed] = tokens;
   if (first.quoted) {
-    return parsePlanOrRun("default", tokens);
+    return parseGoalShortcut(tokens);
   }
 
   const sub = first.value;
@@ -781,13 +453,6 @@ export function parseTroopCommand(args: string): TroopCommand {
     return removedSubcommandError(sub);
   }
 
-  if (ZERO_ARG_COMMANDS.has(sub as "approve" | "abort" | "undo")) {
-    if (rest.length > 0) {
-      return { kind: "error", message: `Usage: /troop ${sub}` };
-    }
-    return { kind: sub as "approve" | "abort" | "undo" };
-  }
-
   switch (sub) {
     case "help":
     case "--help":
@@ -795,10 +460,14 @@ export function parseTroopCommand(args: string): TroopCommand {
       if (rest.length === 0) {
         return { kind: "help" };
       }
-      if (rest.length === 1 && (rest[0] === "--all" || rest[0] === "-a")) {
-        return { kind: "help", all: true };
+      return { kind: "error", message: "Usage: /troop help" };
+    }
+
+    case "undo": {
+      if (rest.length > 0) {
+        return { kind: "error", message: "Usage: /troop undo" };
       }
-      return { kind: "error", message: "Usage: /troop help [--all]" };
+      return { kind: "undo" };
     }
 
     case "stop":
@@ -817,10 +486,6 @@ export function parseTroopCommand(args: string): TroopCommand {
       return { kind: "stop", force };
     }
 
-    case "plan":
-    case "run":
-      return parsePlanOrRun(sub, restDetailed);
-
     case "configure":
       return parseConfigureCommand(rest);
 
@@ -829,119 +494,9 @@ export function parseTroopCommand(args: string): TroopCommand {
 
     case "diff":
       if (rest.length > 1 || (rest[0] && rest[0].startsWith("-"))) {
-        return { kind: "error", message: "Usage: /troop diff [taskId]" };
+        return { kind: "error", message: "Usage: /troop diff [taskRef]" };
       }
       return rest[0] ? { kind: "diff", taskId: rest[0] } : { kind: "diff" };
-
-    case "apply": {
-      if (rest.length === 0) {
-        return { kind: "apply" };
-      }
-      const mode = rest[0] as ApplyIntegrationMode | "auto";
-      if (!VALID_APPLY_MODES.has(mode)) {
-        return {
-          kind: "error",
-          message: `Invalid apply mode "${rest[0]}". Expected one of: auto, ff, merge, cherry-pick, branch`,
-        };
-      }
-      if (rest.length > 2) {
-        return {
-          kind: "error",
-          message:
-            "Usage: /troop apply [auto|ff|merge|cherry-pick|branch] [branchName]",
-        };
-      }
-      return rest[1]
-        ? { kind: "apply", mode, branchName: rest[1] }
-        : { kind: "apply", mode };
-    }
-
-    case "pause": {
-      let stopActive = false;
-      for (const tok of rest) {
-        if (tok === "--stop-active") {
-          stopActive = true;
-        } else {
-          return {
-            kind: "error",
-            message: `Unknown argument "${tok}" for /troop pause. Usage: /troop pause [--stop-active]`,
-          };
-        }
-      }
-      return { kind: "pause", stopActive };
-    }
-
-    case "resume": {
-      let maxBudgetUsd: number | null | undefined;
-      let maxTotalSpawns: number | null | undefined;
-      let worktreeSetupCommand: string | undefined;
-      for (let i = 0; i < restDetailed.length; i++) {
-        const { value: tok } = restDetailed[i];
-        const { flag, inlineValue } = splitFlagEquals(tok);
-        if (flag === "--max-budget") {
-          const raw =
-            inlineValue !== undefined ? inlineValue : restDetailed[++i]?.value;
-          const parsed = parseClearablePositiveNumber(raw, "--max-budget");
-          if (!parsed.ok) return { kind: "error", message: parsed.error };
-          maxBudgetUsd = parsed.value;
-        } else if (flag === "--max-spawns") {
-          const raw =
-            inlineValue !== undefined ? inlineValue : restDetailed[++i]?.value;
-          const parsed = parseClearablePositiveInt(raw, "--max-spawns");
-          if (!parsed.ok) return { kind: "error", message: parsed.error };
-          maxTotalSpawns = parsed.value;
-        } else if (flag === "--worktree-setup") {
-          let raw: string | undefined;
-          if (inlineValue !== undefined) {
-            raw = inlineValue;
-          } else {
-            const nextTok = restDetailed[++i];
-            if (!nextTok || (!nextTok.quoted && nextTok.value.startsWith("--"))) {
-              return {
-                kind: "error",
-                message: "--worktree-setup requires a non-empty command",
-              };
-            }
-            raw = nextTok.value;
-          }
-          const trimmed = raw.trim();
-          if (!trimmed) {
-            return {
-              kind: "error",
-              message: "--worktree-setup requires a non-empty command",
-            };
-          }
-          worktreeSetupCommand = trimmed;
-        } else {
-          return {
-            kind: "error",
-            message: `Unknown argument "${tok}" for /troop resume`,
-          };
-        }
-      }
-      const cmd: TroopCommand = { kind: "resume" };
-      if (maxBudgetUsd !== undefined) cmd.maxBudgetUsd = maxBudgetUsd;
-      if (maxTotalSpawns !== undefined) cmd.maxTotalSpawns = maxTotalSpawns;
-      if (worktreeSetupCommand !== undefined) {
-        cmd.worktreeSetupCommand = worktreeSetupCommand;
-      }
-      return cmd;
-    }
-
-    case "clean": {
-      let deleteBranches = false;
-      for (const tok of rest) {
-        if (tok === "--delete-branches") {
-          deleteBranches = true;
-        } else {
-          return {
-            kind: "error",
-            message: `Unknown argument "${tok}" for /troop clean. Usage: /troop clean [--delete-branches]`,
-          };
-        }
-      }
-      return { kind: "clean", deleteBranches };
-    }
 
     default:
       if (tokens.length === 1 && !sub.startsWith("-")) {
@@ -950,59 +505,27 @@ export function parseTroopCommand(args: string): TroopCommand {
           message: `Unknown /troop subcommand "${sub}". Run /troop help for available commands, or wrap a one-word goal in quotes: /troop "${sub}"`,
         };
       }
-      return parsePlanOrRun("default", tokens);
+      return parseGoalShortcut(tokens);
   }
 }
 
-export function formatHelpText(opts?: { all?: boolean }): string {
-  const allSpecByName = new Map(
-    TROOP_ALL_SUBCOMMAND_SPECS.map((s) => [s.name, s]),
-  );
+export function formatHelpText(): string {
   const lines = [
-    "pi-troop — live multi-agent swarm orchestration",
+    "pi-troop — main-window multi-agent swarm orchestration",
     "",
-    "Quick start:",
-    `  /troop "<goal>" ${PLAN_RUN_PRIMARY_FLAGS}`,
-    "    Scout, run the swarm to completion, auto-apply changes, and summarize results",
-    "    (--plan gates on a readable contracts.md review first; profiles: fast | balanced | thorough)",
-    "  /troop",
-    "    Open contextual actions hub (when a run exists) or show this help",
+    "Orchestrator tools (invoked naturally by Pi in chat):",
+    "  troop_scout    Parallel read-only codebase research + repo context",
+    "  troop_dispatch Validate & launch a parallel wave in isolated worktrees",
+    "  troop_update   Atomically add flows, edit tasks, amend contracts, or steer/retry",
+    "  troop_inspect  Read status, task details, diff, logs, contracts, or blackboard",
+    "  troop_control  Lifecycle switches: pause, resume, apply, undo, stop",
     "",
-    "Live chat orchestration:",
-    "  While a swarm runs (or after it completes/pauses), just talk naturally in Pi chat",
-    "  to inspect status, steer workers, retry/skip tasks, raise budget, approve proposals,",
-    "  undo, or follow up. Bare /troop offers the same recovery actions as a menu.",
-    "",
-    "Primary commands:",
+    "Slash commands (zero-LLM utilities + prompt shortcut):",
+    '  /troop [--plan] "<goal>"   Ask Pi to orchestrate <goal> (--plan confirms first)',
+    "  /troop                     Show active wave status (or this help when idle)",
   ];
-
-  const pushSpecs = (names: readonly string[]) => {
-    for (const name of names) {
-      const spec = allSpecByName.get(name);
-      if (!spec) continue;
-      lines.push(`  ${spec.usage}`);
-      lines.push(`    ${spec.description}`);
-    }
-  };
-
-  pushSpecs(TROOP_SUBCOMMAND_SPECS.map((s) => s.name));
-
-  if (opts?.all) {
-    lines.push("", "Headless / scripting aliases:");
-    pushSpecs(TROOP_LEGACY_SUBCOMMAND_SPECS.map((s) => s.name));
-    lines.push(
-      "",
-      "Advanced goal flags:",
-      `  ${PLAN_RUN_COMMON_FLAGS}`,
-      "",
-      `Removed: ${Object.keys(REMOVED_SUBCOMMAND_HINTS).join(", ")} (use bare /troop, /troop status, /troop stop, or ask Pi naturally).`,
-    );
-  } else {
-    lines.push(
-      "",
-      "Run /troop help --all to see headless/scripting aliases and advanced flags.",
-    );
+  for (const spec of TROOP_SUBCOMMAND_SPECS) {
+    lines.push(`  ${spec.usage.padEnd(26)} ${spec.description}`);
   }
-
   return lines.join("\n");
 }

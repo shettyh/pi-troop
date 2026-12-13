@@ -108,6 +108,7 @@ export interface UpdateRunPatch {
 export interface TaskNodeInput {
   id: string;
   title: string;
+  phase?: string;
   description: string;
   dependsOn: string[];
   ownedPaths: string[];
@@ -135,6 +136,7 @@ export interface TaskNodeInput {
 
 export interface UpdateTaskPatch {
   title?: string;
+  phase?: string | null;
   description?: string;
   dependsOn?: string[];
   ownedPaths?: string[];
@@ -179,6 +181,8 @@ export interface PostBlackboardInput {
 export interface ReadBlackboardOptions {
   sinceId?: string;
   kind?: BlackboardEntryKind;
+  taskId?: string;
+  limit?: number;
   includeProvisional?: boolean;
   callerTaskId?: string;
   callerAttempt?: number;
@@ -282,6 +286,7 @@ const TASK_PATCH_COLUMNS: ReadonlyArray<
   [keyof UpdateTaskPatch, string, "raw" | "json" | "bool" | "nullable" | "nullable_json"]
 > = [
   ["title", "title", "raw"],
+  ["phase", "phase", "nullable"],
   ["description", "description", "raw"],
   ["dependsOn", "depends_on_json", "json"],
   ["ownedPaths", "owned_paths_json", "json"],
@@ -640,7 +645,7 @@ export class TroopStore {
 
       const stmt = this.db.prepare(
         `INSERT INTO tasks (
-          id, ord, title, description, depends_on_json, owned_paths_json,
+          id, ord, title, phase, description, depends_on_json, owned_paths_json,
           acceptance_criteria_json, verify_commands_json, skip_per_merge_verify,
           skip_verifier, complexity, risk, proposal_depth, lease_held,
           unblock_dependents_on_skip, status, active_contract_version,
@@ -648,7 +653,7 @@ export class TroopStore {
           pending_spawn_request_id, active_run_id, attempt_base_sha,
           worktree_path, worktree_branch, candidate_commit_sha,
           steering_notes_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
 
       for (const task of tasks) {
@@ -663,10 +668,15 @@ export class TroopStore {
             `Invalid task risk "${String(task.risk)}" for task "${task.id}": expected one of ${VALID_TASK_RISKS.join(", ")}`,
           );
         }
+        const normalizedPhase =
+          typeof task.phase === "string" && task.phase.trim().length > 0
+            ? task.phase.trim()
+            : null;
         stmt.run(
           task.id,
           nextOrd++,
           task.title,
+          normalizedPhase,
           task.description,
           JSON.stringify(task.dependsOn),
           JSON.stringify(task.ownedPaths),
@@ -1121,6 +1131,11 @@ export class TroopStore {
       params.push(opts.kind);
     }
 
+    if (opts?.taskId !== undefined) {
+      conditions.push("task_id = ?");
+      params.push(opts.taskId);
+    }
+
     if (opts?.sinceId !== undefined && opts.sinceId.length > 0) {
       const sinceRow = this.db
         .prepare("SELECT seq FROM blackboard WHERE id = ?")
@@ -1131,7 +1146,22 @@ export class TroopStore {
       }
     }
 
-    const sql = `SELECT * FROM blackboard WHERE ${conditions.join(" AND ")} ORDER BY seq ASC`;
+    const whereClause = conditions.join(" AND ");
+    if (
+      opts?.limit !== undefined &&
+      typeof opts.limit === "number" &&
+      Number.isFinite(opts.limit) &&
+      opts.limit > 0
+    ) {
+      const safeLimit = Math.floor(opts.limit);
+      const sql = `SELECT * FROM (SELECT * FROM blackboard WHERE ${whereClause} ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC`;
+      const rows = this.db
+        .prepare(sql)
+        .all(...params, safeLimit) as unknown as BlackboardRow[];
+      return rows.map(rowToBlackboardEntry);
+    }
+
+    const sql = `SELECT * FROM blackboard WHERE ${whereClause} ORDER BY seq ASC`;
     const rows = this.db.prepare(sql).all(...params) as unknown as BlackboardRow[];
     return rows.map(rowToBlackboardEntry);
   }

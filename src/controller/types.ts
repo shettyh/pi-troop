@@ -3,6 +3,7 @@ import type { recomputeTaskStates } from "../dag.ts";
 import type { TroopStore } from "../store.ts";
 import type {
   ActiveWorkerActivity,
+  BudgetState,
   PauseReason,
   RunConfig,
   RunStatus,
@@ -20,6 +21,7 @@ import type {
   TroopEvent,
   TroopFollowupContext,
   TroopStatusSnapshot,
+  TroopTriageContext,
   UndoApplyResult,
 } from "../types.ts";
 export type {
@@ -28,6 +30,7 @@ export type {
   TaskInspection,
   TroopCompletionSummary,
   TroopFollowupContext,
+  TroopTriageContext,
   UndoApplyResult,
 };
 import type { WorktreeManager } from "../worktree.ts";
@@ -64,9 +67,127 @@ export interface ApplyAmendmentOptions {
   whitelistedTaskIds?: string[];
 }
 
+export interface CreateFromPlanTaskInput {
+  id: string;
+  title: string;
+  phase?: string;
+  description: string;
+  ownedPaths: string[];
+  dependsOn?: string[];
+  acceptanceCriteria: string[];
+  complexity?: TaskComplexity;
+  risk?: TaskRisk;
+  skipPerMergeVerify?: boolean;
+}
+
+export interface CreateFromPlanInput {
+  goal: string;
+  contractsMarkdown: string;
+  tasks: CreateFromPlanTaskInput[];
+}
+
+export interface CreateFromPlanOptions extends TroopControllerOptions {
+  config?: Partial<RunConfig>;
+  baseRef?: string;
+  initialBudget?: Partial<BudgetState>;
+  verifyCommandsSource?: string;
+}
+
+export interface MutateDagAddTaskInput extends CreateFromPlanTaskInput {
+  beforeTaskIds?: string[];
+}
+
+export interface MutateDagUpdateTaskInput {
+  taskId: string;
+  title?: string;
+  phase?: string | null;
+  description?: string;
+  appendDescription?: string;
+  ownedPaths?: string[];
+  dependsOn?: string[];
+  addDependsOn?: string[];
+  acceptanceCriteria?: string[];
+  appendAcceptanceCriteria?: string[];
+  complexity?: TaskComplexity;
+  risk?: TaskRisk;
+}
+
+export interface MutateDagSteerTaskInput {
+  taskId: string;
+  message: string;
+}
+
+export interface MutateDagRetryTaskInput {
+  taskId: string;
+  hint?: string;
+  ownedPaths?: string[];
+}
+
+export interface MutateDagSkipTaskInput {
+  taskId: string;
+  unblockDependents?: boolean;
+}
+
+export interface MutateDagApproveProposalInput {
+  proposalId: string;
+  dependsOn?: string[];
+  blocks?: string[];
+  ownedPaths?: string[];
+}
+
+export interface MutateDagRejectProposalInput {
+  proposalId: string;
+  reason?: string;
+}
+
+export interface MutateDagAmendContractsInput {
+  contracts: string;
+  summary: string;
+  allowBreaking?: boolean;
+  whitelistedTaskIds?: string[];
+}
+
+export interface MutateDagInput {
+  amendContracts?: MutateDagAmendContractsInput;
+  addTasks?: MutateDagAddTaskInput[];
+  updateTasks?: MutateDagUpdateTaskInput[];
+  steerTasks?: MutateDagSteerTaskInput[];
+  retryTasks?: MutateDagRetryTaskInput[];
+  skipTaskIds?: MutateDagSkipTaskInput[];
+  approveProposals?: MutateDagApproveProposalInput[];
+  rejectProposals?: MutateDagRejectProposalInput[];
+  resume?: boolean;
+  isAutonomousTurn?: boolean;
+}
+
+export interface MutateDagResult {
+  ok: boolean;
+  requiresConfirmation?: boolean;
+  humanDecisionRequired?: boolean;
+  reason?: string;
+  affectedIntegratedTasks?: string[];
+  contractsUnifiedDiff?: string;
+  run?: SwarmRun;
+  contractVersion?: number;
+  addedTasks?: TaskNode[];
+  updatedTaskIds?: string[];
+  retriedTaskIds?: string[];
+  skippedTaskIds?: string[];
+  steeredResults?: SteerTaskResult[];
+  steerFailures?: Array<{ taskId: string; error: string }>;
+  warnings?: string[];
+  approvedProposals?: Array<{ proposalId: string; taskId: string }>;
+  rejectedProposalIds?: string[];
+  resetTaskIds?: string[];
+  whitelistedTaskIds?: string[];
+  resolvedBlockersCount?: number;
+  resumed?: boolean;
+}
+
 export interface AddTaskInput {
   id?: string;
   title: string;
+  phase?: string;
   description: string;
   ownedPaths: string[];
   dependsOn?: string[];
@@ -88,6 +209,7 @@ export interface ResumeOptions {
   maxBudgetUsd?: number | null;
   maxTotalSpawns?: number | null;
   worktreeSetupCommand?: string;
+  isAutonomousTurn?: boolean;
 }
 
 export interface SkipTaskOptions {
@@ -173,6 +295,7 @@ export interface ControllerHost {
   getFollowupContext(): TroopFollowupContext | undefined;
   getLastDiagnostic(): string | undefined;
   setLastDiagnostic(diagnostic: string): void;
+  clearLastDiagnostic(): void;
   loadPersistedDiagnostic(): string | undefined;
   recordLastEscalation(ctx: EscalationContext): void;
   recordVerifierErrorTask(taskId: string): number;
@@ -181,6 +304,14 @@ export interface ControllerHost {
   getPendingDrainPauseReason(): PauseReason | null;
   setPendingDrainPauseReason(reason: PauseReason | null): void;
   getVerifyAbortSignal(): AbortSignal;
+  resetVerifyAbortController(): void;
+  abortVerifyForMutation(): string[];
+  isMergeLaneActive(): boolean;
+  getExtraHeldTaskIds(): ReadonlySet<string>;
+  markTaskStopping(taskId: string): void;
+  unmarkTaskStopping(taskId: string): void;
+  computeTriageContext(run: SwarmRun, tasks: readonly TaskNode[]): TroopTriageContext;
+  steerTask(taskId: string, message: string): Promise<SteerTaskResult>;
 
   applyRecomputedStates(): ReturnType<typeof recomputeTaskStates>;
   appendAudit(payload: AuditEventPayload): void;

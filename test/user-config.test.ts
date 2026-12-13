@@ -684,7 +684,7 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
     );
     assert.throws(
       () => setPersistedConfigKey(cfg, "maxTotalSpawns", "40"),
-      /was retired: the spawn ceiling is derived automatically/,
+      /was retired: spawns are unlimited by default/,
     );
     for (const key of ["stallTimeoutMs", "maxProposedTasksPerRun", "maxProposalDepth", "scout.thinking", "verifier.thinking"]) {
       assert.throws(() => setPersistedConfigKey(cfg, key, "1"), /was retired/);

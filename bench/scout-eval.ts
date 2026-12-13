@@ -1,20 +1,24 @@
 import { execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { VALID_ID_REGEX } from "../src/config.ts";
-import { buildCleanGitEnv } from "../src/io.ts";
+import { buildCleanGitEnv, isPlainObject } from "../src/io.ts";
 import { isPathOwned, ownedPathSetsOverlap } from "../src/paths.ts";
-import {
-  SCOUT_DRAFT_JSON_SCHEMA,
-  TROOP_SCOUT_SYSTEM_PROMPT,
-  buildScoutPrompt,
-  validateScoutDraft,
-} from "../src/prompts.ts";
+import { validateScoutDraft } from "../src/prompts/validators.ts";
 import type { ScoutDraft, ScoutTaskDraft } from "../src/types.ts";
+import type { PersistedTroopConfig } from "../src/user-config.ts";
 import {
-  extractJsonObjectFromText,
+  discoverPiSubagentsExtensionPath,
+  getPiTroopRepoRoot,
   runPiCommand,
 } from "./pi-exec.ts";
 import { SCOUT_EVAL_CASES } from "./scout-cases.ts";
@@ -30,6 +34,168 @@ import type {
 const execFileAsync = promisify(execFile);
 
 const GENERIC_TASK_ID_RE = /^(?:t|task|step|worker)[_-]?\d+$/i;
+
+export const DRY_RUN_PLAN_REL_PATH = path.join(
+  ".pi",
+  "troop",
+  "dry-run-plan.json",
+);
+
+export interface DryRunDispatchPlan {
+  goal?: string;
+  contractsMarkdown?: string;
+  contracts?: string;
+  tasks?: unknown[];
+  swarmRecommendation?: {
+    recommended?: unknown;
+    rationale?: unknown;
+  };
+  suggestedPerMergeVerifyCommands?: unknown;
+  suggestedFinalVerifyCommands?: unknown;
+  assumptions?: unknown;
+  risks?: unknown;
+}
+
+function formatModelSpec(model?: string, thinking?: string): string | undefined {
+  if (!model) return undefined;
+  const trimmed = model.trim();
+  if (!trimmed) return undefined;
+  if (!thinking || trimmed.includes(":")) return trimmed;
+  return `${trimmed}:${thinking.trim()}`;
+}
+
+/**
+ * Builds a minimal isolated global config for main-window planning evals so
+ * scenario repositories remain completely clean and avoid project-command prompts.
+ */
+export function buildScoutEvalGlobalConfig(opts?: {
+  model?: string;
+  thinking?: string;
+}): PersistedTroopConfig {
+  const cfg: PersistedTroopConfig = {
+    profile: "balanced",
+    autoApply: true,
+  };
+  const modelSpec = formatModelSpec(opts?.model, opts?.thinking);
+  if (modelSpec) {
+    cfg.roleModels = {
+      "troop-scout": { model: modelSpec },
+      "troop-worker": { model: modelSpec },
+      "troop-verifier": { model: modelSpec },
+    };
+  }
+  return cfg;
+}
+
+/**
+ * Normalizes a `troop_dispatch` dry-run plan payload written under
+ * `PI_TROOP_DRY_RUN_DISPATCH=1` into a `ScoutDraft` suitable for
+ * `validateScoutDraft` and `scoreScoutDraft`.
+ */
+export function parseDryRunPlanToScoutDraft(raw: unknown): ScoutDraft {
+  if (!isPlainObject(raw)) {
+    throw new Error("Dry-run dispatch plan must be a JSON object");
+  }
+
+  const rawRec = isPlainObject(raw.swarmRecommendation)
+    ? raw.swarmRecommendation
+    : undefined;
+  const recommended =
+    typeof rawRec?.recommended === "boolean" ? rawRec.recommended : true;
+  const rationale =
+    typeof rawRec?.rationale === "string" && rawRec.rationale.trim().length > 0
+      ? rawRec.rationale.trim()
+      : "Main-window orchestrator dispatched a parallel wave via troop_dispatch.";
+
+  const contractsMarkdown =
+    typeof raw.contractsMarkdown === "string"
+      ? raw.contractsMarkdown
+      : typeof raw.contracts === "string"
+        ? raw.contracts
+        : "";
+
+  const tasks = Array.isArray(raw.tasks)
+    ? raw.tasks.map((entry) => {
+        if (!isPlainObject(entry)) return entry;
+        return {
+          ...entry,
+          dependsOn: Array.isArray(entry.dependsOn) ? entry.dependsOn : [],
+        };
+      })
+    : raw.tasks;
+
+  return {
+    swarmRecommendation: {
+      recommended,
+      rationale,
+    },
+    contractsMarkdown,
+    tasks: tasks as ScoutTaskDraft[],
+    suggestedPerMergeVerifyCommands: Array.isArray(
+      raw.suggestedPerMergeVerifyCommands,
+    )
+      ? (raw.suggestedPerMergeVerifyCommands as string[])
+      : [],
+    suggestedFinalVerifyCommands: Array.isArray(
+      raw.suggestedFinalVerifyCommands,
+    )
+      ? (raw.suggestedFinalVerifyCommands as string[])
+      : [],
+    assumptions: Array.isArray(raw.assumptions)
+      ? (raw.assumptions as string[])
+      : [],
+    risks: Array.isArray(raw.risks) ? (raw.risks as string[]) : [],
+  };
+}
+
+/**
+ * Reads and normalizes `<repoRoot>/.pi/troop/dry-run-plan.json` if written by
+ * `troop_dispatch` during a `PI_TROOP_DRY_RUN_DISPATCH=1` run.
+ */
+export function loadDryRunPlanFromRepo(
+  repoRoot: string,
+): ScoutDraft | undefined {
+  const planPath = path.join(path.resolve(repoRoot), DRY_RUN_PLAN_REL_PATH);
+  if (!existsSync(planPath)) {
+    return undefined;
+  }
+  const text = readFileSync(planPath, "utf8");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (err) {
+    throw new Error(
+      `Malformed JSON in ${DRY_RUN_PLAN_REL_PATH}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  return parseDryRunPlanToScoutDraft(parsed);
+}
+
+/**
+ * Constructs a clean `recommended: false` single-agent decision draft when the
+ * main window solved a case directly without invoking `troop_dispatch`.
+ */
+export function buildSoloDecisionScoutDraft(
+  assistantText?: string,
+): ScoutDraft {
+  const snippet = assistantText?.trim().replace(/\s+/g, " ").slice(0, 240);
+  const rationale = snippet
+    ? `Main window handled directly without calling troop_dispatch: ${snippet}`
+    : "Main window handled directly as a single-agent edit without calling troop_dispatch.";
+  return {
+    swarmRecommendation: {
+      recommended: false,
+      rationale,
+    },
+    contractsMarkdown:
+      "# Direct Single-Agent Execution\n\nMain-window orchestrator handled this task directly without dispatching a swarm wave.",
+    tasks: [],
+    suggestedPerMergeVerifyCommands: [],
+    suggestedFinalVerifyCommands: [],
+    assumptions: [],
+    risks: [],
+  };
+}
 
 /**
  * Computes the length of the longest dependency chain (critical path) in a task DAG.
@@ -219,14 +385,17 @@ export function scoreScoutDraft(
       ? 1
       : Number(((taskCount - genericTaskIds.length) / taskCount).toFixed(2));
 
-  // Static contract symbol coverage
+  // Static contract symbol coverage (not applicable when a true-negative solo
+  // decision handled the task directly without authoring a swarm plan).
   const expectedSymbols = evalCase.expectedContractSymbols ?? [];
   const contractsText = draft.contractsMarkdown ?? "";
-  const missingContractSymbols = expectedSymbols.filter(
-    (sym) => !contractsText.includes(sym),
-  );
+  const skipContractCheckForSoloTrueNegative =
+    !expectedSwarmRecommended && !recommended && taskCount === 0;
+  const missingContractSymbols = skipContractCheckForSoloTrueNegative
+    ? []
+    : expectedSymbols.filter((sym) => !contractsText.includes(sym));
   const contractCoverage =
-    expectedSymbols.length === 0
+    expectedSymbols.length === 0 || skipContractCheckForSoloTrueNegative
       ? 1
       : Number(
           (
@@ -336,7 +505,12 @@ export interface ScoutExecutionResult {
 
 export type ScoutExecutor = (
   evalCase: ScoutEvalCase,
-  opts: { model?: string; thinking?: string; timeoutMs?: number },
+  opts: {
+    model?: string;
+    thinking?: string;
+    timeoutMs?: number;
+    piSubagentsPath?: string;
+  },
 ) => Promise<ScoutExecutionResult>;
 
 async function materializeScoutCaseRepo(
@@ -371,61 +545,93 @@ async function materializeScoutCaseRepo(
 }
 
 /**
- * Executes a single live Scout LLM call using `pi -p --mode json` with read-only
- * repository inspection tools and the exact `TROOP_SCOUT_SYSTEM_PROMPT` +
- * `SCOUT_DRAFT_JSON_SCHEMA` used by `pi-troop`.
+ * Evaluates main-window planning quality under RFC-0004 by running
+ * `pi -p --mode json` with `pi-troop` loaded, `PI_TROOP_DRY_RUN_DISPATCH=1`,
+ * and an isolated temp `PI_TROOP_GLOBAL_CONFIG` against a materialized repo
+ * with the plain natural `evalCase.goal` prompt.
+ *
+ * - If `troop_dispatch` writes `.pi/troop/dry-run-plan.json`, it is parsed and
+ *   scored as a swarm dispatch (`recommended: true`).
+ * - If `.pi/troop/dry-run-plan.json` is not written (the main window handled
+ *   the goal directly as a solo edit), a clean `recommended: false` decision
+ *   draft is recorded so anti-swarm traps score accurately.
  */
 export async function executeLiveScoutCase(
   evalCase: ScoutEvalCase,
-  opts: { model?: string; thinking?: string; timeoutMs?: number } = {},
+  opts: {
+    model?: string;
+    thinking?: string;
+    timeoutMs?: number;
+    piSubagentsPath?: string;
+  } = {},
 ): Promise<ScoutExecutionResult> {
   const repoRoot = await materializeScoutCaseRepo(evalCase);
+  const tempCfgDir = mkdtempSync(path.join(tmpdir(), "pi-troop-scout-cfg-"));
+  const tempConfigPath = path.join(tempCfgDir, "troop.json");
   try {
-    const systemPrompt = [
-      TROOP_SCOUT_SYSTEM_PROMPT,
-      "",
-      "CRITICAL OUTPUT FORMAT:",
-      "Return ONLY a single valid JSON object matching this JSON Schema (no prose before or after, or a single ```json code block):",
-      "```json",
-      JSON.stringify(SCOUT_DRAFT_JSON_SCHEMA, null, 2),
-      "```",
-    ].join("\n");
+    writeFileSync(
+      tempConfigPath,
+      `${JSON.stringify(buildScoutEvalGlobalConfig(opts), null, 2)}\n`,
+      "utf8",
+    );
 
-    const prompt = buildScoutPrompt({ goal: evalCase.goal });
+    const piTroopRoot = getPiTroopRepoRoot();
+    const piSubagentsPath = discoverPiSubagentsExtensionPath(
+      opts.piSubagentsPath,
+    );
 
     const args: string[] = [
       "-p",
       "--mode",
       "json",
       "--no-session",
-      "--no-extensions",
       "--no-skills",
       "--no-prompt-templates",
       "--no-themes",
       "--no-mcp",
       "--no-context-files",
-      "--tools",
-      "read,grep,find,ls",
-      "--append-system-prompt",
-      systemPrompt,
     ];
+    if (piSubagentsPath) {
+      args.push("--no-extensions", "-e", piSubagentsPath, "-e", piTroopRoot);
+    } else {
+      args.push("-e", piTroopRoot);
+    }
     if (opts.model) {
       args.push("--model", opts.model);
     }
     if (opts.thinking) {
       args.push("--thinking", opts.thinking);
     }
-    args.push("--", prompt);
+    args.push("--", evalCase.goal);
 
     const res = await runPiCommand({
       cwd: repoRoot,
       args,
-      timeoutMs: opts.timeoutMs ?? 180_000,
+      timeoutMs: opts.timeoutMs ?? 240_000,
+      env: {
+        PI_TROOP_DRY_RUN_DISPATCH: "1",
+        PI_TROOP_GLOBAL_CONFIG: tempConfigPath,
+        PI_TROOP_TRUST_PROJECT_COMMANDS: "1",
+      },
     });
 
     if (res.timedOut) {
-      throw new Error(`Scout timed out after ${opts.timeoutMs ?? 180_000}ms`);
+      throw new Error(
+        `Main-window planning eval timed out after ${opts.timeoutMs ?? 240_000}ms`,
+      );
     }
+
+    const dryRunDraft = loadDryRunPlanFromRepo(repoRoot);
+    if (dryRunDraft) {
+      return {
+        draft: dryRunDraft,
+        durationMs: res.durationMs,
+        inputTokens: res.parsed.inputTokens,
+        outputTokens: res.parsed.outputTokens,
+        estimatedCostUsd: res.parsed.estimatedCostUsd,
+      };
+    }
+
     if (!res.parsed.assistantText.trim() && res.parsed.errorMessage) {
       throw new Error(`Provider/model error: ${res.parsed.errorMessage}`);
     }
@@ -435,9 +641,8 @@ export async function executeLiveScoutCase(
       );
     }
 
-    const rawDraft = extractJsonObjectFromText(res.parsed.assistantText);
     return {
-      draft: rawDraft as ScoutDraft,
+      draft: buildSoloDecisionScoutDraft(res.parsed.assistantText),
       durationMs: res.durationMs,
       inputTokens: res.parsed.inputTokens,
       outputTokens: res.parsed.outputTokens,
@@ -445,6 +650,7 @@ export async function executeLiveScoutCase(
     };
   } finally {
     rmSync(repoRoot, { recursive: true, force: true });
+    rmSync(tempCfgDir, { recursive: true, force: true });
   }
 }
 
@@ -554,6 +760,7 @@ export interface RunScoutEvalOptions {
   thinking?: string;
   concurrency?: number;
   timeoutMs?: number;
+  piSubagentsPath?: string;
   executor?: ScoutExecutor;
   onCaseFinished?: (result: ScoutEvalCaseResult, index: number, total: number) => void;
 }
@@ -606,6 +813,9 @@ export async function runScoutEval(
           ...(options.model ? { model: options.model } : {}),
           ...(options.thinking ? { thinking: options.thinking } : {}),
           ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
+          ...(options.piSubagentsPath
+            ? { piSubagentsPath: options.piSubagentsPath }
+            : {}),
         });
         const score = scoreScoutDraft(evalCase, execRes.draft);
         results[idx] = {
@@ -655,7 +865,7 @@ export function formatScoutEvalMarkdown(report: ScoutEvalReport): string {
   const pct = (v: number) => `${(v * 100).toFixed(1)}%`;
 
   const lines: string[] = [
-    `# Scout-Only Eval Report (${report.mode})`,
+    `# Main-Window Planning Eval Report (${report.mode})`,
     "",
     `- **Timestamp:** ${report.timestamp}`,
     ...(report.model ? [`- **Model:** \`${report.model}\``] : []),

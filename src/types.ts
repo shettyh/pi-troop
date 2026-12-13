@@ -211,6 +211,7 @@ export interface TaskAttempt {
 export interface TaskNode {
   id: string;
   title: string;
+  phase?: string;
   description: string;
   dependsOn: string[];
   ownedPaths: string[];
@@ -333,10 +334,32 @@ export interface TaskInspection {
   activeActivity?: ActiveWorkerActivity;
 }
 
+export interface TroopTriageContext {
+  pauseReason: PauseReason;
+  remediationsUsed: number;
+  maxAutoRemediations: number;
+  remediationsRemaining: number;
+  amendmentsUsed: number;
+  maxAutoAmendments: number;
+  amendmentsRemaining: number;
+  failureSignature?: string;
+  stagnated: boolean;
+  humanDecisionRequired: boolean;
+  failedTasks: Array<{
+    id: string;
+    title: string;
+    reason: string;
+    lastAttemptOutcome?: AttemptOutcome;
+  }>;
+  pendingContractBlockers: BlackboardEntry[];
+  diagnostic?: string;
+}
+
 export interface TroopStatusSnapshot {
   run: SwarmRun;
   tasks: TaskNode[];
   blackboardCount: number;
+  recentBlackboard?: BlackboardEntry[];
   contractsMarkdown: string;
   activeWorkers: number;
   mergeQueueDepth: number;
@@ -346,6 +369,7 @@ export interface TroopStatusSnapshot {
   activeWorkerActivities?: Record<string, ActiveWorkerActivity>;
   lastDiagnostic?: string;
   activeVerifyingTaskId?: string;
+  triageContext?: TroopTriageContext;
 }
 
 export interface UndoApplyResult {
@@ -382,6 +406,7 @@ export interface TroopCompletionSummary {
   tasks: Array<{
     id: string;
     title: string;
+    phase?: string;
     status: TaskStatus;
     summary?: string;
     error?: string;
@@ -425,6 +450,7 @@ export interface TroopFollowupContext {
 export interface ScoutTaskDraft {
   id: string;
   title: string;
+  phase?: string;
   description: string;
   dependsOn: string[];
   ownedPaths: string[];
@@ -706,6 +732,20 @@ export type TroopEvent =
       revertedFromSha: string;
       restoredHeadSha: string;
       branchName?: string;
+    })
+  | (TroopEventBase & {
+      type: "dag_mutated";
+      addedTaskIds: string[];
+      updatedTaskIds: string[];
+      retriedTaskIds: string[];
+      skippedTaskIds: string[];
+      steeredTaskIds: string[];
+      approvedProposalIds: string[];
+      rejectedProposalIds: string[];
+      contractVersion?: number;
+      contractSummary?: string;
+      resumed: boolean;
+      isAutonomousTurn?: boolean;
     })
   | (TroopEventBase & {
       type: "error";

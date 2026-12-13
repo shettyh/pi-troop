@@ -2321,18 +2321,37 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
       controllersToClose.push(controller);
       await controller.approveAndFreeze(draft);
 
+      const paused = await controller.waitUntilSettled();
+      assert.equal(paused.status, "paused");
+      assert.equal(paused.pauseReason, "final_verify_failed");
+      assert.equal(scoutCalls, 1, "Must not spawn hidden diagnose scout");
+      const triage = controller.getSnapshot().triageContext;
+      assert.ok(triage);
+      assert.equal(triage.remediationsRemaining, 2);
+      assert.equal(triage.stagnated, false);
+      assert.equal(triage.humanDecisionRequired, false);
+
+      const rem = await controller.mutateDag({
+        addTasks: [
+          {
+            id: "t_rem_1",
+            title: "Add src/fix.ts",
+            description: "Create src/fix.ts",
+            ownedPaths: ["src/fix.ts"],
+            acceptanceCriteria: ["src/fix.ts exists"],
+          },
+        ],
+        resume: true,
+        isAutonomousTurn: true,
+      });
+      assert.equal(rem.ok, true);
+
       const done = await controller.waitUntilSettled();
       assert.equal(done.status, "completed");
       assert.equal(done.autoRemediationsUsed, 1);
       assert.equal(controller.store.getTask("t_rem_1")?.status, "integrated");
       const events = controller.store.readEvents();
-      assert.ok(
-        events.some(
-          (e) =>
-            e.type === "recovery_action" &&
-            e.action === "auto_remediation_started",
-        ),
-      );
+      assert.ok(events.some((e) => e.type === "dag_mutated"));
     }
 
     // Part B: Stagnation breaker halts immediately on repeated identical failure signature
@@ -2361,33 +2380,13 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
         assumptions: [],
         risks: [],
       };
-      const ineffectiveRem: ScoutDraft = {
-        swarmRecommendation: { recommended: true, rationale: "noop rem" },
-        contractsMarkdown: "# Contracts\n",
-        tasks: [
-          {
-            id: "t_noop_rem",
-            title: "Ineffective fix",
-            description: "Touches unrelated file",
-            dependsOn: [],
-            ownedPaths: ["src/unrelated.ts"],
-            acceptanceCriteria: ["ok"],
-          },
-        ],
-        suggestedPerMergeVerifyCommands: [],
-        suggestedFinalVerifyCommands: [],
-        assumptions: [],
-        risks: [],
-      };
 
       let scoutCalls = 0;
       const runner = new FakeRunnerAdapter({
         onSpawn: (req, handle) => {
           if (req.agent === "troop-scout") {
             scoutCalls++;
-            handle.complete({
-              structuredOutput: scoutCalls === 1 ? initialDraft : ineffectiveRem,
-            });
+            handle.complete({ structuredOutput: initialDraft });
             return;
           }
           if (req.agent === "troop-verifier") {
@@ -2416,12 +2415,56 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
       controllersToClose.push(controller);
       await controller.approveAndFreeze(draft);
 
+      const paused1 = await controller.waitUntilSettled();
+      assert.equal(paused1.status, "paused");
+      assert.equal(paused1.pauseReason, "final_verify_failed");
+      assert.equal(controller.getSnapshot().triageContext?.stagnated, false);
+
+      // 1st autonomous remediation proceeds and persists signature
+      const rem1 = await controller.mutateDag({
+        addTasks: [
+          {
+            id: "t_noop_rem",
+            title: "Ineffective fix",
+            description: "Touches unrelated file",
+            ownedPaths: ["src/unrelated.ts"],
+            acceptanceCriteria: ["ok"],
+          },
+        ],
+        resume: true,
+        isAutonomousTurn: true,
+      });
+      assert.equal(rem1.ok, true);
+
       const paused = await controller.waitUntilSettled();
       assert.equal(paused.status, "paused");
       assert.equal(paused.pauseReason, "final_verify_failed");
-      // Halted after 1st remediation (never burned 2nd remediation due to repeated signature!)
       assert.equal(paused.autoRemediationsUsed, 1);
-      assert.equal(scoutCalls, 2);
+      assert.equal(scoutCalls, 1);
+      assert.equal(controller.getSnapshot().triageContext?.stagnated, true);
+      assert.equal(
+        controller.getSnapshot().triageContext?.humanDecisionRequired,
+        true,
+      );
+
+      // 2nd autonomous remediation is halted by stagnation breaker without mutating!
+      const rem2 = await controller.mutateDag({
+        addTasks: [
+          {
+            id: "t_noop_rem_2",
+            title: "Blocked second fix",
+            description: "Should not be inserted",
+            ownedPaths: ["src/unrelated2.ts"],
+            acceptanceCriteria: ["ok"],
+          },
+        ],
+        resume: true,
+        isAutonomousTurn: true,
+      });
+      assert.equal(rem2.ok, false);
+      assert.equal(rem2.humanDecisionRequired, true);
+      assert.equal(controller.store.getTask("t_noop_rem_2"), undefined);
+      assert.equal(controller.store.getRun()?.autoRemediationsUsed, 1);
       assert.ok(
         controller.store
           .readEvents()
@@ -2433,7 +2476,7 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
       );
     }
 
-    // Part C: Fail-closed security rejects auto-remediation attempting skipVerifier=true
+    // Part C: Fail-closed security rejects remediation attempting skipVerifier or skipPerMergeVerify
     {
       const { repoRoot, cacheRoot } = initTempGitRepo();
       const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
@@ -2456,34 +2499,11 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
         assumptions: [],
         risks: [],
       };
-      const unsafeRem: ScoutDraft = {
-        swarmRecommendation: { recommended: true, rationale: "unsafe" },
-        contractsMarkdown: "# Contracts\n",
-        tasks: [
-          {
-            id: "t_unsafe",
-            title: "Bypass verifier",
-            description: "Tries to set skipVerifier",
-            dependsOn: [],
-            ownedPaths: ["src/fix.ts"],
-            acceptanceCriteria: ["ok"],
-            skipVerifier: true,
-          },
-        ],
-        suggestedPerMergeVerifyCommands: [],
-        suggestedFinalVerifyCommands: [],
-        assumptions: [],
-        risks: [],
-      };
 
-      let scoutCalls = 0;
       const runner = new FakeRunnerAdapter({
         onSpawn: (req, handle) => {
           if (req.agent === "troop-scout") {
-            scoutCalls++;
-            handle.complete({
-              structuredOutput: scoutCalls === 1 ? initialDraft : unsafeRem,
-            });
+            handle.complete({ structuredOutput: initialDraft });
             return;
           }
           writeRelFile(req.cwd, "src/app.ts", "export const a = 1;\n");
@@ -2501,11 +2521,28 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
       const paused = await controller.waitUntilSettled();
       assert.equal(paused.status, "paused");
       assert.equal(paused.pauseReason, "final_verify_failed");
+      await assert.rejects(
+        () =>
+          controller.mutateDag({
+            addTasks: [
+              {
+                id: "t_unsafe",
+                title: "Bypass verifier",
+                description: "Tries to set skipVerifier",
+                ownedPaths: ["src/fix.ts"],
+                acceptanceCriteria: ["ok"],
+                skipVerifier: true,
+              } as unknown as Parameters<TroopController["mutateDag"]>[0]["addTasks"] extends Array<infer T> ? T : never,
+            ],
+            resume: true,
+            isAutonomousTurn: true,
+          }),
+        /skipVerifier/,
+      );
       assert.equal(controller.store.getTask("t_unsafe"), undefined);
-      assert.match(controller.getLastDiagnostic() ?? "", /skipVerifier/);
     }
 
-    // Part D: Budget check blocks autonomous remediation spawn when maxBudgetUsd is reached
+    // Part D: Budget check blocks autonomous remediation when maxBudgetUsd is reached
     {
       const { repoRoot, cacheRoot } = initTempGitRepo();
       const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
@@ -2560,8 +2597,27 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
 
       const paused = await controller.waitUntilSettled();
       assert.equal(paused.status, "paused");
-      assert.equal(paused.pauseReason, "budget_exceeded");
+      assert.equal(paused.pauseReason, "final_verify_failed");
       assert.equal(scoutCalls, 1, "Must NOT spawn diagnose scout past maxBudgetUsd");
+      assert.equal(
+        controller.getSnapshot().triageContext?.humanDecisionRequired,
+        true,
+      );
+      const blocked = await controller.mutateDag({
+        addTasks: [
+          {
+            id: "t_over_budget",
+            title: "Over budget fix",
+            description: "Fix",
+            ownedPaths: ["src/fix.ts"],
+            acceptanceCriteria: ["ok"],
+          },
+        ],
+        resume: true,
+        isAutonomousTurn: true,
+      });
+      assert.equal(blocked.ok, false);
+      assert.equal(blocked.humanDecisionRequired, true);
     }
   });
 
@@ -2681,14 +2737,37 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
     controllersToClose.push(controller);
     await controller.approveAndFreeze(draft);
 
+    const paused1 = await controller.waitUntilSettled();
+    assert.equal(paused1.status, "paused");
+    assert.equal(paused1.pauseReason, "verifier_escalation");
+    assert.equal(scoutCalls, 1);
+    assert.equal(controller.getSnapshot().triageContext?.humanDecisionRequired, false);
+
+    // Main-window autonomous triage splices t_up_fix before queued t1 via mutateDag
+    const spliceRes = await controller.mutateDag({
+      addTasks: [
+        {
+          id: "t_up_fix",
+          title: "Fix upstream helper",
+          description: "Write src/upstream.ts",
+          ownedPaths: ["src/upstream.ts"],
+          beforeTaskIds: ["t1"],
+          acceptanceCriteria: ["ok"],
+        },
+      ],
+      resume: true,
+      isAutonomousTurn: true,
+    });
+    assert.equal(spliceRes.ok, true);
+
     const paused = await controller.waitUntilSettled();
     assert.equal(paused.status, "paused");
     assert.equal(paused.pauseReason, "verifier_escalation");
-    // Auto-spliced t_up_fix before t1 and integrated it on escalation #1, then halted on #2 for same (t1, t0) pair
+    // Spliced t_up_fix before t1 and integrated it on escalation #1, then paused on #2
     assert.equal(controller.store.getTask("t_up_fix")?.status, "integrated");
     assert.ok(controller.store.getTask("t1")!.dependsOn.includes("t_up_fix"));
     assert.equal(paused.autoRemediationsUsed, 1);
-    assert.equal(scoutCalls, 2);
+    assert.equal(scoutCalls, 1);
   });
 
   it("3. auto-remediates task_failed once per failing task and allows manual diagnose() on task_failed", async () => {
@@ -2790,6 +2869,34 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
     );
     controllersToClose.push(controller);
     await controller.approveAndFreeze(draft);
+
+    const paused1 = await controller.waitUntilSettled();
+    assert.equal(paused1.status, "paused");
+    assert.equal(paused1.pauseReason, "task_failed");
+    assert.equal(scoutCalls, 1);
+    const triage1 = controller.getSnapshot().triageContext;
+    assert.ok(triage1);
+    assert.equal(triage1.failedTasks.length, 1);
+    assert.equal(triage1.failedTasks[0].id, "t1");
+    assert.equal(triage1.humanDecisionRequired, false);
+
+    // Main-window autonomous triage adds prerequisite before t1 and retries t1 atomically
+    const healRes = await controller.mutateDag({
+      addTasks: [
+        {
+          id: "t_prereq",
+          title: "Add prerequisite",
+          description: "Write src/prereq.ts",
+          ownedPaths: ["src/prereq.ts"],
+          beforeTaskIds: ["t1"],
+          acceptanceCriteria: ["ok"],
+        },
+      ],
+      retryTasks: [{ taskId: "t1", hint: "Now src/prereq.ts exists" }],
+      resume: true,
+      isAutonomousTurn: true,
+    });
+    assert.equal(healRes.ok, true);
 
     const done = await controller.waitUntilSettled();
     assert.equal(done.status, "completed");
@@ -2928,24 +3035,50 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
     controllersToClose.push(controller);
     await controller.approveAndFreeze(draft);
 
-    // t1's blocker at 0/2 integrated auto-amended (v1 -> v2) and t1 integrated cleanly,
-    // then t2's blocker at 1/2 integrated deterministically paused at Checkpoint #4!
+    // t1's blocker at 0/2 integrated pauses with triageContext; main window applies amendment
+    const paused1 = await controller.waitUntilSettled();
+    assert.equal(paused1.status, "paused");
+    assert.equal(paused1.pauseReason, "contract_amendment");
+    assert.equal(paused1.contractVersion, 1);
+    assert.equal(scoutCalls, 1);
+    const triage1 = controller.getSnapshot().triageContext;
+    assert.ok(triage1);
+    assert.equal(triage1.pendingContractBlockers.length, 1);
+    assert.equal(triage1.humanDecisionRequired, false);
+
+    const amend1 = await controller.mutateDag({
+      amendContracts: {
+        contracts: amendDraft.amendedContractsMarkdown,
+        summary: amendDraft.summary,
+      },
+      resume: true,
+      isAutonomousTurn: true,
+    });
+    assert.equal(amend1.ok, true);
+    assert.equal(amend1.contractVersion, 2);
+
+    // t1 integrates cleanly, then t2 posts a contract_blocker AFTER t1 is integrated
     const paused = await controller.waitUntilSettled();
     assert.equal(paused.status, "paused");
     assert.equal(paused.pauseReason, "contract_amendment");
     assert.equal(paused.contractVersion, 2);
     assert.equal(paused.autoAmendmentsUsed, 1);
     assert.equal(controller.store.getTask("t1")?.status, "integrated");
-    assert.equal(scoutCalls, 2, "Must NOT spawn amend scout when integrated tasks exist");
-    assert.ok(
-      controller.store
-        .readEvents()
-        .some(
-          (e) =>
-            e.type === "recovery_action" &&
-            e.action === "auto_amendment_applied",
-        ),
-    );
+    assert.equal(scoutCalls, 1, "Must NOT spawn hidden amend scout");
+
+    // Breaking amendment while t1 is integrated requires explicit allowBreaking confirmation
+    const breakingAttempt = await controller.mutateDag({
+      amendContracts: {
+        contracts: "# Contracts v3\n- `export interface Foo { id: number }`\n",
+        summary: "Breaking change to Foo.id",
+      },
+      resume: true,
+      isAutonomousTurn: true,
+    });
+    assert.equal(breakingAttempt.ok, false);
+    assert.equal(breakingAttempt.requiresConfirmation, true);
+    assert.deepEqual(breakingAttempt.affectedIntegratedTasks, ["t1"]);
+    assert.ok((breakingAttempt.contractsUnifiedDiff ?? "").includes("-"));
   });
 
   it("5. routes deps.ts blocked strategy in Step 3 and verifying_final to setup_required (never verifier_error or final_verify_failed)", async () => {

@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   id TEXT PRIMARY KEY,
   ord INTEGER NOT NULL,
   title TEXT NOT NULL,
+  phase TEXT,
   description TEXT NOT NULL,
   depends_on_json TEXT NOT NULL,
   owned_paths_json TEXT NOT NULL,
@@ -180,6 +181,7 @@ export interface TaskRow {
   id: string;
   ord: number;
   title: string;
+  phase?: string | null;
   description: string;
   depends_on_json: string;
   owned_paths_json: string;
@@ -272,6 +274,7 @@ export function ensureAdditiveColumns(db: DatabaseSync): void {
   ensureColumn("tasks", "steering_notes_json", "TEXT");
   ensureColumn("tasks", "complexity", "TEXT");
   ensureColumn("tasks", "risk", "TEXT");
+  ensureColumn("tasks", "phase", "TEXT");
 }
 
 export function rowToSwarmRun(row: RunRow): SwarmRun {
@@ -367,6 +370,9 @@ export function rowToTaskNode(row: TaskRow, attempts: TaskAttempt[]): TaskNode {
     status: row.status as TaskStatus,
     attempts,
   };
+  if (typeof row.phase === "string" && row.phase.length > 0) {
+    node.phase = row.phase;
+  }
   if (row.verify_commands_json !== null) {
     node.verifyCommands = JSON.parse(row.verify_commands_json) as string[];
   }

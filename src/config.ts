@@ -121,6 +121,10 @@ export function resolveProfilePreset(profile: TroopProfile): ProfilePreset {
   return PROFILE_PRESETS[profile];
 }
 
+/**
+ * @deprecated RFC-0004 makes `maxTotalSpawns` genuinely unlimited by default
+ * when unset. Retained for backwards compatibility with existing callers/tests.
+ */
 export function computeDynamicMaxTotalSpawns(initialTaskCount: number): number {
   const safeCount =
     Number.isFinite(initialTaskCount) && initialTaskCount > 0

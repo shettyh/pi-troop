@@ -22,6 +22,7 @@ function sanitizeActivityText(raw: string, maxLen: number): string {
 
 interface PendingDelegationWaiter {
   requestId: string;
+  nodeId: string;
   runId?: string;
   role: TroopRole;
   taskId?: string;
@@ -274,6 +275,16 @@ export class RunnerSessionTracker {
     }
   }
 
+  collectDelegationRunIdsByPrefix(nodeIdPrefix: string): string[] {
+    const runIds: string[] = [];
+    for (const waiter of this.pendingDelegations.values()) {
+      if (waiter.runId && waiter.nodeId.startsWith(nodeIdPrefix)) {
+        runIds.push(waiter.runId);
+      }
+    }
+    return runIds;
+  }
+
   collectActiveRunIds(extraStoreRunIds: Iterable<string> = []): string[] {
     const runIds = new Set<string>();
     for (const meta of this.activeWorkersByRequest.values()) {
@@ -302,7 +313,21 @@ export class RunnerSessionTracker {
   // One-Shot Delegations (Scout / Verifier)
   // -------------------------------------------------------------------------
 
-  async runDelegation(req: SpawnRequest): Promise<RunnerEvent> {
+  async runDelegation(
+    req: SpawnRequest,
+    opts?: { signal?: AbortSignal },
+  ): Promise<RunnerEvent> {
+    const signal = opts?.signal;
+    if (signal?.aborted || this.isClosed()) {
+      return {
+        type: "stopped",
+        runId: "",
+        requestId: req.requestId,
+        nodeId: req.nodeId,
+        error: signal?.aborted ? "Aborted" : "Controller shutdown",
+      };
+    }
+
     let resolveWaiter!: (event: RunnerEvent) => void;
     let settled = false;
     const waitPromise = new Promise<RunnerEvent>((resolve) => {
@@ -317,6 +342,7 @@ export class RunnerSessionTracker {
       req.agent === "troop-verifier" ? req.nodeId.split(":")[0] : undefined;
     const waiter: PendingDelegationWaiter = {
       requestId: req.requestId,
+      nodeId: req.nodeId,
       role: req.agent,
       taskId: taskIdFromNode,
       resolve: resolveWaiter,
@@ -329,27 +355,81 @@ export class RunnerSessionTracker {
       label: req.label ?? `${req.agent}:${req.nodeId}`,
     });
 
-    try {
-      const { runId } = await this.runner.spawn(req);
-      waiter.runId = runId;
-      if (!settled) {
-        this.pendingDelegationByRunId.set(runId, req.requestId);
-        this.attachWatchdogRunId(req.requestId, runId);
-      }
-      return await waitPromise;
-    } catch (err) {
-      this.clearStallWatchdog(req.requestId);
+    const onAbort = () => {
+      this.clearStallWatchdog(req.requestId, waiter.runId);
       this.pendingDelegations.delete(req.requestId);
       if (waiter.runId) {
         this.pendingDelegationByRunId.delete(waiter.runId);
+        void this.runner.stop(waiter.runId).catch(() => {});
       }
+      resolveWaiter({
+        type: "stopped",
+        runId: waiter.runId ?? "",
+        requestId: req.requestId,
+        nodeId: req.nodeId,
+        error: "Aborted",
+      });
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    let spawnPromise: Promise<{ runId: string }>;
+    try {
+      spawnPromise = this.runner.spawn(req);
+    } catch (err) {
+      signal?.removeEventListener("abort", onAbort);
+      this.clearStallWatchdog(req.requestId, waiter.runId);
+      this.pendingDelegations.delete(req.requestId);
       return {
         type: "failed",
-        runId: waiter.runId ?? "",
+        runId: "",
         requestId: req.requestId,
         nodeId: req.nodeId,
         error: err instanceof Error ? err.message : String(err),
       };
+    }
+
+    void spawnPromise.then(
+      ({ runId }) => {
+        waiter.runId = runId;
+        if (signal?.aborted || this.isClosed()) {
+          this.clearStallWatchdog(req.requestId, runId);
+          this.pendingDelegations.delete(req.requestId);
+          this.pendingDelegationByRunId.delete(runId);
+          void this.runner.stop(runId).catch(() => {});
+          resolveWaiter({
+            type: "stopped",
+            runId,
+            requestId: req.requestId,
+            nodeId: req.nodeId,
+            error: signal?.aborted ? "Aborted" : "Controller shutdown",
+          });
+          return;
+        }
+        if (!settled) {
+          this.pendingDelegationByRunId.set(runId, req.requestId);
+          this.attachWatchdogRunId(req.requestId, runId);
+        }
+      },
+      (err) => {
+        this.clearStallWatchdog(req.requestId, waiter.runId);
+        this.pendingDelegations.delete(req.requestId);
+        if (waiter.runId) {
+          this.pendingDelegationByRunId.delete(waiter.runId);
+        }
+        resolveWaiter({
+          type: "failed",
+          runId: waiter.runId ?? "",
+          requestId: req.requestId,
+          nodeId: req.nodeId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      },
+    );
+
+    try {
+      return await waitPromise;
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
     }
   }
 
