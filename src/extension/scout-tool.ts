@@ -18,7 +18,6 @@ import type {
 import {
   detectSuggestedFinalVerifyCommands,
   loadEffectiveConfig,
-  profilePlansByDefault,
   type EffectiveConfigResult,
   type UserConfigOptions,
 } from "../user-config.ts";
@@ -131,74 +130,20 @@ function readGitDirtyStatus(repoRoot: string): {
 export function buildTroopRepoContextFooter(
   repoRoot: string,
   effective: EffectiveConfigResult,
-  opts?: { userConfigOpts?: UserConfigOptions; hasUI?: boolean },
 ): string {
-  const env = opts?.userConfigOpts?.env ?? process.env;
-  const trustedViaEnv = env.PI_TROOP_TRUST_PROJECT_COMMANDS === "1";
-  const planBeforeDispatch =
-    opts?.hasUI !== false && profilePlansByDefault(effective.profile);
   const cfg = effective.config;
+  const detected = detectSuggestedFinalVerifyCommands(repoRoot);
+  const finalLabel =
+    detected.length > 0
+      ? `${detected.join(" ; ")} (auto-detected)`
+      : "(none detected)";
 
   const lines: string[] = [
     "[TROOP REPO CONTEXT]",
-    `Profile: ${effective.profile} (planBeforeDispatch: ${planBeforeDispatch})`,
-    `Defaults: maxConcurrency=${cfg.maxConcurrency} | maxBudgetUsd=${cfg.maxBudgetUsd !== undefined ? formatUsd(cfg.maxBudgetUsd) : "unlimited"} | autoApply=${cfg.autoApply}`,
+    `Defaults: maxConcurrency=${cfg.maxConcurrency} | autoApply=${cfg.autoApply}`,
     `Protected paths: ${cfg.protectedPaths.join(", ")}`,
+    `Verify commands: final=${finalLabel}`,
   ];
-
-  // Verification & setup commands + trust status
-  const untrusted = effective.untrustedProjectShellCommands;
-  if (untrusted && !trustedViaEnv) {
-    const parts: string[] = [];
-    if (untrusted.worktreeSetupCommand) {
-      parts.push(`worktreeSetupCommand="${untrusted.worktreeSetupCommand}"`);
-    }
-    if (untrusted.perMergeVerifyCommands?.length) {
-      parts.push(
-        `perMergeVerifyCommands=${JSON.stringify(untrusted.perMergeVerifyCommands)}`,
-      );
-    }
-    if (untrusted.finalVerifyCommands?.length) {
-      parts.push(
-        `finalVerifyCommands=${JSON.stringify(untrusted.finalVerifyCommands)}`,
-      );
-    }
-    lines.push(
-      `Verify/Setup commands: UNTRUSTED project commands in .pi/troop.json (${parts.join("; ")}) — user confirmation required on troop_dispatch (or set PI_TROOP_TRUST_PROJECT_COMMANDS=1 in headless mode).`,
-    );
-  } else {
-    const perMerge =
-      cfg.perMergeVerifyCommands.length > 0
-        ? cfg.perMergeVerifyCommands.join(" ; ")
-        : "(none)";
-
-    let finalLabel: string;
-    if (effective.overrides.finalVerifyCommands !== undefined) {
-      finalLabel =
-        cfg.finalVerifyCommands.length > 0
-          ? `${cfg.finalVerifyCommands.join(" ; ")} (configured)`
-          : "(explicitly disabled)";
-    } else {
-      const detected = detectSuggestedFinalVerifyCommands(repoRoot);
-      finalLabel =
-        detected.length > 0
-          ? `${detected.join(" ; ")} (auto-detected)`
-          : "(none detected)";
-    }
-
-    const setupLabel = cfg.worktreeSetupCommand?.trim()
-      ? cfg.worktreeSetupCommand.trim()
-      : "(none)";
-    const trustNote =
-      effective.projectCommandsTrustedViaFlag || (untrusted && trustedViaEnv)
-        ? " [trusted via PI_TROOP_TRUST_PROJECT_COMMANDS=1]"
-        : effective.projectConfigExists
-          ? " [trusted]"
-          : "";
-    lines.push(
-      `Verify/Setup commands${trustNote}: perMerge=${perMerge} | final=${finalLabel} | worktreeSetup=${setupLabel}`,
-    );
-  }
 
   // Working-tree cleanliness status
   const gitStatus = readGitDirtyStatus(repoRoot);
@@ -368,10 +313,7 @@ export async function executeTroopScout(
     );
   }
 
-  const env = opts.userConfigOpts?.env ?? process.env;
-  const effective = loadEffectiveConfig(opts.repoRoot, opts.userConfigOpts, {
-    trustProjectCommands: env.PI_TROOP_TRUST_PROJECT_COMMANDS === "1",
-  });
+  const effective = loadEffectiveConfig(opts.userConfigOpts);
   const maxConcurrency = Math.max(1, effective.config.maxConcurrency || 4);
   const scoutModelOverride = effective.config.roleModels?.["troop-scout"];
   const subdirPrefix = computeSubdirPrefix(opts.repoRoot, opts.cwd);
@@ -379,10 +321,7 @@ export async function executeTroopScout(
     opts.activeRunId?.trim() || `scout-${randomBytes(4).toString("hex")}`;
   const includeRepoContext = input.includeRepoContext !== false;
   const repoContext = includeRepoContext
-    ? buildTroopRepoContextFooter(opts.repoRoot, effective, {
-        userConfigOpts: opts.userConfigOpts,
-        hasUI: opts.hasUI,
-      })
+    ? buildTroopRepoContextFooter(opts.repoRoot, effective)
     : undefined;
 
   const usageDelta = emptyBudgetState();

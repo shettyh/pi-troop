@@ -570,9 +570,9 @@ async function dispatchSingleWorkerLocked(
   if (prov.strategy === "blocked") {
     const baseReason =
       prov.error ?? `Dependency provisioning blocked for task "${task.id}"`;
-    const msg = baseReason.includes("/troop resume --worktree-setup")
+    const msg = baseReason.includes("Ensure repository dependencies")
       ? `Task "${task.id}": ${baseReason}`
-      : `Task "${task.id}": ${baseReason}. Run /troop resume --worktree-setup "<cmd>" or configure worktreeSetupCommand to continue.`;
+      : `Task "${task.id}": ${baseReason}. Fix repository dependency setup and resume to continue.`;
     host.setLastDiagnostic(msg);
     host.appendAudit({
       type: "error",

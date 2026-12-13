@@ -43,7 +43,7 @@ import {
   applyAutoWithFallback,
   resolveAppliedStrategy,
 } from "./completion.ts";
-import { resolveRunEffectiveOverridesWithTrust } from "./configure-ui.ts";
+import { loadEffectiveConfigWithWarnings } from "./configure-ui.ts";
 import { executeTroopScout } from "./scout-tool.ts";
 import { TROOP_WAKEUP_MESSAGE_TYPE } from "./scrollback.ts";
 import type {
@@ -741,7 +741,7 @@ export function registerTroopOrchestratorHooksAndTools(
     name: "troop_scout",
     label: "Troop Scout",
     description:
-      "Run 1..N parallel read-only troop-scout research subagents (read/grep/find/ls only) to investigate a repository without bloating main-window context, returning structured findings plus a [TROOP REPO CONTEXT] footer (profile/planBeforeDispatch, verify commands, dirty-tree check, repo memory). For small/coupled edits, edit directly with normal Pi tools instead of starting a wave.",
+      "Run 1..N parallel read-only troop-scout research subagents (read/grep/find/ls only) to investigate a repository without bloating main-window context, returning structured findings plus a [TROOP REPO CONTEXT] footer (defaults, auto-detected verify commands, dirty-tree check, repo memory). For small/coupled edits, edit directly with normal Pi tools instead of starting a wave.",
     promptSnippet:
       "Run parallel read-only codebase research before designing contracts/tasks for troop_dispatch (edit directly for small/coupled changes).",
     annotations: {
@@ -778,7 +778,7 @@ export function registerTroopOrchestratorHooksAndTools(
       includeRepoContext: Type.Optional(
         Type.Boolean({
           description:
-            "Default true: attach [TROOP REPO CONTEXT] footer with profile, verify commands, dirty-tree status, and repo memory.",
+            "Default true: attach [TROOP REPO CONTEXT] footer with defaults, auto-detected verify commands, dirty-tree status, and repo memory.",
         }),
       ),
     }),
@@ -892,8 +892,7 @@ export function registerTroopOrchestratorHooksAndTools(
       maxBudgetUsd: Type.Optional(
         Type.Number({
           exclusiveMinimum: 0,
-          description:
-            "Optional USD budget cap (can set a cap when unset or tighten an existing configured cap; cannot raise an existing cap).",
+          description: "Optional USD budget cap for this wave.",
         }),
       ),
       wait: Type.Optional(
@@ -946,9 +945,7 @@ export function registerTroopOrchestratorHooksAndTools(
         const normalizedTasks = params.tasks.map((t, i) =>
           validatePlanTaskInput(t, `tasks[${i}]`),
         );
-        const effective = loadEffectiveConfig(repoRoot, userConfigOpts, {
-          trustProjectCommands: env.PI_TROOP_TRUST_PROJECT_COMMANDS === "1",
-        });
+        const effective = loadEffectiveConfig(userConfigOpts);
         const pathOpts = {
           caseInsensitive:
             process.platform === "darwin" || process.platform === "win32",
@@ -1001,31 +998,15 @@ export function registerTroopOrchestratorHooksAndTools(
         );
       }
 
-      const {
-        overrides: mergedConfig,
-        projectCommandsDeclined,
-      } = await resolveRunEffectiveOverridesWithTrust(
-        ctx,
-        repoRoot,
-        {},
-        userConfigOpts,
-      );
+      const effective = loadEffectiveConfigWithWarnings(ctx, userConfigOpts);
+      const mergedConfig: Partial<RunConfig> = { ...effective.overrides };
 
-      // Tighten-only maxBudgetUsd invariant.
       if (params.maxBudgetUsd !== undefined) {
         if (
           !Number.isFinite(params.maxBudgetUsd) ||
           params.maxBudgetUsd <= 0
         ) {
           throw new Error("maxBudgetUsd must be a positive number.");
-        }
-        if (
-          mergedConfig.maxBudgetUsd !== undefined &&
-          params.maxBudgetUsd > mergedConfig.maxBudgetUsd
-        ) {
-          throw new Error(
-            `Cannot raise configured maxBudgetUsd (${formatUsd(mergedConfig.maxBudgetUsd)}) to ${formatUsd(params.maxBudgetUsd)} via troop_dispatch; maxBudgetUsd can only set a cap when unset or tighten an existing cap.`,
-          );
         }
         mergedConfig.maxBudgetUsd = params.maxBudgetUsd;
       }
@@ -1034,15 +1015,10 @@ export function registerTroopOrchestratorHooksAndTools(
         mergedConfig.autoApply = params.autoApply;
       }
 
-      // Fallback to auto-detected finalVerifyCommands when unset (not explicitly []) and project commands were not declined.
-      if (
-        mergedConfig.finalVerifyCommands === undefined &&
-        !projectCommandsDeclined
-      ) {
-        const detected = detectSuggestedFinalVerifyCommands(repoRoot);
-        if (detected.length > 0) {
-          mergedConfig.finalVerifyCommands = detected;
-        }
+      // Auto-detect finalVerifyCommands from repository manifests.
+      const detected = detectSuggestedFinalVerifyCommands(repoRoot);
+      if (detected.length > 0) {
+        mergedConfig.finalVerifyCommands = detected;
       }
 
       const shouldWait = params.wait ?? !ctx.hasUI;
@@ -1569,7 +1545,7 @@ export function registerTroopOrchestratorHooksAndTools(
     name: "troop_control",
     label: "Troop Control",
     description:
-      "Execute run-level pi-troop lifecycle switches: pause, resume (optionally raising maxBudgetUsd, raising/uncapping maxTotalSpawns, or reloading trusted worktreeSetupCommand after setup_required), apply, undo, or stop.",
+      "Execute run-level pi-troop lifecycle switches: pause, resume (optionally raising maxBudgetUsd or raising/uncapping maxTotalSpawns), apply, undo, or stop.",
     promptSnippet:
       "Control the active/recent pi-troop wave lifecycle (pause, resume, apply, undo, stop).",
     parameters: Type.Object({
@@ -1682,7 +1658,6 @@ export function registerTroopOrchestratorHooksAndTools(
           const resumeOpts: {
             maxBudgetUsd?: number;
             maxTotalSpawns?: number | null;
-            worktreeSetupCommand?: string;
             isAutonomousTurn?: boolean;
           } = {
             isAutonomousTurn: isAutonomous,
@@ -1707,23 +1682,6 @@ export function registerTroopOrchestratorHooksAndTools(
               );
             }
             resumeOpts.maxTotalSpawns = params.maxTotalSpawns;
-          }
-
-          // setup_required recovery: reload effective trusted project config and forward newly configured worktreeSetupCommand.
-          if (pauseReason === "setup_required") {
-            const repoRoot = host.resolveRepoRoot(ctx.cwd);
-            if (repoRoot) {
-              const { overrides } = await resolveRunEffectiveOverridesWithTrust(
-                ctx,
-                repoRoot,
-                {},
-                host.getUserConfigOpts(),
-              );
-              const reloadedCmd = overrides.worktreeSetupCommand?.trim();
-              if (reloadedCmd) {
-                resumeOpts.worktreeSetupCommand = reloadedCmd;
-              }
-            }
           }
 
           const shouldWait = params.wait ?? !ctx.hasUI;
@@ -1756,9 +1714,6 @@ export function registerTroopOrchestratorHooksAndTools(
                   ...(resumeOpts.maxTotalSpawns !== undefined
                     ? { maxTotalSpawns: resumeOpts.maxTotalSpawns }
                     : {}),
-                  ...(resumeOpts.worktreeSetupCommand
-                    ? { worktreeSetupCommand: resumeOpts.worktreeSetupCommand }
-                    : {}),
                 },
               );
             }
@@ -1770,11 +1725,6 @@ export function registerTroopOrchestratorHooksAndTools(
             if (resumeOpts.maxTotalSpawns !== undefined) {
               extras.push(
                 `maxTotalSpawns=${resumeOpts.maxTotalSpawns === null ? "unlimited" : resumeOpts.maxTotalSpawns}`,
-              );
-            }
-            if (resumeOpts.worktreeSetupCommand) {
-              extras.push(
-                `worktreeSetupCommand="${resumeOpts.worktreeSetupCommand}"`,
               );
             }
             return textResult(
@@ -1792,9 +1742,6 @@ export function registerTroopOrchestratorHooksAndTools(
                   : {}),
                 ...(resumeOpts.maxTotalSpawns !== undefined
                   ? { maxTotalSpawns: resumeOpts.maxTotalSpawns }
-                  : {}),
-                ...(resumeOpts.worktreeSetupCommand
-                  ? { worktreeSetupCommand: resumeOpts.worktreeSetupCommand }
                   : {}),
               },
             );

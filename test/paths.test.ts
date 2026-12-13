@@ -596,8 +596,10 @@ describe("config defaults, IDs, and hashing", () => {
     assert.equal(cfg1.stallTimeoutMs, 300_000);
     assert.equal(cfg1.worktreeNodeModulesMode, "auto");
     assert.equal(cfg1.requireFreshVerifier, true);
+    assert.equal(cfg1.verifierPolicy, "adaptive");
+    assert.equal(cfg1.finalAdversarialReview, true);
     assert.equal(cfg1.scopePolicy, "strict");
-    assert.equal(cfg1.proposalPolicy, "human_gate");
+    assert.equal(cfg1.proposalPolicy, "auto_admit");
     assert.equal(cfg1.maxProposedTasksPerRun, 8);
     assert.equal(cfg1.maxProposalDepth, 2);
     assert.equal(cfg1.onTaskFailure, "continue_independent");

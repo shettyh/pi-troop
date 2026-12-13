@@ -4,11 +4,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { buildCleanGitEnv } from "../src/io.ts";
-import type { TroopProfile } from "../src/types.ts";
 import type { PersistedTroopConfig } from "../src/user-config.ts";
 import { createEmptyBucketCounts } from "./attribution.ts";
 import {
   discoverPiSubagentsExtensionPath,
+  formatModelSpec,
   getPiTroopRepoRoot,
   runPiCommand,
 } from "./pi-exec.ts";
@@ -35,21 +35,19 @@ const execFileAsync = promisify(execFile);
 
 export const VALID_COMPARE_ARMS: readonly CompareArm[] = Object.freeze([
   "single",
-  "troop-fast",
-  "troop-balanced",
-  "troop-thorough",
+  "troop",
 ]);
 
 export function parseCompareArms(raw?: string): CompareArm[] {
   if (!raw || raw.trim().length === 0) {
-    return ["single", "troop-balanced"];
+    return ["single", "troop"];
   }
   const tokens = raw
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
   if (tokens.length === 0) {
-    return ["single", "troop-balanced"];
+    return ["single", "troop"];
   }
   const seen = new Set<CompareArm>();
   const out: CompareArm[] = [];
@@ -68,58 +66,23 @@ export function parseCompareArms(raw?: string): CompareArm[] {
   return out;
 }
 
-function profileForArm(arm: CompareArm): TroopProfile | undefined {
-  switch (arm) {
-    case "troop-fast":
-      return "fast";
-    case "troop-balanced":
-      return "balanced";
-    case "troop-thorough":
-      return "thorough";
-    case "single":
-      return undefined;
-  }
-}
-
-function formatModelSpec(model?: string, thinking?: string): string | undefined {
-  if (!model) return undefined;
-  const trimmed = model.trim();
-  if (!trimmed) return undefined;
-  if (!thinking || trimmed.includes(":")) return trimmed;
-  return `${trimmed}:${thinking.trim()}`;
-}
-
 /**
- * Builds an isolated global config JSON object for a `pi-troop` compare arm,
- * passed via `PI_TROOP_GLOBAL_CONFIG` so the materialized scenario repo stays
- * 100% clean and avoids untrusted project-command prompts.
+ * Builds an isolated models-only global config JSON object for the `troop`
+ * compare arm, passed via `PI_TROOP_GLOBAL_CONFIG` so the materialized
+ * scenario repo stays 100% clean and isolated from `~/.pi/agent/troop.json`.
  */
 export function buildArmGlobalConfig(
-  profile: TroopProfile,
-  opts: Pick<
-    CompareArmExecutionOptions,
-    "model" | "thinking" | "maxBudgetUsd" | "concurrency"
-  > = {},
+  opts: Pick<CompareArmExecutionOptions, "model" | "thinking"> = {},
 ): PersistedTroopConfig {
-  const cfg: PersistedTroopConfig = {
-    profile,
-    autoApply: true,
-  };
-  if (opts.maxBudgetUsd !== undefined) {
-    cfg.maxBudgetUsd = opts.maxBudgetUsd;
-  }
-  if (opts.concurrency !== undefined) {
-    cfg.maxConcurrency = opts.concurrency;
-  }
   const modelSpec = formatModelSpec(opts.model, opts.thinking);
-  if (modelSpec) {
-    cfg.roleModels = {
-      "troop-scout": { model: modelSpec },
-      "troop-worker": { model: modelSpec },
-      "troop-verifier": { model: modelSpec },
-    };
+  if (!modelSpec) {
+    return {};
   }
-  return cfg;
+  return {
+    models: {
+      default: modelSpec,
+    },
+  };
 }
 
 /**
@@ -187,8 +150,6 @@ export interface CompareArmExecutionOptions {
   model?: string;
   thinking?: string;
   timeoutMs?: number;
-  maxBudgetUsd?: number;
-  concurrency?: number;
   forceSwarm?: boolean;
   checkFalsePositives?: boolean;
   piSubagentsPath?: string;
@@ -257,8 +218,7 @@ export async function executeLiveCompareArm(
       };
     }
 
-    // Troop arm (`troop-fast` | `troop-balanced` | `troop-thorough`)
-    const profile = profileForArm(arm)!;
+    // Troop arm (`troop`)
     const piTroopRoot = getPiTroopRepoRoot();
     const piSubagentsPath = discoverPiSubagentsExtensionPath(
       opts.piSubagentsPath,
@@ -271,7 +231,7 @@ export async function executeLiveCompareArm(
     try {
       writeFileSync(
         tempConfigPath,
-        `${JSON.stringify(buildArmGlobalConfig(profile, opts), null, 2)}\n`,
+        `${JSON.stringify(buildArmGlobalConfig(opts), null, 2)}\n`,
         "utf8",
       );
 
@@ -301,7 +261,6 @@ export async function executeLiveCompareArm(
         timeoutMs: opts.timeoutMs ?? 900_000,
         env: {
           PI_TROOP_GLOBAL_CONFIG: tempConfigPath,
-          PI_TROOP_TRUST_PROJECT_COMMANDS: "1",
         },
       });
     } finally {
@@ -517,7 +476,7 @@ export async function runCompare(
   const arms: CompareArm[] =
     options.arms && options.arms.length > 0
       ? [...options.arms]
-      : ["single", "troop-balanced"];
+      : ["single", "troop"];
   const executor = options.executor ?? executeLiveCompareArm;
 
   const rows: CompareScenarioRow[] = [];

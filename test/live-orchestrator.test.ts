@@ -821,17 +821,17 @@ describe("Live Pi Orchestrator UX & Controller-Level Completion (RFC-0004)", () 
       hasUI: true,
       cwd: tmpDir!,
       selects: [
-        "Model: inherit",
-        "Custom model string...",
-        "Model: openai/gpt-5",
-        "Custom model string...",
+        "Default model (all roles): inherit session",
+        "Custom provider/model[:thinking]...",
+        "Default model (all roles): openai/gpt-5",
+        "Custom provider/model[:thinking]...",
         "Done",
       ],
       inputs: ["openai/gpt-5", ""],
     });
     await rich.commands.get("troop")!.handler("configure", ctx);
     assert.equal(
-      loadGlobalConfig(userConfigOpts).roleModels?.["troop-worker"]?.model,
+      loadGlobalConfig(userConfigOpts).models?.default,
       "openai/gpt-5",
     );
   });

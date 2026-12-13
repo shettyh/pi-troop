@@ -9,7 +9,6 @@ import type {
   RunStatus,
   TaskComplexity,
   TaskRisk,
-  TroopProfile,
   VerifierPolicy,
   WorkerExecutionMode,
 } from "../src/types.ts";
@@ -156,7 +155,6 @@ export interface FailureAttributionSummary {
 }
 
 export interface AdaptiveReviewMetrics {
-  profile?: TroopProfile;
   verifierPolicy?: VerifierPolicy;
   finalAdversarialReview?: boolean;
   verifiersRun: number;
@@ -301,11 +299,7 @@ export interface ScoutEvalReport {
   cases: ScoutEvalCaseResult[];
 }
 
-export type CompareArm =
-  | "single"
-  | "troop-fast"
-  | "troop-balanced"
-  | "troop-thorough";
+export type CompareArm = "single" | "troop";
 
 export interface CompareArmRunResult {
   scenarioId: string;

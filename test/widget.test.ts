@@ -197,6 +197,7 @@ describe("below-editor Troop widget renderer", () => {
     );
 
     const snap = makeSnapshot({
+      run: makeRun({ config: { ...DEFAULT_RUN_CONFIG, proposalPolicy: "human_gate" } }),
       tasks,
       activeWorkers: 6,
       activeWorkerActivities,
@@ -799,6 +800,7 @@ describe("below-editor Troop widget renderer", () => {
     );
 
     const snap = makeSnapshot({
+      run: makeRun({ config: { ...DEFAULT_RUN_CONFIG, proposalPolicy: "human_gate" } }),
       tasks,
       activeWorkers: 5,
       activeVerifyingTaskId: "t6",

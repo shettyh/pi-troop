@@ -4,6 +4,10 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildCleanGitEnv } from "../src/io.ts";
+import {
+  VALID_THINKING_LEVELS,
+  isValidThinkingLevel,
+} from "../src/user-config.ts";
 
 export interface PiJsonUsageSummary {
   inputTokens: number;
@@ -37,6 +41,34 @@ export interface RunPiCommandResult {
 export function getPiTroopRepoRoot(): string {
   const thisFile = fileURLToPath(import.meta.url);
   return path.resolve(path.dirname(thisFile), "..");
+}
+
+/**
+ * Formats a `provider/model[:thinking]` spec for `troop.json`, preserving
+ * colon-containing model IDs (e.g. `ollama/qwen2.5:32b` + `high` ->
+ * `ollama/qwen2.5:32b:high`) and letting an explicit `thinking` override any
+ * trailing `:<thinking>` suffix on `model`.
+ */
+export function formatModelSpec(
+  model?: string,
+  thinking?: string,
+): string | undefined {
+  if (!model) return undefined;
+  const trimmed = model.trim();
+  if (!trimmed) return undefined;
+  const trimmedThinking = thinking?.trim();
+  if (!trimmedThinking) return trimmed;
+  if (!isValidThinkingLevel(trimmedThinking)) {
+    throw new Error(
+      `Invalid thinking level "${trimmedThinking}". Valid levels: ${VALID_THINKING_LEVELS.join(", ")}`,
+    );
+  }
+  const normalizedThinking = trimmedThinking.toLowerCase();
+  const lastColon = trimmed.lastIndexOf(":");
+  if (lastColon !== -1 && isValidThinkingLevel(trimmed.slice(lastColon + 1))) {
+    return `${trimmed.slice(0, lastColon)}:${normalizedThinking}`;
+  }
+  return `${trimmed}:${normalizedThinking}`;
 }
 
 /**

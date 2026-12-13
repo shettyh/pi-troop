@@ -21,6 +21,7 @@ import {
 import type { PersistedTroopConfig } from "../src/user-config.ts";
 import {
   discoverPiSubagentsExtensionPath,
+  formatModelSpec,
   getPiTroopRepoRoot,
   runPiCommand,
 } from "./pi-exec.ts";
@@ -61,35 +62,23 @@ export interface DryRunDispatchPlan {
   risks?: unknown;
 }
 
-function formatModelSpec(model?: string, thinking?: string): string | undefined {
-  if (!model) return undefined;
-  const trimmed = model.trim();
-  if (!trimmed) return undefined;
-  if (!thinking || trimmed.includes(":")) return trimmed;
-  return `${trimmed}:${thinking.trim()}`;
-}
-
 /**
- * Builds a minimal isolated global config for main-window planning evals so
- * scenario repositories remain completely clean and avoid project-command prompts.
+ * Builds a minimal isolated models-only global config for main-window planning
+ * evals so scenario repositories stay clean and isolated from `~/.pi/agent/troop.json`.
  */
 export function buildScoutEvalGlobalConfig(opts?: {
   model?: string;
   thinking?: string;
 }): PersistedTroopConfig {
-  const cfg: PersistedTroopConfig = {
-    profile: "balanced",
-    autoApply: true,
-  };
   const modelSpec = formatModelSpec(opts?.model, opts?.thinking);
-  if (modelSpec) {
-    cfg.roleModels = {
-      "troop-scout": { model: modelSpec },
-      "troop-worker": { model: modelSpec },
-      "troop-verifier": { model: modelSpec },
-    };
+  if (!modelSpec) {
+    return {};
   }
-  return cfg;
+  return {
+    models: {
+      default: modelSpec,
+    },
+  };
 }
 
 /**
@@ -762,7 +751,6 @@ export async function executeLiveScoutCase(
       env: {
         PI_TROOP_DRY_RUN_DISPATCH: "1",
         PI_TROOP_GLOBAL_CONFIG: tempConfigPath,
-        PI_TROOP_TRUST_PROJECT_COMMANDS: "1",
       },
     });
 

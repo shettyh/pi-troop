@@ -653,9 +653,9 @@ export async function runMergeLane(
             reason: "Step 3 dependency provisioning blocked",
           });
         }
-        const msg = execRes.error.includes("/troop resume --worktree-setup")
+        const msg = execRes.error.includes("Ensure repository dependencies")
           ? `Task "${task.id}" (Step 3 verify): ${execRes.error}`
-          : `Task "${task.id}" (Step 3 verify): ${execRes.error}. Run /troop resume --worktree-setup "<cmd>" or configure worktreeSetupCommand to continue.`;
+          : `Task "${task.id}" (Step 3 verify): ${execRes.error}. Fix repository dependency setup and resume to continue.`;
         host.setLastDiagnostic(msg);
         host.appendAudit({
           type: "error",
@@ -1516,9 +1516,9 @@ export async function runFinalVerification(
         ) {
           return;
         }
-        const msg = execRes.error.includes("/troop resume --worktree-setup")
+        const msg = execRes.error.includes("Ensure repository dependencies")
           ? `Final verification: ${execRes.error}`
-          : `Final verification: ${execRes.error}. Run /troop resume --worktree-setup "<cmd>" or configure worktreeSetupCommand to continue.`;
+          : `Final verification: ${execRes.error}. Fix repository dependency setup and resume to continue.`;
         host.setLastDiagnostic(msg);
         host.appendAudit({
           type: "error",

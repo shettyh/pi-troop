@@ -2,6 +2,11 @@ import { existsSync, mkdirSync, realpathSync, statSync, writeFileSync } from "no
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+  VALID_THINKING_LEVELS,
+  isValidThinkingLevel,
+  type ThinkingLevelValue,
+} from "../src/user-config.ts";
+import {
   formatCompareMarkdown,
   parseCompareArms,
   runCompare,
@@ -66,7 +71,7 @@ function formatHelpText(): string {
     "  node bench/cli.ts grade <scenarioId> --repo <path> [--ref <ref>] [--run-id <runId>] [--check-fp] [--json]",
     "  node bench/cli.ts smoke [scenarioId] [--json]",
     "  node bench/cli.ts scout-eval [--replay] [--case <id1,id2>] [--category <cat1,cat2>] [--model <m>] [--thinking <t>] [--concurrency <n>] [--timeout <ms>] [--pi-subagents <path>] [--out <path>] [--json]",
-    "  node bench/cli.ts compare [scenarioId1,scenarioId2] [--arms single,troop-balanced] [--model <m>] [--thinking <t>] [--max-budget <usd>] [--concurrency <n>] [--timeout <ms>] [--force-swarm] [--check-fp] [--pi-subagents <path>] [--out <path>] [--json]",
+    "  node bench/cli.ts compare [scenarioId1,scenarioId2] [--arms single,troop] [--model <m>] [--thinking <t>] [--timeout <ms>] [--force-swarm] [--check-fp] [--pi-subagents <path>] [--keep-repos] [--out <path>] [--json]",
     "  node bench/cli.ts help",
     "",
   ].join("\n");
@@ -117,13 +122,15 @@ function parsePositiveIntFlag(raw: string | undefined, name: string): number | u
   return parsed;
 }
 
-function parsePositiveNumberFlag(raw: string | undefined, name: string): number | undefined {
+function parseThinkingFlag(raw: string | undefined): ThinkingLevelValue | undefined {
   if (raw === undefined) return undefined;
-  const parsed = Number(raw);
-  if (!Number.isFinite(parsed) || parsed <= 0) {
-    throw new Error(`${name} must be a positive number (got "${raw}")`);
+  const trimmed = raw.trim();
+  if (!isValidThinkingLevel(trimmed)) {
+    throw new Error(
+      `Invalid --thinking level "${raw}". Valid levels: ${VALID_THINKING_LEVELS.join(", ")}`,
+    );
   }
-  return parsed;
+  return trimmed.toLowerCase() as ThinkingLevelValue;
 }
 
 function formatMetricsLines(metrics: SwarmRunMetrics): string[] {
@@ -584,6 +591,7 @@ export async function runCli(
           }
         }
 
+        const thinking = parseThinkingFlag(parsed.values.get("--thinking"));
         const concurrency = parsePositiveIntFlag(
           parsed.values.get("--concurrency"),
           "--concurrency",
@@ -602,9 +610,7 @@ export async function runCli(
           ...(parsed.values.get("--model")
             ? { model: parsed.values.get("--model") }
             : {}),
-          ...(parsed.values.get("--thinking")
-            ? { thinking: parsed.values.get("--thinking") }
-            : {}),
+          ...(thinking ? { thinking } : {}),
           ...(concurrency !== undefined ? { concurrency } : {}),
           ...(timeoutMs !== undefined ? { timeoutMs } : {}),
           ...(parsed.values.get("--pi-subagents")
@@ -648,8 +654,6 @@ export async function runCli(
             "--arms",
             "--model",
             "--thinking",
-            "--max-budget",
-            "--concurrency",
             "--timeout",
             "--pi-subagents",
             "--out",
@@ -658,7 +662,7 @@ export async function runCli(
         );
         if (parsed.positionals.length > 1) {
           writeErr(
-            "Usage: node bench/cli.ts compare [scenarioId1,scenarioId2] [--arms single,troop-balanced] [--model <m>] [--out <path>] [--json]\n",
+            "Usage: node bench/cli.ts compare [scenarioId1,scenarioId2] [--arms single,troop] [--model <m>] [--out <path>] [--json]\n",
           );
           return 1;
         }
@@ -668,14 +672,7 @@ export async function runCli(
           .map((s) => s.trim())
           .filter(Boolean);
         const arms = parseCompareArms(parsed.values.get("--arms"));
-        const maxBudgetUsd = parsePositiveNumberFlag(
-          parsed.values.get("--max-budget"),
-          "--max-budget",
-        );
-        const concurrency = parsePositiveIntFlag(
-          parsed.values.get("--concurrency"),
-          "--concurrency",
-        );
+        const thinking = parseThinkingFlag(parsed.values.get("--thinking"));
         const timeoutMs = parsePositiveIntFlag(
           parsed.values.get("--timeout"),
           "--timeout",
@@ -688,11 +685,7 @@ export async function runCli(
           ...(parsed.values.get("--model")
             ? { model: parsed.values.get("--model") }
             : {}),
-          ...(parsed.values.get("--thinking")
-            ? { thinking: parsed.values.get("--thinking") }
-            : {}),
-          ...(maxBudgetUsd !== undefined ? { maxBudgetUsd } : {}),
-          ...(concurrency !== undefined ? { concurrency } : {}),
+          ...(thinking ? { thinking } : {}),
           ...(timeoutMs !== undefined ? { timeoutMs } : {}),
           ...(parsed.values.get("--pi-subagents")
             ? { piSubagentsPath: parsed.values.get("--pi-subagents") }

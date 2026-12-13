@@ -916,7 +916,7 @@ describe("TroopStore SQLite WAL persistence & transactions", () => {
     try {
       assert.equal(reopened.listProposals().length, 4);
       assert.equal(reopened.countApprovedProposals(), 1);
-      assert.equal(reopened.getRun()?.config.proposalPolicy, "human_gate");
+      assert.equal(reopened.getRun()?.config.proposalPolicy, "auto_admit");
     } finally {
       reopened.close();
     }

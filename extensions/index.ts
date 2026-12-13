@@ -872,12 +872,7 @@ export function createPiTroopExtension(
 
         if (cmd.kind === "configure") {
           try {
-            await handleConfigureCommand(
-              ctx,
-              cmd,
-              deps.resolveRepoRoot(ctx.cwd),
-              deps.userConfigOpts,
-            );
+            await handleConfigureCommand(ctx, cmd, deps.userConfigOpts);
           } catch (err) {
             ctx.ui.notify(
               `pi-troop configure error: ${formatError(err)}`,

@@ -1197,6 +1197,9 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
         maxConcurrency: 2,
         workerExecutionMode: "rpc_detached",
         stallTimeoutMs: 150,
+        proposalPolicy: "human_gate",
+        verifierPolicy: "always",
+        finalAdversarialReview: false,
       },
       onAlert: (msg) => alerts.push(msg),
     });
@@ -1513,6 +1516,8 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
           workerExecutionMode: "delegation",
           proposalPolicy: "human_gate",
           stallTimeoutMs: 60,
+          verifierPolicy: "always",
+          finalAdversarialReview: false,
         },
         onAlert: (msg) => alerts2.push(msg),
       },
@@ -1581,6 +1586,7 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
         repoRoot: repo3,
         worktreeManager: wm3,
         runner: runnerC,
+        config: { verifierPolicy: "always", finalAdversarialReview: false },
       },
     );
     await cC.pause({ stopActive: true });
@@ -1922,6 +1928,8 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
       config: {
         stallTimeoutMs: 120,
         perMergeVerifyCommands: ["node -e 'process.exit(0)'"],
+        verifierPolicy: "always",
+        finalAdversarialReview: false,
       },
       onAlert: (message, level) => alerts.push({ message, level }),
       onStateChange: (snap) => snapshots.push(snap),
@@ -2567,7 +2575,11 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
       repoRoot,
       worktreeManager: wm,
       runner,
-      config: { maxAutoRemediations: 2 },
+      config: {
+        maxAutoRemediations: 2,
+        verifierPolicy: "always",
+        finalAdversarialReview: false,
+      },
     });
 
     const paused1 = await controller.waitUntilSettled();
@@ -3010,6 +3022,7 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
         repoRoot,
         worktreeManager: wm,
         runner,
+        config: { verifierPolicy: "always", finalAdversarialReview: false },
         verifierRetryBackoffMs: 5,
       });
 
@@ -3077,6 +3090,7 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
         repoRoot,
         worktreeManager: wm,
         runner,
+        config: { verifierPolicy: "always", finalAdversarialReview: false },
         verifierRetryBackoffMs: 5,
       });
 

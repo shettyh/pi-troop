@@ -384,7 +384,6 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
         worktreeManager: offWm,
         runner: offRunner,
         config: {
-          profile: "balanced",
           verifierPolicy: "off",
           perMergeVerifyCommands: ['node -e "process.exit(0)"'],
         },
