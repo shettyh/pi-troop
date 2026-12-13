@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.13.0](https://github.com/shettyh/pi-troop/compare/v0.12.1...v0.13.0) (2026-12-13)
+
+
+### ⚠ BREAKING CHANGES
+
+* simplify user config to global models-only
+
+### Features
+
+* simplify user config to global models-only ([39b3999](https://github.com/shettyh/pi-troop/commit/39b39991baa4cfed75c3f1b14e08d36cd03168b6))
+
 ## [0.12.1](https://github.com/shettyh/pi-troop/compare/v0.12.0...v0.12.1) (2026-12-13)
 
 
