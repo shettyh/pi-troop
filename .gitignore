@@ -3,6 +3,7 @@ dist/
 coverage/
 .DS_Store
 .pi/troop/
+bench/results/
 *.log
 *.tsbuildinfo
 

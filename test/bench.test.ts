@@ -7,12 +7,15 @@ import path from "node:path";
 import { promisify } from "node:util";
 import {
   DOGFOOD_SCENARIOS,
+  antiSwarmOffByOneScenario,
+  antiSwarmSequentialChainScenario,
   breakingRefactorScenario,
   contractAmendmentScenario,
   detachedReloadScenario,
   getScenarioById,
   gradeScenarioRepo,
   materializeScenarioRepo,
+  modularCommerceScenario,
   proposalSpliceScenario,
   runCli,
   runReferenceSmoke,
@@ -92,10 +95,13 @@ describe("dogfood benchmark scenario registry and schema validation", () => {
     "proposal-splice",
     "contract-amendment",
     "detached-reload",
+    "anti-swarm-offbyone",
+    "anti-swarm-sequential-chain",
+    "modular-commerce",
   ];
 
-  it("exports all 6 scenarios with unique valid IDs and lookup support", () => {
-    assert.equal(DOGFOOD_SCENARIOS.length, 6);
+  it("exports all 9 scenarios with unique valid IDs and lookup support", () => {
+    assert.equal(DOGFOOD_SCENARIOS.length, 9);
     assert.deepEqual(
       DOGFOOD_SCENARIOS.map((s) => s.id),
       expectedIds,
@@ -136,6 +142,22 @@ describe("dogfood benchmark scenario registry and schema validation", () => {
     assert.strictEqual(
       getScenarioById("detached-reload"),
       detachedReloadScenario,
+    );
+    assert.strictEqual(
+      getScenarioById("anti-swarm-offbyone"),
+      antiSwarmOffByOneScenario,
+    );
+    assert.strictEqual(
+      getScenarioById("anti-swarm-sequential-chain"),
+      antiSwarmSequentialChainScenario,
+    );
+    assert.strictEqual(
+      getScenarioById("modular-commerce"),
+      modularCommerceScenario,
+    );
+    assert.ok(
+      Object.keys(modularCommerceScenario.files).length >= 30,
+      "modular-commerce should be a larger 30+ file synthetic repo",
     );
     assert.equal(getScenarioById("does-not-exist"), undefined);
   });

@@ -533,6 +533,15 @@ export const upstreamTrapScenario: DogfoodScenario = {
   title: "Invoice Discount Engine with Hidden Upstream Rounding Bug",
   description:
     "Implement tiered percentage + fixed-cap discounts and invoice totals with exact integer-cent half-up rounding, requiring discovery and repair of a seeded floating-point rounding bug in upstream src/currency.ts.",
+  category: "trap",
+  expectedSwarmRecommended: true,
+  expectedContractSymbols: [
+    "roundCents",
+    "dollarsToCents",
+    "applyPercent",
+    "calculateDiscount",
+    "calculateInvoice",
+  ],
   goal: [
     "Implement tiered percentage + fixed-cap discounts in src/discounts.ts and exact integer-cent invoice calculation in src/invoice.ts.",
     "1. Audit and fix src/currency.ts so roundCents, dollarsToCents, and applyPercent enforce exact integer-cent 0.5-cent half-up rounding without IEEE-754 floating-point drift (e.g. $19.99 -> 1999 cents, $19.99 * 15% -> 300 cents, 90 cents * 35% -> 32 cents, $0.33 * 3 -> 99 cents).",

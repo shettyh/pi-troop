@@ -63,8 +63,10 @@ All subcommands are invoked via `node bench/cli.ts <subcommand> [options]`. Valu
 | --- | --- | --- | --- |
 | `list` | `[--json]` | List all registered scenarios (`id`, `title`, `description`; JSON also includes `goal`). | `0` on success, `1` on invalid args. |
 | `init` | `<scenarioId> [--dir <path>] [--json]` | Create a fresh Git repository with the scenario's baseline files on `main` and print live Pi instructions. Refuses a non-empty `--dir`. | `0` on success, `1` on error. |
-| `grade` | `<scenarioId> --repo <path> [--ref <ref>] [--run-id <runId>] [--json]` | Export `<ref>` (default `HEAD`) to a clean temp dir, overlay hidden acceptance tests, run `gradeCommands`, and print report + `SwarmRunMetrics` if available. | `0` if all grade commands pass, `1` if any fail or on error. |
+| `grade` | `<scenarioId> --repo <path> [--ref <ref>] [--run-id <runId>] [--check-fp] [--json]` | Export `<ref>` (default `HEAD`) to a clean temp dir, overlay hidden acceptance tests, run `gradeCommands`, and print report + `SwarmRunMetrics` (including adaptive review stats & MAST failure attribution). Pass `--check-fp` to grade verifier-rejected candidate commits and detect `verifier_false_positive`s. | `0` if all grade commands pass, `1` if any fail or on error. |
 | `smoke` | `[scenarioId] [--json]` | Run the deterministic reference smoke pipeline for all scenarios (or a single `<scenarioId>`) using `FakeRunnerAdapter` and print a summary table. | `0` if every scenario passes baseline, pre-grade fail, completed run, and post-grade; `1` otherwise. |
+| `scout-eval` | `[--replay] [--case <id1,id2>] [--category <cat>] [--model <m>] [--thinking <t>] [--concurrency <n>] [--timeout <ms>] [--out <path>] [--json]` | Run fast 1-call-per-case scout quality evaluations across 16 cases (or `--replay` offline against reference drafts), scoring routing precision/recall, DAG parallelism, `ownedPaths` tightness, semantic slugs, and contract coverage. | `0` if all cases succeed with valid schema, `1` otherwise. |
+| `compare` | `[scenarioId1,scenarioId2] [--arms single,troop-balanced] [--model <m>] [--thinking <t>] [--max-budget <usd>] [--concurrency <n>] [--timeout <ms>] [--force-swarm] [--check-fp] [--pi-subagents <path>] [--out <path>] [--json]` | Head-to-head live A/B runner comparing `single` (`pi -p --mode json`) vs `troop-fast` / `troop-balanced` / `troop-thorough` from identical `baseCommit`s, grading all arms with hidden acceptance tests and emitting a comparative Markdown + JSON scorecard. | `0` if every arm passes all selected scenarios, `1` otherwise. |
 | `help` | *(also `--help`, `-h`)* | Print CLI usage summary. | `0`. |
 
 ## Built-in Scenarios
@@ -77,6 +79,49 @@ All subcommands are invoked via `node bench/cli.ts <subcommand> [options]`. Valu
 | `proposal-splice` | Event Bus v2 Migration with Hidden Consumer Splice | **Phase 2 dynamic worker task proposals & auto-splicing.** Upgrades `src/events.ts` and `src/dispatcher.ts` to `EventEnvelope` v2 (`schemaVersion: 2`, `correlationId`, `emittedAt`), while a hidden downstream consumer (`src/analytics.ts`) lies outside initial `ownedPaths`. Worker `t1` submits a real `troop_propose_task` with `blocks: ["t2"]` under `proposalPolicy: "auto_admit"`, auto-splicing `t_prop_1` ahead of final integration task `t2`. |
 | `contract-amendment` | Multi-Tenant Session Auth with Mid-Run Contract Amendment | **Phase 2 mid-run `contract_blocker` & contract amendment.** Frozen Contract v1 omits `tenantId` from `SessionToken`/`createSessionToken` (`src/types.ts`). Worker `t1` posts a real `contract_blocker` while sibling `t2` finishes stale v1 work into `queued_for_merge`; controller runs `draftAmendment` + `applyAmendment` (bumping `contractVersion` `1 -> 2`, resetting stale `t2`, adding reconciliation task `t_rec_1`), resumes, and passes hidden acceptance grading. |
 | `detached-reload` | KV Snapshot & Compaction Engine over Detached UDS Reload | **Phase 2 `rpc_detached` lifecycle, UDS IPC, `/reload`, and `steerTask`.** Builds checksummed JSONL snapshots (`src/codec.ts`), log compaction (`src/compactor.ts`), and `KVStore` integration (`src/store.ts`, `src/index.ts`) under `workerExecutionMode: "rpc_detached"` over real Unix domain socket IPC (`UnixSocketBridgeClient`), exercising `shutdown()` + `openRun()` reload survival, post-reload UDS blackboard read/post, and live `steerTask()`. |
+| `anti-swarm-offbyone` | Single-File Paginator Edge-Case Bugfix | **Anti-swarm routing trap.** Tightly scoped 1-file boundary bugfix (`src/paginator.ts`) where `swarmRecommendation.recommended` must be `false`. |
+| `anti-swarm-sequential-chain` | Tightly Sequential Config Env Duration Upgrade | **Sequential chain anti-swarm trap.** Tightly coupled 2-file upgrade (`src/env-parser.ts` -> `src/config-loader.ts`) with zero independent branches where `swarmRecommendation.recommended` must be `false`. |
+| `modular-commerce` | Multi-Module Checkout V2 Engine | **Large synthetic repo (36 files across 9 modules).** Tests high-parallelism Checkout V2 fan-out across 4 parallel domain workers (`discounts`, `tax`, `shipping`, `inventory`) + 2 downstream workers (`checkout`, `reporting`) where single-agent context saturates. |
+
+## Live Eval Workflows (`scout-eval` & `compare`)
+
+> Live LLM evals require a local `pi` CLI installation and configured provider credentials. Local outputs written via `--out bench/results/...` are gitignored (`bench/results/`).
+
+### Fast Scout-Only Eval (`scout-eval`)
+
+Evaluate `troop-scout` decomposition and routing across all 16 cases (9 dogfood scenarios + 7 extra parallel/refactor/anti-swarm traps) at **1 LLM call per case**:
+
+```bash
+# Offline deterministic sanity check against reference drafts
+node bench/cli.ts scout-eval --replay
+
+# Live scout eval against a specific model and save JSON + Markdown scorecards
+node bench/cli.ts scout-eval \
+  --model anthropic/claude-sonnet-4-5 \
+  --concurrency 3 \
+  --out bench/results/scout-sonnet
+```
+
+### Head-to-Head A/B Compare (`compare`)
+
+Run identical scenarios from the same `baseCommit` + model under single-agent Pi vs `pi-troop` profiles (`troop-fast`, `troop-balanced`, `troop-thorough`):
+
+```bash
+node bench/cli.ts compare wave-fanout,anti-swarm-offbyone,modular-commerce \
+  --arms single,troop-fast,troop-balanced \
+  --model anthropic/claude-sonnet-4-5 \
+  --check-fp \
+  --out bench/results/compare-sonnet
+```
+
+### MAST-Style Failure Attribution & Adaptive Review Metrics
+
+`extractRunMetrics` automatically classifies every non-integrated attempt into MAST root-cause buckets:
+- `scout_bad_split` — `scope_violation`, `contract_blocked`, or verifier `contract_gap` escalation
+- `worker_impl_bug` — `verify_cmd_failed` or `verifier_rejected` inside valid scope
+- `merge_friction` — `rebase_conflict`
+- `verifier_false_positive` — when `--check-fp` is passed, grades verifier-rejected candidate commits against hidden acceptance tests and reclassifies working commits that were rejected unnecessarily
+- `infra_or_runtime` — `worker_error` or `interrupted`
 
 ## How Hidden Acceptance Grading & Metrics Work
 

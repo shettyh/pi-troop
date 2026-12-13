@@ -566,6 +566,16 @@ export const contractAmendmentScenario: DogfoodScenario = {
   title: "Multi-Tenant Session Auth with Mid-Run Contract Amendment",
   description:
     "Exercises mid-run `contract_blocker` escalation, `draftAmendment` + `applyAmendment` (bumping contract v1 -> v2, resetting stale downstream work in `queued_for_merge`, and adding reconciliation task `t_rec_1`), followed by resume and hidden acceptance grading.",
+  category: "parallel",
+  expectedSwarmRecommended: true,
+  expectedMinParallelism: 1.3,
+  expectedContractSymbols: [
+    "SessionToken",
+    "createSessionToken",
+    "tenantId",
+    "authorizeSession",
+    "AuditLog",
+  ],
   goal: [
     "Build a zero-dependency multi-tenant session authorization and audit subsystem on top of src/types.ts.",
     "1. Update SessionToken and createSessionToken in src/types.ts to require and validate a non-empty tenantId: string alongside userId, role (\"admin\" | \"member\" | \"viewer\"), issuedAt, and expiresAt, plus isTokenExpired(token, nowMs?).",

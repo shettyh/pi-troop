@@ -4,6 +4,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -23,6 +24,11 @@ import type {
   VerifierVerdict,
 } from "../src/types.ts";
 import { WorktreeManager } from "../src/worktree.ts";
+import {
+  buildFailureAttribution,
+  detectVerifierFalsePositives,
+  extractAdaptiveReviewMetrics,
+} from "./attribution.ts";
 import type {
   DogfoodScenario,
   GradeCommandOutput,
@@ -445,9 +451,12 @@ export function extractRunMetrics(
     const tasks = store.listTasks();
     const events = store.readEvents();
     const proposals = store.listProposals();
-    const committedBlackboard = store.readBlackboard({
-      includeProvisional: false,
+    const allBlackboard = store.readBlackboard({
+      includeProvisional: true,
     });
+    const committedBlackboard = allBlackboard.filter(
+      (entry) => entry.status === "committed",
+    );
 
     const attemptsByOutcome: Record<string, number> = {};
     let totalAttempts = 0;
@@ -509,6 +518,26 @@ export function extractRunMetrics(
         ? Math.max(0, endMs - createdMs)
         : 0;
 
+    let scoutRecommended: boolean | undefined;
+    const draftPath = path.join(runDir, "scout-draft.json");
+    if (existsSync(draftPath)) {
+      try {
+        const parsedDraft = JSON.parse(readFileSync(draftPath, "utf8")) as {
+          swarmRecommendation?: { recommended?: unknown };
+        };
+        if (typeof parsedDraft?.swarmRecommendation?.recommended === "boolean") {
+          scoutRecommended = parsedDraft.swarmRecommendation.recommended;
+        }
+      } catch {
+        // ignore unreadable draft file
+      }
+    }
+
+    const review = extractAdaptiveReviewMetrics(run, tasks, events, {
+      ...(scoutRecommended !== undefined ? { scoutRecommended } : {}),
+    });
+    const attribution = buildFailureAttribution(tasks, allBlackboard);
+
     return {
       runId: run.id,
       status: run.status,
@@ -531,10 +560,29 @@ export function extractRunMetrics(
       blackboardCommitted: committedBlackboard.length,
       budget: { ...run.budget },
       durationMs,
+      review,
+      attribution,
     };
   } finally {
     store.close();
   }
+}
+
+export async function enrichMetricsWithFalsePositiveCheck(
+  scenario: DogfoodScenario,
+  repoRoot: string,
+  metrics: SwarmRunMetrics,
+): Promise<SwarmRunMetrics> {
+  const updatedAttribution = await detectVerifierFalsePositives(
+    scenario,
+    repoRoot,
+    metrics.attribution,
+    gradeScenarioRepo,
+  );
+  return {
+    ...metrics,
+    attribution: updatedAttribution,
+  };
 }
 
 export async function runReferenceSmoke(

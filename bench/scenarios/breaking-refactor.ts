@@ -513,6 +513,19 @@ export const breakingRefactorScenario: DogfoodScenario = {
   title: "Result-Type Error Refactor",
   description:
     "Cross-module breaking refactor from throwing pipeline stages to a discriminated Result<T, AppError> union using skipPerMergeVerify on intermediate interface tasks and full final verification.",
+  category: "refactor",
+  expectedSwarmRecommended: true,
+  expectedMinParallelism: 1.5,
+  expectSkipPerMergeVerify: true,
+  expectedContractSymbols: [
+    "Result",
+    "AppError",
+    "ErrorCode",
+    "parseCommand",
+    "validateCommand",
+    "executeCommand",
+    "runPipeline",
+  ],
   goal: [
     "Refactor the command pipeline across src/errors.ts, src/parser.ts, src/validator.ts, src/executor.ts, src/index.ts, and test/pipeline.test.ts from throwing raw Errors to returning a discriminated Result<T, AppError> union.",
     "1. In src/errors.ts, define ErrorCode = \"PARSE_ERROR\" | \"VALIDATION_ERROR\" | \"EXEC_ERROR\", AppError = { code: ErrorCode; message: string; details?: Record<string, unknown> }, Result<T, E = AppError> = { ok: true; value: T } | { ok: false; error: E }, and helpers ok(), err(), createAppError().",
