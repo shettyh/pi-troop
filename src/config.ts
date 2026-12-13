@@ -452,13 +452,27 @@ export function resolveRunConfig(partial?: Partial<RunConfig>): RunConfig {
     );
   }
 
+  if (partial?.verifierPolicy !== undefined && !isValidVerifierPolicy(partial.verifierPolicy)) {
+    throw new Error(
+      `Invalid verifierPolicy "${String(partial.verifierPolicy)}": expected one of ${VALID_VERIFIER_POLICIES.join(", ")}`,
+    );
+  }
+  if (
+    partial?.finalAdversarialReview !== undefined &&
+    typeof partial.finalAdversarialReview !== "boolean"
+  ) {
+    throw new Error(
+      `Invalid finalAdversarialReview "${String(partial.finalAdversarialReview)}": expected a boolean`,
+    );
+  }
+
+  const coercedOffFromLegacyFlag =
+    partial?.requireFreshVerifier === false && partial?.verifierPolicy !== "off";
+
   let verifierPolicy: VerifierPolicy;
-  if (partial?.verifierPolicy !== undefined) {
-    if (!isValidVerifierPolicy(partial.verifierPolicy)) {
-      throw new Error(
-        `Invalid verifierPolicy "${String(partial.verifierPolicy)}": expected one of ${VALID_VERIFIER_POLICIES.join(", ")}`,
-      );
-    }
+  if (coercedOffFromLegacyFlag) {
+    verifierPolicy = "off";
+  } else if (partial?.verifierPolicy !== undefined) {
     verifierPolicy = partial.verifierPolicy;
   } else if (partial?.requireFreshVerifier === false) {
     verifierPolicy = "off";
@@ -477,12 +491,9 @@ export function resolveRunConfig(partial?: Partial<RunConfig>): RunConfig {
   const requireFreshVerifier = verifierPolicy !== "off";
 
   let finalAdversarialReview: boolean;
-  if (partial?.finalAdversarialReview !== undefined) {
-    if (typeof partial.finalAdversarialReview !== "boolean") {
-      throw new Error(
-        `Invalid finalAdversarialReview "${String(partial.finalAdversarialReview)}": expected a boolean`,
-      );
-    }
+  if (coercedOffFromLegacyFlag) {
+    finalAdversarialReview = false;
+  } else if (partial?.finalAdversarialReview !== undefined) {
     finalAdversarialReview = partial.finalAdversarialReview;
   } else if (verifierPolicy === "off") {
     finalAdversarialReview = false;

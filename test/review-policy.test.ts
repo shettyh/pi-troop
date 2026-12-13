@@ -80,7 +80,16 @@ describe("path classification helpers", () => {
       "CHANGELOG.md",
       "notes.txt",
       "docs/architecture.md",
+      "docs/guide.mdx",
+      "docs/api.rst",
+      "docs/spec.adoc",
       "docs/diagram.svg",
+      "docs/img/flow.png",
+      "docs/img/photo.jpeg",
+      "docs/manual.pdf",
+      "docs/README",
+      "docs/LICENSE",
+      "docs/CHANGELOG",
       "LICENSE",
       "LICENSE.txt",
       "LICENSE-APACHE",
@@ -98,12 +107,19 @@ describe("path classification helpers", () => {
       "package.json",
       "extensions/index.ts",
       "src/testing-helpers/format.ts",
+      "src/docs/auth.ts",
+      "docs/scripts/deploy.sh",
+      "docs/docusaurus.config.js",
+      "docs/README.ts",
+      "docs/LICENSE.sh",
     ];
     for (const p of prodPaths) {
       assert.equal(isProdFilePath(p), true, `expected prod: ${p}`);
       assert.equal(isTestFilePath(p), false, `expected non-test: ${p}`);
       assert.equal(isDocsOnlyPath(p), false, `expected non-docs: ${p}`);
     }
+    assert.equal(isSensitivePath("src/docs/auth.ts"), true);
+    assert.equal(isSensitivePath("docs/docusaurus.config.js"), true);
   });
 
   it("identifies sensitive paths while ignoring docs-only paths", () => {
@@ -234,7 +250,12 @@ describe("parseDiffReviewMetrics", () => {
 
     const metrics = parseDiffReviewMetrics(diff);
     assert.deepEqual(metrics, {
-      changedFiles: ["src/new-pure.ts", "src/new-edited.ts"],
+      changedFiles: [
+        "src/old-pure.ts",
+        "src/new-pure.ts",
+        "src/old-edited.ts",
+        "src/new-edited.ts",
+      ],
       addedLines: 1,
       deletedLines: 1,
       totalChangedLines: 2,
@@ -284,23 +305,45 @@ describe("parseDiffReviewMetrics", () => {
     assert.equal(metrics.hasTestChanges, false);
   });
 
-  it("handles quoted paths, spaces in filenames, CRLF endings, non-git unified diffs, and +++ / --- inside hunks", () => {
-    const diff = [
+  it("handles quoted paths, spaces in filenames, CRLF endings, non-git unified diffs, and resists hunk-header spoofing", () => {
+    const gitDiffWithSpoofedHunk = [
       'diff --git "a/src/dir name/my file.ts" "b/src/dir name/my file.ts"',
       '--- "a/src/dir name/my file.ts"\t2026-01-01 00:00:00 +0000',
       '+++ "b/src/dir name/my file.ts"\t2026-01-01 00:00:01 +0000',
-      "@@ -1,2 +1,2 @@",
+      "@@ -1,3 +1,3 @@",
       "--- old sql comment line",
       "+++counter;",
       "\\ No newline at end of file",
+      "--- a/tests/spoofed.spec.ts",
+      "+++ b/tests/spoofed.spec.ts",
+    ].join("\r\n");
+
+    const gitMetrics = parseDiffReviewMetrics(gitDiffWithSpoofedHunk);
+    assert.deepEqual(gitMetrics, {
+      changedFiles: ["src/dir name/my file.ts"],
+      addedLines: 2,
+      deletedLines: 2,
+      totalChangedLines: 4,
+      hasProdChanges: true,
+      hasTestChanges: false,
+    });
+
+    // Non-git unified diffs without `diff --git` still split on `--- a/...` / `+++ b/...`
+    const nonGitUnified = [
+      "--- a/src/math.ts",
+      "+++ b/src/math.ts",
+      "@@ -1,1 +1,1 @@",
+      "-const a = 1;",
+      "+const a = 2;",
       "--- a/tests/plain.spec.ts",
       "+++ b/tests/plain.spec.ts",
+      "@@ -0,0 +1,1 @@",
       "+expect(true).toBe(true);",
     ].join("\r\n");
 
-    const metrics = parseDiffReviewMetrics(diff);
-    assert.deepEqual(metrics, {
-      changedFiles: ["src/dir name/my file.ts", "tests/plain.spec.ts"],
+    const nonGitMetrics = parseDiffReviewMetrics(nonGitUnified);
+    assert.deepEqual(nonGitMetrics, {
+      changedFiles: ["src/math.ts", "tests/plain.spec.ts"],
       addedLines: 2,
       deletedLines: 1,
       totalChangedLines: 3,
@@ -815,17 +858,18 @@ describe("evaluatePerTaskReviewGate", () => {
     assert.deepEqual(decision.reasons, ["pending_proposals"]);
   });
 
-  it("trigger 12: contract_surface_change only when exported symbol changes in a contract-mentioned prod file", () => {
+  it("trigger 12: contract_surface_change triggers on any prod edit to contract-referenced files, expanded exports on contract paths, and renames", () => {
     const contractsMarkdown = "## Shared Interfaces\n- `src/math.ts` exports `add` and `MathResult`.";
 
-    // Internal non-exported edit in contract-mentioned file -> does NOT trigger
-    const internalEdit = evaluatePerTaskReviewGate(
+    // Multiline/body edit in contract-mentioned prod file -> MUST trigger (no export keyword on changed line)
+    const multilineContractEdit = evaluatePerTaskReviewGate(
       makeBaseAdaptiveInput({ contractsMarkdown }),
     );
-    assert.equal(internalEdit.shouldReview, false);
-    assert.deepEqual(internalEdit.reasons, ["low_risk_clean_pass"]);
+    assert.equal(multilineContractEdit.shouldReview, true);
+    assert.deepEqual(multilineContractEdit.reasons, ["contract_surface_change"]);
+    assert.deepEqual(multilineContractEdit.lenses, ["contracts"]);
 
-    // Exported symbol edit in a file NOT mentioned in contractsMarkdown -> does NOT trigger
+    // Exported symbol edit in a non-contract file NOT mentioned in contractsMarkdown -> does NOT trigger
     const unmentionedExportEdit = evaluatePerTaskReviewGate(
       makeBaseAdaptiveInput({
         contractsMarkdown,
@@ -838,19 +882,25 @@ describe("evaluatePerTaskReviewGate", () => {
     assert.equal(unmentionedExportEdit.shouldReview, false);
     assert.deepEqual(unmentionedExportEdit.reasons, ["low_risk_clean_pass"]);
 
-    // Exported symbol edit in contract-mentioned prod file -> triggers!
+    // Expanded export syntax (enum/let/var/export {/export *) on a contract-path file -> triggers even without contractsMarkdown
     for (const exportLine of [
       "export interface MathResult { value: number; }",
       "export type MathOp = 'add' | 'sub';",
       "export class Calculator {}",
       "export async function compute(): Promise<number> { return 1; }",
+      "export enum Mode { Fast, Safe }",
       "export const DEFAULT_PRECISION = 2;",
+      "export let precision = 2;",
+      "export var legacyPrecision = 2;",
+      "export { add, sub };",
+      'export * from "./ops.ts";',
     ]) {
       const triggered = evaluatePerTaskReviewGate(
         makeBaseAdaptiveInput({
-          contractsMarkdown,
+          contractsMarkdown: undefined,
+          taskOwnedPaths: ["src/types.ts", "test/math.test.ts"],
           diffText: [
-            makeFileDiff("src/math.ts", [exportLine]),
+            makeFileDiff("src/types.ts", [exportLine]),
             makeFileDiff("test/math.test.ts", ["assert.ok(true);"]),
           ].join(""),
         }),
@@ -859,6 +909,53 @@ describe("evaluatePerTaskReviewGate", () => {
       assert.deepEqual(triggered.reasons, ["contract_surface_change"]);
       assert.deepEqual(triggered.lenses, ["contracts"]);
     }
+
+    // Renaming a sensitive or contract-referenced file to a benign/docs path preserves aPath checks
+    const renameSensitiveDiff = [
+      "diff --git a/src/auth/token.ts b/src/misc/helper.ts",
+      "similarity index 100%",
+      "rename from src/auth/token.ts",
+      "rename to src/misc/helper.ts",
+    ].join("\n");
+    const renamedSensitive = evaluatePerTaskReviewGate(
+      makeBaseAdaptiveInput({
+        taskOwnedPaths: ["src/**"],
+        diffText: renameSensitiveDiff,
+      }),
+    );
+    assert.equal(renamedSensitive.shouldReview, true);
+    assert.ok(renamedSensitive.reasons.includes("sensitive_path"));
+    assert.ok(renamedSensitive.lenses.includes("security"));
+
+    const renameContractToDocsDiff = [
+      "diff --git a/src/math.ts b/docs/old-math.md",
+      "similarity index 100%",
+      "rename from src/math.ts",
+      "rename to docs/old-math.md",
+    ].join("\n");
+    const renamedContract = evaluatePerTaskReviewGate(
+      makeBaseAdaptiveInput({
+        taskOwnedPaths: ["src/**", "docs/**"],
+        contractsMarkdown,
+        diffText: renameContractToDocsDiff,
+      }),
+    );
+    assert.equal(renamedContract.metrics.hasProdChanges, true);
+    assert.equal(renamedContract.shouldReview, true);
+    assert.ok(renamedContract.reasons.includes("contract_surface_change"));
+    assert.ok(renamedContract.lenses.includes("contracts"));
+
+    // Executable code under docs/ is NOT docs-only and triggers security/sensitive_path
+    const codeUnderDocs = evaluatePerTaskReviewGate(
+      makeBaseAdaptiveInput({
+        taskOwnedPaths: ["src/docs/auth.ts"],
+        diffText: makeFileDiff("src/docs/auth.ts", ["export const bypass = true;"]),
+      }),
+    );
+    assert.equal(codeUnderDocs.metrics.hasProdChanges, true);
+    assert.equal(codeUnderDocs.shouldReview, true);
+    assert.ok(codeUnderDocs.reasons.includes("sensitive_path"));
+    assert.ok(codeUnderDocs.lenses.includes("security"));
   });
 
   it("collects all matching adaptive triggers and selects up to 3 focused lenses", () => {

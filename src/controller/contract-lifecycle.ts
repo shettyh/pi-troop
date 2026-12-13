@@ -29,6 +29,7 @@ import type {
   TaskNode,
 } from "../types.ts";
 import { taskBranch } from "../worktree.ts";
+import { mergeConfigOverrides } from "../user-config.ts";
 import {
   nextAttemptNumber,
   nowIso,
@@ -374,9 +375,9 @@ export async function approveAndFreezeContract(
       overrides?.preserveVerifyCachePaths !== undefined ||
       run.config.preserveVerifyCachePaths !== undefined;
 
+    const baseMerged = mergeConfigOverrides(run.config, overrides);
     const mergedConfig = resolveRunConfig({
-      ...run.config,
-      ...overrides,
+      ...baseMerged,
       perMergeVerifyCommands:
         overrides?.perMergeVerifyCommands ??
         (run.config.perMergeVerifyCommands.length > 0
