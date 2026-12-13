@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.11.0](https://github.com/shettyh/pi-troop/compare/v0.10.0...v0.11.0) (2026-12-13)
+
+
+### Features
+
+* add adaptive adversarial review gate and specialized review lenses ([a8984c0](https://github.com/shettyh/pi-troop/commit/a8984c0b98977dbd48e8337f11ba6244fb37064e))
+* **extension-ux:** add chat-to-scout handoff, single-agent fast-path, slug lookup, and docs ([f432bdb](https://github.com/shettyh/pi-troop/commit/f432bdb4747a129f4f1cf580f11d9ea7573110f0))
+* **foundation:** add adaptive verifier policy, complexity routing, task metadata, and task lookup ([91a8c1d](https://github.com/shettyh/pi-troop/commit/91a8c1d182d8250f2c0d6ca26ab82b9396918e45))
+* **repo-memory:** add bounded cross-run repository memory module ([4119826](https://github.com/shettyh/pi-troop/commit/4119826afefffafb224f3c950af0793e506f43a7))
+* short semantic slugs, adaptive & holistic adversarial review, smart routing, and repo memory ([b631e1e](https://github.com/shettyh/pi-troop/commit/b631e1e17da755c95fd5ea5c1b6753f6dfd4fe04))
+* wire adaptive review, final review, complexity tiering, session context, and repo memory into prompts & engine ([10fa1d4](https://github.com/shettyh/pi-troop/commit/10fa1d40311c32d133e48f95cbc9d351d9e23266))
+
+
+### Bug Fixes
+
+* **engine-sec:** harden config overrides, final review routing, review policy, and repo memory ([1508b33](https://github.com/shettyh/pi-troop/commit/1508b33ef4167a8b8b8e0b1d6e7807ff99f440e9))
+* **ux-sec:** harden single-agent handoff, headless cleanup, shutdown lifecycle, session context, profile summaries, and docs ([dcedf29](https://github.com/shettyh/pi-troop/commit/dcedf2997ba5489b9f2f5ab9eabf56355981367d))
+
 ## [0.10.0](https://github.com/shettyh/pi-troop/compare/v0.9.0...v0.10.0) (2026-12-13)
 
 
