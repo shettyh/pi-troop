@@ -487,7 +487,7 @@ export async function inspectTrackedWorkingTreeState(
     for (const p of paths) {
       if (!p) continue;
       allSet.add(p);
-      if (entry.indexStatus !== " ") {
+      if (entry.indexStatus !== " " || entry.worktreeStatus === "A") {
         stagedSet.add(p);
       }
       if (entry.worktreeStatus !== " ") {
@@ -528,7 +528,7 @@ async function listChangedPathsBetween(
 ): Promise<string[] | null> {
   const res = await gitExec(
     repoRoot,
-    ["diff", "--name-only", "-z", fromRef, toRef],
+    ["diff", "--name-only", "--no-renames", "-z", fromRef, toRef],
     { allowFailure: true },
   );
   if (res.code !== 0) return null;
@@ -623,6 +623,43 @@ function formatUntrackedCollisionFallbackReason(files: readonly string[]): strin
     return "Untracked working tree file(s) would be overwritten; created review branch without modifying working files";
   }
   return `Untracked working tree file(s) would be overwritten (${formatFileListPreview(files)}); created review branch without modifying working files`;
+}
+
+const IN_PROGRESS_GIT_SENTINELS: ReadonlyArray<{
+  gitPath: string;
+  label: string;
+}> = [
+  { gitPath: "MERGE_HEAD", label: "merge" },
+  { gitPath: "CHERRY_PICK_HEAD", label: "cherry-pick" },
+  { gitPath: "REVERT_HEAD", label: "revert" },
+  { gitPath: "REBASE_HEAD", label: "rebase" },
+  { gitPath: "rebase-merge", label: "rebase" },
+  { gitPath: "rebase-apply", label: "rebase" },
+];
+
+async function detectInProgressGitOperation(
+  repoRoot: string,
+): Promise<string | undefined> {
+  const args: string[] = [];
+  for (const sentinel of IN_PROGRESS_GIT_SENTINELS) {
+    args.push("--git-path", sentinel.gitPath);
+  }
+  const res = await gitExec(repoRoot, ["rev-parse", ...args], {
+    allowFailure: true,
+  });
+  if (res.code !== 0) return undefined;
+  const lines = res.stdout.split(/\r?\n/).filter((line) => line.length > 0);
+  for (
+    let i = 0;
+    i < IN_PROGRESS_GIT_SENTINELS.length && i < lines.length;
+    i++
+  ) {
+    const resolved = path.resolve(repoRoot, lines[i]!);
+    if (await pathExists(resolved)) {
+      return IN_PROGRESS_GIT_SENTINELS[i]!.label;
+    }
+  }
+  return undefined;
 }
 
 async function abortMergeIfInProgress(repoRoot: string): Promise<void> {
@@ -814,6 +851,14 @@ export async function applyIntegration(
         fallbackReason,
       };
     };
+
+    // Guard 0: Never mutate or abort a pre-existing in-progress Git operation.
+    const inProgressOp = await detectInProgressGitOperation(repoRoot);
+    if (inProgressOp) {
+      return createFallback(
+        `Git ${inProgressOp} is already in progress; created review branch without modifying working files`,
+      );
+    }
 
     // Guard 1: Never land underneath staged/unmerged index changes.
     if (dirtyState.stagedFiles.length > 0) {

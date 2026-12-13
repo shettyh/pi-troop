@@ -828,6 +828,37 @@ describe("Status, config, inspection, audit & blackboard formatters", () => {
       },
       {
         schemaVersion: 1,
+        timestamp: "2026-12-11T19:04:30.000Z",
+        runId: "r1",
+        type: "run_applied",
+        mode: "auto",
+        strategyUsed: "branch",
+        targetBranch: "main",
+        branchName: "troop/result-r1",
+        fallbackReason: "Uncommitted local changes overlap with wave changes",
+      },
+      {
+        schemaVersion: 1,
+        timestamp: "2026-12-11T19:04:40.000Z",
+        runId: "r1",
+        type: "run_applied",
+        mode: "auto",
+        strategyUsed: "ff",
+        targetBranch: "main",
+        preApplyHeadSha: "1111111122222222",
+        appliedHeadSha: "aaaaaaaa33333333",
+      },
+      {
+        schemaVersion: 1,
+        timestamp: "2026-12-11T19:04:50.000Z",
+        runId: "r1",
+        type: "run_undone",
+        revertedFromSha: "aaaaaaaa33333333",
+        restoredHeadSha: "1111111122222222",
+        branchName: "main",
+      },
+      {
+        schemaVersion: 1,
         timestamp: "2026-12-11T19:05:00.000Z",
         runId: "r1",
         type: "future_custom_event",
@@ -836,7 +867,7 @@ describe("Status, config, inspection, audit & blackboard formatters", () => {
       } as unknown as TroopEvent,
     ];
     const logsOut = formatAuditLogs(sampleEvents, { runId: "r1" });
-    assert.match(logsOut, /Recent audit logs \(r1\) \(7 events\):/);
+    assert.match(logsOut, /Recent audit logs \(r1\) \(10 events\):/);
     assert.match(logsOut, /19:00:05 run_created — goal="Add sync server"/);
     assert.match(logsOut, /19:01:12 task_status_changed \[t1\] — running -> verifying/);
     assert.match(
@@ -851,6 +882,18 @@ describe("Status, config, inspection, audit & blackboard formatters", () => {
     assert.match(
       logsOut,
       /19:04:00 error \[t2\] — \[worktree_setup\].*worktreeSetupCommand "npm --prefix sync-server ci"/,
+    );
+    assert.match(
+      logsOut,
+      /19:04:30 run_applied — branch -> troop\/result-r1 — Uncommitted local changes overlap with wave changes/,
+    );
+    assert.match(
+      logsOut,
+      /19:04:40 run_applied — ff -> main \(11111111\.\.aaaaaaaa\)/,
+    );
+    assert.match(
+      logsOut,
+      /19:04:50 run_undone — aaaaaaaa -> 11111111 on main/,
     );
     assert.match(
       logsOut,

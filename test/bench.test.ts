@@ -162,6 +162,128 @@ describe("dogfood benchmark scenario registry and schema validation", () => {
     assert.equal(getScenarioById("does-not-exist"), undefined);
   });
 
+  it("validateScoutDraft rejects malformed fields and non-string ownedPaths without crashing validateDag", () => {
+    const validBase = {
+      swarmRecommendation: {
+        recommended: true,
+        rationale: "Two independent modules can run in parallel.",
+      },
+      contractsMarkdown: "# Contracts\n\nExport foo and bar.",
+      tasks: [
+        {
+          id: "t1",
+          title: "Implement A",
+          description: "Build src/a.ts",
+          ownedPaths: ["src/a.ts"],
+          dependsOn: [],
+          acceptanceCriteria: ["src/a.ts exports a"],
+        },
+        {
+          id: "t2",
+          title: "Implement B",
+          description: "Build src/b.ts",
+          ownedPaths: ["src/b.ts"],
+          dependsOn: [],
+          acceptanceCriteria: ["src/b.ts exports b"],
+        },
+      ],
+      suggestedPerMergeVerifyCommands: [],
+      suggestedFinalVerifyCommands: [],
+      assumptions: [],
+      risks: [],
+    };
+
+    assert.equal(validateScoutDraft(validBase).ok, true);
+
+    // Non-string element in ownedPaths across multiple tasks must fail cleanly (never throw in validateDag)
+    const badOwned = validateScoutDraft({
+      ...validBase,
+      tasks: [
+        { ...validBase.tasks[0], ownedPaths: ["src/a.ts", 42] },
+        validBase.tasks[1],
+      ],
+    });
+    assert.equal(badOwned.ok, false);
+    if (!badOwned.ok) {
+      assert.ok(badOwned.errors.some((e) => /ownedPaths\[1\]/i.test(e)));
+    }
+
+    // Missing or malformed swarmRecommendation must fail instead of silently defaulting
+    const missingRec = validateScoutDraft({
+      ...validBase,
+      swarmRecommendation: undefined,
+    });
+    assert.equal(missingRec.ok, false);
+    if (!missingRec.ok) {
+      assert.ok(missingRec.errors.some((e) => /swarmRecommendation/i.test(e)));
+    }
+
+    const blankRationale = validateScoutDraft({
+      ...validBase,
+      swarmRecommendation: { recommended: true, rationale: "   " },
+    });
+    assert.equal(blankRationale.ok, false);
+    if (!blankRationale.ok) {
+      assert.ok(
+        blankRationale.errors.some((e) =>
+          /swarmRecommendation\.rationale/i.test(e),
+        ),
+      );
+    }
+
+    const nonBoolRec = validateScoutDraft({
+      ...validBase,
+      swarmRecommendation: { recommended: "yes", rationale: "Valid rationale" },
+    });
+    assert.equal(nonBoolRec.ok, false);
+    if (!nonBoolRec.ok) {
+      assert.ok(
+        nonBoolRec.errors.some((e) =>
+          /swarmRecommendation\.recommended/i.test(e),
+        ),
+      );
+    }
+
+    // Blank / whitespace / non-string acceptanceCriteria must fail
+    const blankCriteria = validateScoutDraft({
+      ...validBase,
+      tasks: [
+        { ...validBase.tasks[0], acceptanceCriteria: ["   "] },
+        validBase.tasks[1],
+      ],
+    });
+    assert.equal(blankCriteria.ok, false);
+    if (!blankCriteria.ok) {
+      assert.ok(
+        blankCriteria.errors.some((e) => /acceptanceCriteria/i.test(e)),
+      );
+    }
+
+    // Non-string or blank dependsOn entries must fail
+    const badDeps = validateScoutDraft({
+      ...validBase,
+      tasks: [
+        validBase.tasks[0],
+        { ...validBase.tasks[1], dependsOn: [123, ""] },
+      ],
+    });
+    assert.equal(badDeps.ok, false);
+    if (!badDeps.ok) {
+      assert.ok(badDeps.errors.some((e) => /dependsOn\[0\]/i.test(e)));
+      assert.ok(badDeps.errors.some((e) => /dependsOn\[1\]/i.test(e)));
+    }
+
+    // Cyclic DAG must still be caught cleanly
+    const cyclic = validateScoutDraft({
+      ...validBase,
+      tasks: [
+        { ...validBase.tasks[0], dependsOn: ["t2"] },
+        { ...validBase.tasks[1], dependsOn: ["t1"] },
+      ],
+    });
+    assert.equal(cyclic.ok, false);
+  });
+
   for (const scenario of DOGFOOD_SCENARIOS) {
     it(`validates reference draft and strict step ownedPaths for "${scenario.id}"`, () => {
       const validation = validateScoutDraft(scenario.reference.draft);

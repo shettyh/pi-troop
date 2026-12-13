@@ -1872,6 +1872,321 @@ describe("Dependency provisioning, traps & applyIntegration", () => {
     }
   });
 
+  it("applyIntegration('auto') guards wave renames, pre-existing MERGE_HEAD, intent-to-add, untracked+unstaged, diverged overlap, and dir-vs-file overlap", async () => {
+    const repo = await createTempRepo();
+    try {
+      const wm = await WorktreeManager.create(repo.root, {
+        cacheRoot: repo.cacheRoot,
+      });
+
+      // Helper to build a single-commit integration branch atop a base commit.
+      const createIntegrationCommit = async (
+        runId: string,
+        baseSha: string,
+        mutate: (wt: string) => Promise<void>,
+      ): Promise<string> => {
+        await wm.initIntegrationBranch(runId, baseSha);
+        const wt = await wm.ensureWorkerWorktree(runId, "t1", baseSha);
+        await mutate(wt);
+        await git(wt, ["add", "-A"]);
+        await git(wt, ["commit", "-m", `wave ${runId}`]);
+        const headSha = (await git(wt, ["rev-parse", "HEAD"])).trim();
+        await wm.advanceIntegrationRefCas(runId, headSha, baseSha);
+        return integrationRef(runId);
+      };
+
+      // 1. Wave rename (old.txt -> new.txt) + local unstaged deletion ( D old.txt):
+      //    must fall back to review branch and preserve the local deletion (both FF and diverged).
+      await fs.writeFile(
+        path.join(repo.root, "old.txt"),
+        "line 1\nline 2\nline 3\n",
+      );
+      await git(repo.root, ["add", "old.txt"]);
+      await git(repo.root, ["commit", "-m", "add old.txt"]);
+      const renameBase = (await git(repo.root, ["rev-parse", "HEAD"])).trim();
+      const renameRef = await createIntegrationCommit(
+        "r-rename",
+        renameBase,
+        async (wt) => {
+          await git(wt, ["mv", "old.txt", "new.txt"]);
+        },
+      );
+
+      // 1a. Fast-forwardable branch with unstaged deletion of old.txt
+      await git(repo.root, ["checkout", "-b", "rename-ff", renameBase]);
+      await fs.rm(path.join(repo.root, "old.txt"));
+      const renameFf = await wm.applyIntegration(renameRef, "auto");
+      assert.equal(renameFf.ok, true);
+      assert.equal(renameFf.strategyUsed, "branch");
+      assert.match(renameFf.fallbackReason ?? "", /overlap.*old\.txt/i);
+      assert.equal(
+        (await git(repo.root, ["rev-parse", "HEAD"])).trim(),
+        renameBase,
+      );
+      await assert.rejects(fs.stat(path.join(repo.root, "old.txt")));
+      await assert.rejects(fs.stat(path.join(repo.root, "new.txt")));
+      await git(repo.root, ["checkout", "--", "old.txt"]);
+
+      // 1b. Diverged branch with unstaged deletion of old.txt
+      await git(repo.root, ["checkout", "-b", "rename-merge", renameBase]);
+      await fs.writeFile(path.join(repo.root, "README.md"), "# Diverged\n");
+      await git(repo.root, ["add", "README.md"]);
+      await git(repo.root, ["commit", "-m", "diverge for rename"]);
+      const renameMergeHead = (
+        await git(repo.root, ["rev-parse", "HEAD"])
+      ).trim();
+      await fs.rm(path.join(repo.root, "old.txt"));
+      const renameMerge = await wm.applyIntegration(renameRef, "auto");
+      assert.equal(renameMerge.ok, true);
+      assert.equal(renameMerge.strategyUsed, "branch");
+      assert.match(renameMerge.fallbackReason ?? "", /overlap.*old\.txt/i);
+      assert.equal(
+        (await git(repo.root, ["rev-parse", "HEAD"])).trim(),
+        renameMergeHead,
+      );
+      await assert.rejects(fs.stat(path.join(repo.root, "old.txt")));
+      await assert.rejects(fs.stat(path.join(repo.root, "new.txt")));
+      await git(repo.root, ["checkout", "--", "old.txt"]);
+
+      // 2. Pre-existing MERGE_HEAD with nothing staged must fall back cleanly
+      //    and preserve MERGE_HEAD / MERGE_MSG without calling merge --abort.
+      const waveBRef = await createIntegrationCommit(
+        "r-wave-b",
+        renameBase,
+        async (wt) => {
+          await fs.writeFile(
+            path.join(wt, "src/b.ts"),
+            "export const b = 777;\n",
+          );
+        },
+      );
+
+      // 2a. git merge --no-commit --no-ff + git restore --staged .
+      await git(repo.root, ["checkout", "-b", "other-merge-src", renameBase]);
+      await fs.writeFile(
+        path.join(repo.root, "src/a.ts"),
+        "export const a = 888;\n",
+      );
+      await git(repo.root, ["add", "src/a.ts"]);
+      await git(repo.root, ["commit", "-m", "other branch edit"]);
+
+      await git(repo.root, ["checkout", "-b", "preexisting-merge", renameBase]);
+      await git(repo.root, ["merge", "--no-commit", "--no-ff", "other-merge-src"]);
+      await git(repo.root, ["restore", "--staged", "."]);
+      const mergeHeadBefore = await fs.readFile(
+        path.join(repo.root, ".git", "MERGE_HEAD"),
+        "utf8",
+      );
+      const mergeMsgBefore = await fs.readFile(
+        path.join(repo.root, ".git", "MERGE_MSG"),
+        "utf8",
+      );
+      const preMergeRes = await wm.applyIntegration(waveBRef, "auto");
+      assert.equal(preMergeRes.ok, true);
+      assert.equal(preMergeRes.strategyUsed, "branch");
+      assert.match(preMergeRes.fallbackReason ?? "", /merge.*in progress/i);
+      assert.equal(
+        await fs.readFile(path.join(repo.root, ".git", "MERGE_HEAD"), "utf8"),
+        mergeHeadBefore,
+      );
+      assert.equal(
+        await fs.readFile(path.join(repo.root, ".git", "MERGE_MSG"), "utf8"),
+        mergeMsgBefore,
+      );
+      assert.equal(
+        await fs.readFile(path.join(repo.root, "src/a.ts"), "utf8"),
+        "export const a = 888;\n",
+      );
+      await git(repo.root, ["merge", "--abort"]);
+      await git(repo.root, ["checkout", "--", "src/a.ts"]);
+
+      // 2b. Pre-existing MERGE_HEAD from identical-tree/empty merge (completely clean status)
+      await git(repo.root, ["checkout", "-b", "empty-merge-src", renameBase]);
+      await git(repo.root, ["commit", "--allow-empty", "-m", "empty commit"]);
+      await git(repo.root, ["checkout", "-b", "preexisting-empty-merge", renameBase]);
+      await git(repo.root, ["merge", "--no-commit", "--no-ff", "empty-merge-src"]);
+      assert.equal(await wm.isWorkingTreeClean(), true);
+      const emptyMergeHeadBefore = await fs.readFile(
+        path.join(repo.root, ".git", "MERGE_HEAD"),
+        "utf8",
+      );
+      const emptyMergeMsgBefore = await fs.readFile(
+        path.join(repo.root, ".git", "MERGE_MSG"),
+        "utf8",
+      );
+      const emptyMergeRes = await wm.applyIntegration(waveBRef, "auto");
+      assert.equal(emptyMergeRes.ok, true);
+      assert.equal(emptyMergeRes.strategyUsed, "branch");
+      assert.match(emptyMergeRes.fallbackReason ?? "", /merge.*in progress/i);
+      assert.equal(
+        await fs.readFile(path.join(repo.root, ".git", "MERGE_HEAD"), "utf8"),
+        emptyMergeHeadBefore,
+      );
+      assert.equal(
+        await fs.readFile(path.join(repo.root, ".git", "MERGE_MSG"), "utf8"),
+        emptyMergeMsgBefore,
+      );
+      await git(repo.root, ["merge", "--abort"]);
+
+      // 3. git add -N (intent-to-add) triggers staged-changes Guard 1 fallback cleanly.
+      await git(repo.root, ["checkout", "-b", "intent-to-add-branch", renameBase]);
+      await fs.writeFile(path.join(repo.root, "README.md"), "# Diverged for add -N\n");
+      await git(repo.root, ["add", "README.md"]);
+      await git(repo.root, ["commit", "-m", "diverge for add -N"]);
+      await fs.writeFile(path.join(repo.root, "intent.txt"), "wip intent\n");
+      await git(repo.root, ["add", "-N", "intent.txt"]);
+      const intentRes = await wm.applyIntegration(waveBRef, "auto");
+      assert.equal(intentRes.ok, true);
+      assert.equal(intentRes.strategyUsed, "branch");
+      assert.match(intentRes.fallbackReason ?? "", /staged.*intent\.txt/i);
+      assert.equal(
+        await fs.readFile(path.join(repo.root, "intent.txt"), "utf8"),
+        "wip intent\n",
+      );
+      await git(repo.root, ["rm", "-f", "intent.txt"]);
+
+      // 4. Unrelated unstaged edit + colliding untracked file falls back and preserves both.
+      const addUntrackedRef = await createIntegrationCommit(
+        "r-untracked-plus-dirty",
+        renameBase,
+        async (wt) => {
+          await fs.writeFile(
+            path.join(wt, "wave-new.ts"),
+            "export const w = 1;\n",
+          );
+        },
+      );
+      await git(repo.root, ["checkout", "-b", "untracked-plus-dirty", renameBase]);
+      await fs.writeFile(
+        path.join(repo.root, "src/a.ts"),
+        "export const a = 4242;\n",
+      );
+      await fs.writeFile(
+        path.join(repo.root, "wave-new.ts"),
+        "// user precious untracked file\n",
+      );
+      const untrackedPlusDirty = await wm.applyIntegration(
+        addUntrackedRef,
+        "auto",
+      );
+      assert.equal(untrackedPlusDirty.ok, true);
+      assert.equal(untrackedPlusDirty.strategyUsed, "branch");
+      assert.match(
+        untrackedPlusDirty.fallbackReason ?? "",
+        /untracked.*wave-new\.ts/i,
+      );
+      assert.equal(
+        await fs.readFile(path.join(repo.root, "src/a.ts"), "utf8"),
+        "export const a = 4242;\n",
+      );
+      assert.equal(
+        await fs.readFile(path.join(repo.root, "wave-new.ts"), "utf8"),
+        "// user precious untracked file\n",
+      );
+      await fs.rm(path.join(repo.root, "wave-new.ts"));
+      await git(repo.root, ["checkout", "--", "src/a.ts"]);
+
+      // 5. Diverged-branch overlap: both incomingPaths and localBranchPaths trigger fallback.
+      await git(repo.root, ["checkout", "-b", "diverged-overlap", renameBase]);
+      await fs.writeFile(
+        path.join(repo.root, "src/a.ts"),
+        "export const a = 9001;\n",
+      );
+      await git(repo.root, ["add", "src/a.ts"]);
+      await git(repo.root, ["commit", "-m", "main edits src/a.ts"]);
+      const divergedHead = (
+        await git(repo.root, ["rev-parse", "HEAD"])
+      ).trim();
+
+      // 5a. incomingPaths overlap: wave edits src/b.ts, user has unstaged edit on src/b.ts
+      await fs.writeFile(
+        path.join(repo.root, "src/b.ts"),
+        "export const b = 1111;\n",
+      );
+      const incomingOverlap = await wm.applyIntegration(waveBRef, "auto");
+      assert.equal(incomingOverlap.ok, true);
+      assert.equal(incomingOverlap.strategyUsed, "branch");
+      assert.match(incomingOverlap.fallbackReason ?? "", /overlap.*src\/b\.ts/i);
+      assert.equal(
+        (await git(repo.root, ["rev-parse", "HEAD"])).trim(),
+        divergedHead,
+      );
+      assert.equal(
+        await fs.readFile(path.join(repo.root, "src/b.ts"), "utf8"),
+        "export const b = 1111;\n",
+      );
+      await git(repo.root, ["checkout", "--", "src/b.ts"]);
+
+      // 5b. localBranchPaths overlap: main edited src/a.ts since merge-base, user has unstaged edit on src/a.ts
+      await fs.writeFile(
+        path.join(repo.root, "src/a.ts"),
+        "export const a = 2222;\n",
+      );
+      const localOverlap = await wm.applyIntegration(waveBRef, "auto");
+      assert.equal(localOverlap.ok, true);
+      assert.equal(localOverlap.strategyUsed, "branch");
+      assert.match(localOverlap.fallbackReason ?? "", /overlap.*src\/a\.ts/i);
+      assert.equal(
+        (await git(repo.root, ["rev-parse", "HEAD"])).trim(),
+        divergedHead,
+      );
+      assert.equal(
+        await fs.readFile(path.join(repo.root, "src/a.ts"), "utf8"),
+        "export const a = 2222;\n",
+      );
+      await git(repo.root, ["checkout", "--", "src/a.ts"]);
+
+      // 6. Directory-vs-file overlap (pathsOverlap):
+      //    wave replaces tracked directory `pkg/sub.ts` with regular file `pkg`
+      //    while user has unstaged edit in `pkg/sub.ts`.
+      await git(repo.root, ["checkout", "-b", "dir-file-overlap", renameBase]);
+      await fs.mkdir(path.join(repo.root, "pkg"), { recursive: true });
+      await fs.writeFile(
+        path.join(repo.root, "pkg/sub.ts"),
+        "export const sub = 1;\n",
+      );
+      await git(repo.root, ["add", "pkg/sub.ts"]);
+      await git(repo.root, ["commit", "-m", "add pkg/sub.ts"]);
+      const dirBase = (await git(repo.root, ["rev-parse", "HEAD"])).trim();
+      const dirToFileRef = await createIntegrationCommit(
+        "r-dir-to-file",
+        dirBase,
+        async (wt) => {
+          await git(wt, ["rm", "-r", "pkg"]);
+          await fs.writeFile(path.join(wt, "pkg"), "now a regular file\n");
+        },
+      );
+      await fs.writeFile(
+        path.join(repo.root, "pkg/sub.ts"),
+        "export const sub = 99;\n",
+      );
+      const dirFileRes = await wm.applyIntegration(dirToFileRef, "auto");
+      assert.equal(dirFileRes.ok, true);
+      assert.equal(dirFileRes.strategyUsed, "branch");
+      assert.match(dirFileRes.fallbackReason ?? "", /overlap.*pkg\/sub\.ts/i);
+      assert.equal(
+        (await git(repo.root, ["rev-parse", "HEAD"])).trim(),
+        dirBase,
+      );
+      assert.equal(
+        await fs.readFile(path.join(repo.root, "pkg/sub.ts"), "utf8"),
+        "export const sub = 99;\n",
+      );
+      await git(repo.root, ["checkout", "--", "pkg/sub.ts"]);
+
+      for (const id of [
+        "r-rename",
+        "r-wave-b",
+        "r-untracked-plus-dirty",
+        "r-dir-to-file",
+      ]) {
+        await wm.cleanupRunWorktrees(id, true);
+      }
+    } finally {
+      await repo.cleanup();
+    }
+  });
+
   it("advanceCleanWorkerWorktree returns actual worker headSha when worker has unmerged commits and integration has not moved", async () => {
     const repo = await createTempRepo();
     try {

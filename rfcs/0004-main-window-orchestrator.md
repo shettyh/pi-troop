@@ -546,9 +546,9 @@ pi-troop features and components that this RFC interacts with.
 
 ## References
 
-- [RFC-0001: Swarm Architecture](./0001-swarm-architecture.md)
-- [RFC-0002: Persistent Troop Sessions & Conversational Follow-Ups](./0002-persistent-troop-session.md)
-- [RFC-0003: UX Simplification, Bounded Autonomy & Minimal Control Surface](./0003-ux-simplification-and-autonomy.md)
+- RFC-0001: Swarm Architecture *(retired; superseded by RFC-0004)*
+- RFC-0002: Persistent Troop Sessions & Conversational Follow-Ups *(retired; superseded by RFC-0004)*
+- RFC-0003: UX Simplification, Bounded Autonomy & Minimal Control Surface *(retired; superseded by RFC-0004)*
 - [Extension Entrypoint](../extensions/index.ts)
 - [Orchestrator Tools](../src/extension/orchestrator-tools.ts)
 - [Controller](../src/controller/controller.ts)

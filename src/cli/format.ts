@@ -897,7 +897,10 @@ function summarizeAuditEvent(ev: TroopEvent): {
     }
     case "run_applied": {
       const strategy = ev.strategyUsed ?? ev.mode ?? "auto";
-      const branch = ev.targetBranch ?? ev.branchName;
+      const branch =
+        strategy === "branch"
+          ? (ev.branchName ?? ev.targetBranch)
+          : (ev.targetBranch ?? ev.branchName);
       const pre = ev.preApplyHeadSha ? shortSha(ev.preApplyHeadSha) : undefined;
       const post = ev.appliedHeadSha ? shortSha(ev.appliedHeadSha) : undefined;
       const range =

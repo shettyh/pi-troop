@@ -565,7 +565,7 @@ export const contractAmendmentScenario: DogfoodScenario = {
   id: "contract-amendment",
   title: "Multi-Tenant Session Auth with Mid-Run Contract Amendment",
   description:
-    "Exercises mid-run `contract_blocker` escalation, `draftAmendment` + `applyAmendment` (bumping contract v1 -> v2, resetting stale downstream work in `queued_for_merge`, and adding reconciliation task `t_rec_1`), followed by resume and hidden acceptance grading.",
+    "Exercises mid-run `contract_blocker` escalation and `mutateDag` (`amendContracts`: bumping contract v1 -> v2, resetting stale downstream work in `queued_for_merge`, and adding reconciliation task `t_rec_1`), followed by resume and hidden acceptance grading.",
   category: "parallel",
   expectedSwarmRecommended: true,
   expectedMinParallelism: 1.3,
