@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.10.0](https://github.com/shettyh/pi-troop/compare/v0.9.0...v0.10.0) (2026-12-13)
+
+
+### Features
+
+* **engine:** tracked-only clean checks, stacked follow-up waves, warm scout context, slim default protectedPaths ([eb9fb19](https://github.com/shettyh/pi-troop/commit/eb9fb19640ae32b8a8f3764c66f3905e5fcb7e95))
+* **extension:** add Troop-locked orchestrator mode and warm follow-up stacking ([2abcb61](https://github.com/shettyh/pi-troop/commit/2abcb61349dc5b186e5b1051518c5535504a4445))
+* Troop-locked orchestrator session, tracked-only landing, stacked follow-ups, and slimmed protected defaults ([4572bd6](https://github.com/shettyh/pi-troop/commit/4572bd6008f26157981e9183d86884613c305ce2))
+
+
+### Bug Fixes
+
+* **extension:** address review P1/P2 findings for lock lifecycle and undone/unapplied parity ([71d973b](https://github.com/shettyh/pi-troop/commit/71d973b726e71b7d801cf0590912e15241f1c230))
+
 ## [0.9.0](https://github.com/shettyh/pi-troop/compare/v0.8.0...v0.9.0) (2026-12-12)
 
 
