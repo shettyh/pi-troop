@@ -14,15 +14,17 @@ import {
   type PiTroopExtensionDeps,
 } from "../extensions/index.ts";
 import {
-  formatContractReviewSummary,
-  formatEffectiveConfig,
-  formatHelpText,
-  formatStatusReport,
-  formatWidgetLines,
-  formatContractsExcerpt,
-  parseTroopCommand,
   REMOVED_SUBCOMMAND_HINTS,
   RETIRED_FLAG_HINTS,
+  TROOP_SUBCOMMAND_SPECS,
+  formatAuditLogs,
+  formatBlackboardEntries,
+  formatEffectiveConfig,
+  formatHelpText,
+  formatPauseReasonMessage,
+  formatStatusReport,
+  formatTaskInspection,
+  parseTroopCommand,
   tokenizeArgs,
   type TroopStatusSnapshotLike,
 } from "../src/cli-format.ts";
@@ -43,7 +45,7 @@ import {
 } from "../src/user-config.ts";
 import type {
   BlackboardEntry,
-  ScoutDraft,
+  ProposedTask,
   SwarmRun,
   TaskInspection,
   TaskNode,
@@ -119,40 +121,19 @@ function makeSnapshot(
   };
 }
 
-function makeDraft(overrides?: Partial<ScoutDraft>): ScoutDraft {
+function makeProposal(overrides?: Partial<ProposedTask>): ProposedTask {
   return {
-    swarmRecommendation: {
-      recommended: true,
-      rationale: "4 independent modules with clean seams",
-    },
-    contractsMarkdown:
-      "# Contract\n\n## Types\n```ts\nexport type Id = string;\n```",
-    tasks: [
-      {
-        id: "t0",
-        title: "Shared types",
-        description: "Define shared types",
-        dependsOn: [],
-        ownedPaths: ["src/types.ts"],
-        acceptanceCriteria: ["Compiles cleanly"],
-        skipVerifier: true,
-      },
-      {
-        id: "t1",
-        title: "Core impl",
-        description: "Implement core",
-        dependsOn: ["t0"],
-        ownedPaths: ["src/core.ts"],
-        acceptanceCriteria: ["Unit tests pass"],
-        skipPerMergeVerify: true,
-      },
-    ],
-    suggestedPerMergeVerifyCommands: ["npm test"],
-    suggestedFinalVerifyCommands: ["npm run check", "npm test"],
-    suggestedWorktreeSetupCommand: "npm ci --offline",
-    suggestedPreserveVerifyCachePaths: [".turbo"],
-    assumptions: ["Node 24+"],
-    risks: ["Migration edge case"],
+    id: "prop-1",
+    proposedByTaskId: "t1",
+    proposedByAttempt: 1,
+    title: "Update legacy call site",
+    description: "Adapt src/legacy.ts to new signature",
+    dependsOn: ["t1"],
+    blocks: ["t3"],
+    ownedPaths: ["src/legacy.ts"],
+    acceptanceCriteria: ["Legacy call site compiles", "Unit tests pass"],
+    rationale: "Found hidden consumer of changed interface",
+    status: "pending",
     ...overrides,
   };
 }
@@ -189,6 +170,12 @@ describe("tokenizeArgs & parseTroopCommand", () => {
       kind: "status",
       taskId: "t1",
     });
+    assert.deepEqual(parseTroopCommand("status t0-rust-ffi"), {
+      kind: "status",
+      taskId: "t0-rust-ffi",
+    });
+    assert.equal(parseTroopCommand("status t1 t2").kind, "error");
+    assert.equal(parseTroopCommand("status --flag").kind, "error");
     assert.deepEqual(parseTroopCommand("status --logs"), {
       kind: "status",
       logs: true,
@@ -203,6 +190,10 @@ describe("tokenizeArgs & parseTroopCommand", () => {
       logs: true,
       limit: 200,
     });
+    assert.equal(parseTroopCommand("status --logs=0").kind, "error");
+    assert.equal(parseTroopCommand("status --logs=-5").kind, "error");
+    assert.equal(parseTroopCommand("status --logs=abc").kind, "error");
+    assert.equal(parseTroopCommand("status --logs 10 20").kind, "error");
     assert.equal(parseTroopCommand("status t1 --logs").kind, "error");
 
     assert.deepEqual(parseTroopCommand("diff"), { kind: "diff" });
@@ -280,6 +271,63 @@ describe("tokenizeArgs & parseTroopCommand", () => {
       }
     }
 
+    const removedExpectations: Record<string, RegExp> = {
+      plan: /\/troop plan was removed\. Use \/troop --plan/,
+      run: /\/troop run was removed\. Use \/troop "<goal>"/,
+      approve: /\/troop approve was removed.*troop_dispatch/,
+      apply: /\/troop apply was removed.*troop_control/,
+      pause: /\/troop pause was removed.*troop_control/,
+      resume: /\/troop resume was removed.*troop_control/,
+      abort: /\/troop abort was removed\. Use \/troop stop/,
+      clean: /\/troop clean was removed\. Use \/troop stop --force/,
+      "add-task --title x --paths a": /\/troop add-task was removed.*troop_update/,
+      fail: /\/troop fail was removed\. Use \/troop stop/,
+      review: /\/troop review was removed.*troop_dispatch/,
+      "inspect t1": /\/troop inspect was removed\. Use \/troop status/,
+      "logs 50": /\/troop logs was removed\. Use \/troop status --logs/,
+      "retry t1": /\/troop retry was removed.*troop_update/,
+      "skip t1 --unblock-dependents": /\/troop skip was removed.*troop_update/,
+      "proposals approve p1": /\/troop proposals was removed.*troop_update/,
+      "amend --manual": /\/troop amend was removed.*troop_update/,
+      diagnose: /\/troop diagnose was removed.*troop_inspect \+ troop_update/,
+      "steer t1 use the new API": /\/troop steer was removed.*troop_update/,
+    };
+    for (const [input, re] of Object.entries(removedExpectations)) {
+      const res = parseTroopCommand(input);
+      assert.equal(res.kind, "error", input);
+      if (res.kind === "error") assert.match(res.message, re, input);
+    }
+    assert.deepEqual(
+      Object.keys(REMOVED_SUBCOMMAND_HINTS).sort(),
+      [
+        "abort",
+        "add-task",
+        "amend",
+        "apply",
+        "approve",
+        "clean",
+        "diagnose",
+        "fail",
+        "inspect",
+        "logs",
+        "pause",
+        "plan",
+        "proposals",
+        "resume",
+        "retry",
+        "review",
+        "run",
+        "skip",
+        "steer",
+      ],
+    );
+    // A quoted goal that happens to be a removed verb still parses as a goal shortcut.
+    assert.deepEqual(parseTroopCommand('"review"'), {
+      kind: "goal",
+      goal: "review",
+      plan: false,
+    });
+
     for (const flag of Object.keys(RETIRED_FLAG_HINTS)) {
       const res = parseTroopCommand(`"Refactor auth" ${flag}`);
       assert.equal(res.kind, "error", flag);
@@ -287,6 +335,44 @@ describe("tokenizeArgs & parseTroopCommand", () => {
         assert.match(res.message, /was retired/);
       }
     }
+
+    for (const [flag, hint] of [
+      ["--worker-mode rpc_detached", /--worker-mode was retired: worker execution mode is auto-selected/],
+      ["--scout-thinking high", /--scout-thinking was retired/],
+      ["--worker-thinking=low", /--worker-thinking was retired/],
+      ["--verifier-thinking max", /--verifier-thinking was retired/],
+      ["--max-spawns 40", /--max-spawns was retired: spawns are unlimited by default/],
+      ["--force-swarm", /--force-swarm was retired/],
+      ["--no-apply", /--no-apply was retired/],
+      ["--profile fast", /--profile was retired/],
+      ["--max-budget 5", /--max-budget was retired/],
+    ] as const) {
+      const res = parseTroopCommand(`"Refactor auth" ${flag}`);
+      assert.equal(res.kind, "error", flag);
+      if (res.kind === "error") assert.match(res.message, hint);
+    }
+  });
+
+  it("documents the minimal slash commands and 5 orchestrator tools in compact help", () => {
+    const help = formatHelpText();
+    const allNames = TROOP_SUBCOMMAND_SPECS.map((s) => s.name);
+    for (const name of ["status", "diff", "undo", "stop", "configure", "help"]) {
+      assert.ok(allNames.includes(name));
+    }
+    assert.ok(!allNames.includes("inspect"));
+    assert.ok(!allNames.includes("logs"));
+    for (const tool of [
+      "troop_scout",
+      "troop_dispatch",
+      "troop_update",
+      "troop_inspect",
+      "troop_control",
+    ]) {
+      assert.match(help, new RegExp(tool));
+    }
+    assert.match(help, /\/troop \[--plan\] "<goal>"/);
+    assert.match(help, /\/troop status \[taskRef\] \[--logs \[limit\]\]/);
+    assert.doesNotMatch(help, /\/troop approve|\/troop resume|\/troop apply/);
   });
 
   it("parses /troop configure subcommands accurately", () => {
@@ -340,14 +426,19 @@ describe("tokenizeArgs & parseTroopCommand", () => {
   });
 });
 
-describe("Status, widget & contract review formatters", () => {
+describe("Status, config, inspection, audit & blackboard formatters", () => {
   it("formats status report with pause hints, tasks, and budget", () => {
     const running = formatStatusReport(makeSnapshot());
     assert.match(running, /pi-troop run 20261210-150000-abc123/);
     assert.match(running, /Status: running \| Contract: v1/);
+    assert.match(running, /Policy: human_gate \| Workers: delegation/);
     assert.match(running, /Budget: \$0\.42 \/ \$5\.00/);
     assert.match(running, /t1 \[running\] Worker A/);
     assert.match(running, /Next: \/troop diff  \|  \/troop stop/);
+    assert.doesNotMatch(running, /pending proposal/);
+    assert.doesNotMatch(running, /contract blocker/);
+    assert.doesNotMatch(running, /\/troop steer/);
+    assert.doesNotMatch(running, /Attention:/);
 
     const pausedBudget = formatStatusReport(
       makeSnapshot({
@@ -366,6 +457,179 @@ describe("Status, widget & contract review formatters", () => {
       }),
     );
     assert.match(completedApplied, /Next: \/troop diff  \|  \/troop undo/);
+
+    // Unreported cost with non-zero tokens renders Budget: n/a
+    const unreportedCost = formatStatusReport(
+      makeSnapshot({
+        run: makeRun({
+          budget: {
+            spawnsUsed: 1,
+            inputTokens: 70_000,
+            outputTokens: 3_200,
+            estimatedCostUsd: 0,
+          },
+          config: resolveRunConfig({ maxBudgetUsd: 5, maxTotalSpawns: 20 }),
+        }),
+      }),
+    );
+    assert.match(unreportedCost, /Budget: n\/a \/ \$5\.00/);
+  });
+
+  it("surfaces pending proposals, contract blockers, pause guidance, and phases in formatStatusReport", () => {
+    const rpcRun = makeRun({
+      config: resolveRunConfig({
+        maxBudgetUsd: 5,
+        maxTotalSpawns: 20,
+        proposalPolicy: "auto_admit",
+        workerExecutionMode: "rpc_detached",
+      }),
+    });
+    const attentionStatus = formatStatusReport(
+      makeSnapshot({
+        run: rpcRun,
+        pendingProposalsCount: 2,
+        pendingContractBlockersCount: 1,
+      }),
+    );
+    assert.match(attentionStatus, /Policy: auto_admit \| Workers: rpc_detached/);
+    assert.match(attentionStatus, /2 pending proposals/);
+    assert.match(attentionStatus, /1 contract blocker/);
+    assert.match(
+      attentionStatus,
+      /Attention: 2 pending proposals \(troop_update\) \| 1 contract blocker \(troop_update\)/,
+    );
+    assert.match(attentionStatus, /troop_update \(review pending items\)/);
+    assert.doesNotMatch(attentionStatus, /\/troop steer/);
+
+    const propPausedSnap = makeSnapshot({
+      run: makeRun({ status: "paused", pauseReason: "proposal_review" }),
+      tasks: [
+        makeTask({ id: "t0", status: "integrated" }),
+        makeTask({ id: "t1", status: "failed", title: "Broken worker" }),
+      ],
+      activeWorkers: 0,
+      mergeQueueDepth: 0,
+      pendingProposalsCount: 2,
+    });
+    const propStatus = formatStatusReport(propPausedSnap);
+    assert.match(propStatus, /paused \(proposal_review\)/);
+    assert.match(propStatus, /Pause:.*proposal_review.*2 pending proposals.*1 failed task/);
+    assert.match(propStatus, /Attention: 2 pending proposals \(troop_update\) \| 1 failed task/);
+    assert.match(propStatus, /troop_update \(remediate\/resume\)/);
+
+    const amendPausedSnap = makeSnapshot({
+      run: makeRun({ status: "paused", pauseReason: "contract_amendment" }),
+      activeWorkers: 0,
+      mergeQueueDepth: 0,
+      pendingContractBlockersCount: 1,
+    });
+    const amendStatus = formatStatusReport(amendPausedSnap);
+    assert.match(amendStatus, /paused \(contract_amendment\)/);
+    assert.match(amendStatus, /Pause:.*contract_amendment.*1 contract blocker.*troop_update/);
+    assert.match(amendStatus, /troop_update \(remediate\/resume\)/);
+
+    // Direct formatPauseReasonMessage coverage including integrity_error & setup_required
+    assert.match(
+      formatPauseReasonMessage("proposal_review"),
+      /paused \(proposal_review\).*troop_update/,
+    );
+    assert.match(
+      formatPauseReasonMessage("contract_amendment"),
+      /paused \(contract_amendment\).*troop_update/,
+    );
+    assert.match(
+      formatPauseReasonMessage("spawn_ceiling"),
+      /paused \(spawn_ceiling\).*unlimited by default/,
+    );
+    assert.match(
+      formatPauseReasonMessage("integrity_error"),
+      /paused \(integrity_error\).*CAS mismatch.*\/troop diff.*\/troop status --logs.*\/troop stop/,
+    );
+    assert.match(
+      formatPauseReasonMessage("setup_required"),
+      /paused \(setup_required\).*worktreeSetupCommand.*troop_control\(action="resume"\)/,
+    );
+    assert.match(formatPauseReasonMessage(undefined), /paused \(user\)/);
+
+    const integrityStatus = formatStatusReport(
+      makeSnapshot({
+        run: makeRun({ status: "paused", pauseReason: "integrity_error" }),
+        activeWorkers: 0,
+      }),
+    );
+    assert.match(
+      integrityStatus,
+      /Next: \/troop diff  \|  \/troop status --logs  \|  \/troop stop/,
+    );
+    assert.doesNotMatch(integrityStatus, /Next:.*resume/);
+
+    // Phase grouping
+    const phasedOut = formatStatusReport(
+      makeSnapshot({
+        tasks: [
+          makeTask({ id: "types", title: "Shared types", phase: "Phase 1: Core", status: "integrated" }),
+          makeTask({ id: "adapter-a", title: "Adapter A", phase: "Phase 2: Adapters", status: "running" }),
+          makeTask({ id: "adapter-b", title: "Adapter B", phase: "Phase 2: Adapters", status: "pending" }),
+        ],
+      }),
+    );
+    assert.match(phasedOut, /Phase: Phase 1: Core \(1\/1\)/);
+    assert.match(phasedOut, /Phase: Phase 2: Adapters \(0\/2\)/);
+
+    // Compact paths, live worker activity, and setup_required diagnostic summary
+    const nowMs = Date.parse("2026-12-11T19:07:14Z");
+    const liveStatus = formatStatusReport(
+      makeSnapshot({
+        tasks: [
+          makeTask({
+            id: "t0",
+            title: "Schema",
+            status: "integrated",
+            ownedPaths: ["src/a.ts", "src/b.ts", "src/c.ts", "src/d.ts", "src/e.ts"],
+          }),
+          makeTask({
+            id: "t1-rust-ffi",
+            title: "Rust FFI",
+            status: "running",
+            leaseHeld: true,
+            ownedPaths: ["rust/ffi/a.rs", "rust/ffi/b.rs", "rust/ffi/c.rs"],
+          }),
+        ],
+        activeWorkers: 1,
+        activeWorkerActivities: {
+          "t1-rust-ffi": {
+            taskId: "t1-rust-ffi",
+            attempt: 1,
+            startedAt: "2026-12-11T19:05:00Z",
+            lastActivityAt: "2026-12-11T19:07:10Z",
+            currentAction: "bash: cargo build --release",
+            toolName: "bash",
+            stalled: false,
+          },
+        },
+      }),
+      nowMs,
+    );
+    assert.match(liveStatus, /src\/a\.ts, src\/b\.ts \(\+3 more\)/);
+    assert.doesNotMatch(liveStatus, /src\/e\.ts/);
+    assert.match(liveStatus, /rust\/ffi\/a\.rs, rust\/ffi\/b\.rs \(\+1 more\)/);
+    assert.match(liveStatus, /active 2m14s: bash: cargo build --release/);
+    assert.match(liveStatus, /\/troop status <taskId>/);
+    assert.match(liveStatus, /\/troop status --logs/);
+
+    const longSetupDiag =
+      'Dependency isolation trap: task "t1" owns manifest "sync-server/package-lock.json" while existing repo node_modules requires isolated setup; configure worktreeSetupCommand via /troop configure set worktreeSetupCommand "npm --prefix sync-server ci" --project.';
+    const setupStatus = formatStatusReport(
+      makeSnapshot({
+        run: makeRun({ status: "paused", pauseReason: "setup_required" }),
+        tasks: [makeTask({ id: "t1", status: "failed" })],
+        activeWorkers: 0,
+        lastDiagnostic: longSetupDiag,
+      }),
+      nowMs,
+    );
+    assert.match(setupStatus, /Diagnostic: Dependency isolation trap/);
+    assert.match(setupStatus, /worktreeSetupCommand/);
   });
 
   it("formats effective config with source badges and untrusted project shell commands notice", () => {
@@ -389,39 +653,209 @@ describe("Status, widget & contract review formatters", () => {
     }
   });
 
-  it("formats compact widget lines and returns empty array for null snapshot", () => {
-    assert.deepEqual(formatWidgetLines(null), []);
-    const lines = formatWidgetLines(makeSnapshot());
-    assert.ok(lines.length >= 3);
-    assert.match(lines[0], /pi-troop \[20261210-150000-abc123\] running/);
-    assert.match(lines[1], /tasks: 1\/3 done/);
-  });
-
-  it("formats contract review summary and contracts excerpt cleanly", () => {
-    const out = formatContractReviewSummary(makeDraft());
-    assert.match(out, /Swarm recommended:/);
-    assert.match(out, /Wave 0:/);
-    assert.match(out, /Wave 1:/);
-    assert.match(out, /t0: Shared types/);
-    assert.match(out, /t1: Core impl/);
-
-    const notRec = formatContractReviewSummary(
-      makeDraft({
-        swarmRecommendation: {
-          recommended: false,
-          rationale: "Single small file",
-        },
-      }),
+  it("formats blackboard entries, full untruncated task inspection, and audit logs", () => {
+    assert.match(
+      formatBlackboardEntries([], { runId: "r1" }),
+      /No blackboard entries found \(run r1\)\./,
     );
-    assert.match(notRec, /\[WARNING\] Swarm NOT recommended/);
+    const bbText = formatBlackboardEntries(
+      [
+        {
+          id: "bb-1",
+          taskId: "types",
+          attempt: 1,
+          status: "committed",
+          kind: "interface_note",
+          summary: "Exported AuthResult type",
+          paths: ["src/types.ts"],
+          createdAt: "2026-12-11T19:01:00Z",
+        },
+      ],
+      { runId: "r1" },
+    );
+    assert.match(bbText, /Blackboard entries \(run r1\) \(1 entry\):/);
+    assert.match(
+      bbText,
+      /\[interface_note\/committed\] types \(19:01:00\): Exported AuthResult type \| paths: src\/types\.ts/,
+    );
 
-    const longMd = Array.from(
-      { length: 60 },
-      (_, i) => (i % 10 === 0 ? `## Section ${i}` : `Line ${i}`),
-    ).join("\n");
-    const excerpt = formatContractsExcerpt(longMd, { maxLines: 20 });
-    assert.equal(excerpt.abridged, true);
-    assert.match(excerpt.text, /## Section 0/);
+    const longBlocker = `Contract missing User.tenantId field required across services. ${"Detailed explanation. ".repeat(20)}END_OF_BLOCKER`;
+    const inspection: TaskInspection = {
+      runId: "20261211-190000-def456",
+      task: makeTask({
+        id: "t2",
+        title: "Sync server auth",
+        description: "Wire JWT verification",
+        dependsOn: ["t0", "t1"],
+        ownedPaths: [
+          "sync-server/src/a.ts",
+          "sync-server/src/b.ts",
+          "sync-server/src/c.ts",
+          "sync-server/src/d.ts",
+        ],
+        acceptanceCriteria: ["Rejects expired tokens", "All unit tests pass"],
+        verifyCommands: ["npm --prefix sync-server test"],
+        status: "running",
+        leaseHeld: true,
+        attempts: [
+          {
+            attempt: 1,
+            contractVersion: 1,
+            baseIntegrationSha: "11111111",
+            attemptBaseSha: "11111111",
+            outcome: "verifier_rejected",
+            summary: "Missing audience claim check in verifyJwt()",
+            verdict: {
+              pass: false,
+              blockers: [
+                {
+                  category: "correctness_bug",
+                  path: "sync-server/src/a.ts",
+                  line: 42,
+                  description: "aud claim not validated",
+                  requiredFix: "Pass audience option to jwt.verify",
+                },
+              ],
+              nonBlockingNotes: [],
+            },
+            startedAt: "2026-12-11T19:00:00Z",
+            endedAt: "2026-12-11T19:01:35Z",
+          },
+        ],
+      }),
+      blackboard: [
+        {
+          id: "bb-1",
+          taskId: "t2",
+          attempt: 1,
+          status: "provisional",
+          kind: "contract_blocker",
+          summary: longBlocker,
+          paths: ["sync-server/src/a.ts"],
+          createdAt: "2026-12-11T19:01:00Z",
+        },
+      ],
+      proposals: [makeProposal({ id: "prop-9", proposedByTaskId: "t2" })],
+      activeActivity: {
+        taskId: "t2",
+        attempt: 2,
+        startedAt: "2026-12-11T19:02:00Z",
+        lastActivityAt: "2026-12-11T19:03:00Z",
+        toolName: "bash",
+        currentAction: "bash: npm --prefix sync-server test",
+        recentOutput: "Running 14 tests...",
+      },
+    };
+
+    const inspectOut = formatTaskInspection(
+      inspection,
+      Date.parse("2026-12-11T19:03:10Z"),
+    );
+    assert.match(inspectOut, /Task t2 \[running\] — Sync server auth/);
+    assert.match(inspectOut, /sync-server\/src\/d\.ts/);
+    assert.match(inspectOut, /npm --prefix sync-server test/);
+    assert.match(inspectOut, /#1 \[verifier_rejected\] \(1m35s, contract v1\)/);
+    assert.match(inspectOut, /Blocker \[correctness_bug\] sync-server\/src\/a\.ts:42/);
+    assert.ok(inspectOut.includes("END_OF_BLOCKER"));
+    assert.match(inspectOut, /prop-9 \[pending\]/);
+    assert.match(inspectOut, /Live worker activity \(attempt #2\):/);
+    assert.match(inspectOut, /Elapsed: 1m10s \| Quiet: 10s/);
+
+    // Audit logs formatting (including worktree_setup and contract_blocker)
+    assert.match(
+      formatAuditLogs([], { runId: "r-empty" }),
+      /No audit events recorded for run r-empty/,
+    );
+    const sampleEvents: TroopEvent[] = [
+      {
+        schemaVersion: 1,
+        timestamp: "2026-12-11T19:00:05.123Z",
+        runId: "r1",
+        type: "run_created",
+        goal: "Add sync server",
+        baseCommit: "1111111122222222",
+      },
+      {
+        schemaVersion: 1,
+        timestamp: "2026-12-11T19:01:12.000Z",
+        runId: "r1",
+        type: "task_status_changed",
+        taskId: "t1",
+        from: "running",
+        to: "verifying",
+      },
+      {
+        schemaVersion: 1,
+        timestamp: "2026-12-11T19:02:00.000Z",
+        runId: "r1",
+        type: "verify_command_finished",
+        phase: "per_merge",
+        taskId: "t1",
+        command: "npm test",
+        exitCode: 0,
+        durationMs: 4200,
+      },
+      {
+        schemaVersion: 1,
+        timestamp: "2026-12-11T19:03:00.000Z",
+        runId: "r1",
+        type: "stall_detected",
+        role: "troop-worker",
+        taskId: "t2",
+        requestId: "req-1",
+        idleMs: 300_000,
+      },
+      {
+        schemaVersion: 1,
+        timestamp: "2026-12-11T19:03:30.000Z",
+        runId: "r1",
+        type: "blackboard_posted",
+        entryId: "bb-1",
+        taskId: "t2",
+        attempt: 1,
+        kind: "contract_blocker",
+        status: "provisional",
+      },
+      {
+        schemaVersion: 1,
+        timestamp: "2026-12-11T19:04:00.000Z",
+        runId: "r1",
+        type: "error",
+        scope: "worktree_setup",
+        taskId: "t2",
+        message:
+          'Dependency isolation trap for sync-server/package-lock.json while repo node_modules exists; recover by configuring worktreeSetupCommand "npm --prefix sync-server ci"',
+      },
+      {
+        schemaVersion: 1,
+        timestamp: "2026-12-11T19:05:00.000Z",
+        runId: "r1",
+        type: "future_custom_event",
+        taskId: "t2",
+        summary: "Forward-compatible event payload",
+      } as unknown as TroopEvent,
+    ];
+    const logsOut = formatAuditLogs(sampleEvents, { runId: "r1" });
+    assert.match(logsOut, /Recent audit logs \(r1\) \(7 events\):/);
+    assert.match(logsOut, /19:00:05 run_created — goal="Add sync server"/);
+    assert.match(logsOut, /19:01:12 task_status_changed \[t1\] — running -> verifying/);
+    assert.match(
+      logsOut,
+      /19:02:00 verify_command_finished \[t1\] — per_merge exit=0 \(4s\) `npm test`/,
+    );
+    assert.match(logsOut, /19:03:00 stall_detected \[t2\] — troop-worker quiet 300s/);
+    assert.match(
+      logsOut,
+      /19:03:30 blackboard_posted \[t2\] — contract_blocker \(provisional, id=bb-1\)/,
+    );
+    assert.match(
+      logsOut,
+      /19:04:00 error \[t2\] — \[worktree_setup\].*worktreeSetupCommand "npm --prefix sync-server ci"/,
+    );
+    assert.match(
+      logsOut,
+      /19:05:00 future_custom_event \[t2\] — Forward-compatible event payload/,
+    );
   });
 });
 
@@ -769,9 +1203,6 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
         calls.push({ method: "getRecentAuditEvents", args: [limit] });
         const evs = fakeOpts?.auditEvents ?? [];
         return evs.slice(-limit);
-      },
-      getLastDiagnostic() {
-        return snap.lastDiagnostic;
       },
       async shutdown() {
         calls.push({ method: "shutdown", args: [] });

@@ -812,12 +812,15 @@ export class RunnerSessionTracker {
     this.scheduleStallTimer(record);
   }
 
-  private scheduleStallTimer(record: ChildWatchdogEntry): void {
+  private scheduleStallTimer(
+    record: ChildWatchdogEntry,
+    stage: 1 | 2 = 1,
+  ): void {
     if (record.timer) {
       clearTimeout(record.timer);
       record.timer = undefined;
     }
-    if (this.isClosed()) return;
+    if (this.isClosed() || (stage === 2 && !this.onStallRecycle)) return;
     const { stallTimeoutMs } = this.getStallConfig();
     if (!Number.isFinite(stallTimeoutMs) || stallTimeoutMs <= 0) return;
 
@@ -831,34 +834,9 @@ export class RunnerSessionTracker {
     );
 
     const timer = setTimeout(() => {
-      void this.handleChildStall(record.requestId);
-    }, effectiveTimeoutMs);
-    timer.unref();
-    record.timer = timer;
-  }
-
-  private scheduleStage2StallTimer(record: ChildWatchdogEntry): void {
-    if (record.timer) {
-      clearTimeout(record.timer);
-      record.timer = undefined;
-    }
-    if (this.isClosed() || !this.onStallRecycle) return;
-    const { stallTimeoutMs } = this.getStallConfig();
-    if (!Number.isFinite(stallTimeoutMs) || stallTimeoutMs <= 0) return;
-
-    const multiplier =
-      record.toolName?.toLowerCase() === "bash"
-        ? BASH_STALL_GRACE_MULTIPLIER
-        : 1;
-    // Stage 2 triggers at 2 * stallTimeoutMs (another full window after Stage 1)
-    // when zero progress occurs after the Stage 1 warning / soft nudge.
-    const effectiveTimeoutMs = Math.min(
-      stallTimeoutMs * multiplier,
-      MAX_SET_TIMEOUT_MS,
-    );
-
-    const timer = setTimeout(() => {
-      void this.handleChildStallStage2(record.requestId);
+      void (stage === 1
+        ? this.handleChildStall(record.requestId)
+        : this.handleChildStallStage2(record.requestId));
     }, effectiveTimeoutMs);
     timer.unref();
     record.timer = timer;
@@ -964,6 +942,37 @@ export class RunnerSessionTracker {
     };
   }
 
+  private async probeDetachedWorkerActivity(
+    requestId: string,
+    runnerRunId: string,
+    isStillEligible: (record: ChildWatchdogEntry) => boolean,
+  ): Promise<boolean> {
+    try {
+      const snap = await this.runner.status(runnerRunId);
+      if (this.isClosed()) return true;
+      const liveRecord = this.watchdogsByRequest.get(requestId);
+      if (!liveRecord || !isStillEligible(liveRecord)) return true;
+      if (isTerminalRunnerState(snap.state)) {
+        this.synthesizeTerminalEventFromStatus(liveRecord, snap);
+        return true;
+      }
+      if (
+        (snap.state === "running" || snap.state === "queued") &&
+        snap.lastActivityAt &&
+        this.refreshWatchdogActivityFromStatus(
+          liveRecord.requestId,
+          liveRecord.runnerRunId ?? runnerRunId,
+          snap.lastActivityAt,
+        )
+      ) {
+        return true;
+      }
+    } catch {
+      // Fall through to stall handling if status probe fails.
+    }
+    return false;
+  }
+
   private async handleChildStall(requestId: string): Promise<void> {
     if (this.isClosed()) return;
     const record = this.watchdogsByRequest.get(requestId);
@@ -972,29 +981,12 @@ export class RunnerSessionTracker {
     const { isRpcDetached } = this.getStallConfig();
 
     if (record.role === "troop-worker" && record.runnerRunId && isRpcDetached) {
-      try {
-        const snap = await this.runner.status(record.runnerRunId);
-        if (this.isClosed()) return;
-        const liveRecord = this.watchdogsByRequest.get(requestId);
-        if (!liveRecord || liveRecord.stallStage >= 1) return;
-        if (isTerminalRunnerState(snap.state)) {
-          this.synthesizeTerminalEventFromStatus(liveRecord, snap);
-          return;
-        }
-        if (
-          (snap.state === "running" || snap.state === "queued") &&
-          snap.lastActivityAt &&
-          this.refreshWatchdogActivityFromStatus(
-            liveRecord.requestId,
-            liveRecord.runnerRunId ?? record.runnerRunId,
-            snap.lastActivityAt,
-          )
-        ) {
-          return;
-        }
-      } catch {
-        // Fall through to stall alert if status probe fails.
-      }
+      const handled = await this.probeDetachedWorkerActivity(
+        requestId,
+        record.runnerRunId,
+        (r) => r.stallStage < 1,
+      );
+      if (handled) return;
     }
 
     const currentRecord = this.watchdogsByRequest.get(requestId);
@@ -1016,7 +1008,7 @@ export class RunnerSessionTracker {
       currentRecord.role === "troop-worker" &&
       this.watchdogsByRequest.get(requestId)?.stallStage === 1
     ) {
-      this.scheduleStage2StallTimer(currentRecord);
+      this.scheduleStallTimer(currentRecord, 2);
     }
   }
 
@@ -1030,29 +1022,12 @@ export class RunnerSessionTracker {
     const { isRpcDetached } = this.getStallConfig();
 
     if (record.runnerRunId && isRpcDetached) {
-      try {
-        const snap = await this.runner.status(record.runnerRunId);
-        if (this.isClosed()) return;
-        const liveRecord = this.watchdogsByRequest.get(requestId);
-        if (!liveRecord || liveRecord.stallStage !== 1) return;
-        if (isTerminalRunnerState(snap.state)) {
-          this.synthesizeTerminalEventFromStatus(liveRecord, snap);
-          return;
-        }
-        if (
-          (snap.state === "running" || snap.state === "queued") &&
-          snap.lastActivityAt &&
-          this.refreshWatchdogActivityFromStatus(
-            liveRecord.requestId,
-            liveRecord.runnerRunId ?? record.runnerRunId,
-            snap.lastActivityAt,
-          )
-        ) {
-          return;
-        }
-      } catch {
-        // Proceed with Stage 2 recycle if status probe fails.
-      }
+      const handled = await this.probeDetachedWorkerActivity(
+        requestId,
+        record.runnerRunId,
+        (r) => r.stallStage === 1,
+      );
+      if (handled) return;
     }
 
     const currentRecord = this.watchdogsByRequest.get(requestId);

@@ -40,7 +40,6 @@ export interface AdmitProposalOptions extends PathMatchOptions {
   blocks?: readonly string[];
   ownedPaths?: readonly string[];
   requireAllBlocksSpliceable: boolean;
-  convertIntegratedBlocks?: boolean;
 }
 
 export interface AutoAdmittedProposal {
@@ -357,41 +356,11 @@ export function admitProposalInTransaction(
     );
   }
 
-  let effectiveStage1 = stage1;
-  if (
-    opts.convertIntegratedBlocks &&
-    effectiveStage1.nonSpliceableBlocks.length > 0 &&
-    effectiveStage1.nonSpliceableBlocks.every((b) => b.status === "integrated")
-  ) {
-    const integratedIds = effectiveStage1.nonSpliceableBlocks.map(
-      (b) => b.taskId,
-    );
-    effectiveStage1 = validateProposalStage1(proposal, existingTasks, {
-      protectedPaths: opts.protectedPaths,
-      maxProposalDepth: opts.maxProposalDepth,
-      maxProposedTasksPerRun: opts.maxProposedTasksPerRun,
-      approvedCount: store.countApprovedProposals(),
-      proposerDepth,
-      overrideDependsOn: dedupeStrings([
-        ...effectiveStage1.dependsOn,
-        ...integratedIds,
-      ]),
-      overrideBlocks: effectiveStage1.spliceableBlocks,
-      overrideOwnedPaths: effectiveStage1.ownedPaths,
-      caseInsensitive: opts.caseInsensitive,
-    });
-    if (!effectiveStage1.valid) {
-      throw new Error(
-        `Cannot admit proposal "${proposal.id}": ${effectiveStage1.errors.join("; ")}`,
-      );
-    }
-  }
-
   if (
     opts.requireAllBlocksSpliceable &&
-    effectiveStage1.nonSpliceableBlocks.length > 0
+    stage1.nonSpliceableBlocks.length > 0
   ) {
-    const details = effectiveStage1.nonSpliceableBlocks
+    const details = stage1.nonSpliceableBlocks
       .map(
         (b) =>
           `${b.taskId} (${b.status}${b.leaseHeld ? ", leased" : ""})`,
@@ -408,7 +377,7 @@ export function admitProposalInTransaction(
     proposal,
     existingTasks,
     proposerDepth,
-    effectiveStage1,
+    stage1,
   );
 }
 

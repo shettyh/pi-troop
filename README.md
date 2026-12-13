@@ -45,7 +45,7 @@ Want an explicit prompt shortcut? `/troop "<goal>"` (or `/troop --plan "<goal>"`
 3. **Deterministic execution & adaptive adversarial review** — `TroopController` owns SQLite WAL state, Git worktree isolation, serialized merging, `ownedPaths`/`protectedPaths` enforcement, and fresh-context `troop-verifier` review. Under `balanced` (default), `verifierPolicy: "adaptive"` runs targeted per-task reviews with specialized lenses (`security`, `contracts`, `test_gaps`, `concurrency`, `correctness`) plus a holistic `finalAdversarialReview` across the integrated diff. Total spawns (`maxTotalSpawns`) are **unlimited by default**; economic safety relies on `maxBudgetUsd`, per-task retry limits, and the stagnation breaker.
 4. **Safe landing & crash-safe recovery** — Verified integration commits auto-land via `apply("auto")` (`ff` → `merge` → `troop/result-<runId>`), `/reload` recovers active runs automatically, and `/troop undo` rolls back the last landed wave safely when preconditions hold.
 
-For architecture and UX design details, see [RFC-0001](https://github.com/shettyh/pi-troop/blob/main/rfcs/0001-swarm-architecture.md), [RFC-0002](https://github.com/shettyh/pi-troop/blob/main/rfcs/0002-persistent-troop-session.md), [RFC-0003](https://github.com/shettyh/pi-troop/blob/main/rfcs/0003-ux-simplification-and-autonomy.md), and [RFC-0004](https://github.com/shettyh/pi-troop/blob/main/rfcs/0004-main-window-orchestrator.md).
+For architecture and UX design details, see [RFC-0004: Main-Window Orchestrator](https://github.com/shettyh/pi-troop/blob/main/rfcs/0004-main-window-orchestrator.md).
 
 ## Orchestrator Tools & Slash Commands
 

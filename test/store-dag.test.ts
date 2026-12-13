@@ -99,7 +99,7 @@ describe("TroopStore SQLite WAL persistence & transactions", () => {
       assert.equal(created.id, "run-1");
       assert.equal(created.integrationBranch, "troop/run-1/integration");
       assert.equal(created.expectedIntegrationSha, "abc123");
-      assert.equal(created.status, "scouting");
+      assert.equal(created.status, "running");
       assert.equal(created.config.maxConcurrency, 3);
       assert.equal(created.config.maxQueuedForMerge, 3);
 

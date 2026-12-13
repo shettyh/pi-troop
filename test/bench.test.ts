@@ -25,7 +25,7 @@ import {
 } from "../bench/index.ts";
 import { VALID_ID_REGEX } from "../src/config.ts";
 import { isPathOwned } from "../src/paths.ts";
-import { validateScoutDraft } from "../src/prompts/validators.ts";
+import { validateScoutDraft } from "../bench/scout-eval.ts";
 
 const execFileAsync = promisify(execFile);
 

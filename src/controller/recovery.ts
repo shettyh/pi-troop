@@ -3,7 +3,6 @@ import { isRunTerminal } from "../store.ts";
 import { formatWorkerSpawnLabel } from "../task-lookup.ts";
 import type { PauseReason } from "../types.ts";
 import { integrationRef } from "../worktree.ts";
-import { loadPersistedDraft } from "./contract-lifecycle.ts";
 import { commitIntegratedTask } from "./merge-pipeline.ts";
 import {
   nextAttemptNumber,
@@ -24,9 +23,6 @@ import {
  */
 export async function reconcileRunOnOpen(host: ControllerHost): Promise<void> {
   await host.worktree.ensureGitExclude();
-  await host.worktree.removeScoutWorktree(host.runId);
-
-  host.setCurrentDraft(loadPersistedDraft(host));
   host.loadPersistedDiagnostic();
 
   const run = host.requireRun();
@@ -279,24 +275,6 @@ export async function reconcileRunOnOpen(host: ControllerHost): Promise<void> {
         details: `Auto-resumed ${postRun.status} run after clean cold-start recovery`,
       });
       shouldKickAutoResume = true;
-    }
-  } else if (postRun.status === "scouting") {
-    if (host.getCurrentDraft()) {
-      host.store.updateRun({ status: "contract_review" });
-      host.appendAudit({
-        type: "run_status_changed",
-        from: "scouting",
-        to: "contract_review",
-        reason: "Reverted interrupted scouting to prior draft",
-      });
-    } else {
-      host.store.updateRun({ status: "aborted" });
-      host.appendAudit({
-        type: "run_status_changed",
-        from: "scouting",
-        to: "aborted",
-        reason: "Interrupted scouting with no prior draft",
-      });
     }
   }
 

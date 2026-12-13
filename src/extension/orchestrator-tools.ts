@@ -46,13 +46,12 @@ import {
 import { resolveRunEffectiveOverridesWithTrust } from "./configure-ui.ts";
 import { executeTroopScout } from "./scout-tool.ts";
 import { TROOP_WAKEUP_MESSAGE_TYPE } from "./scrollback.ts";
-import {
-  formatError,
-  type ApplyIntegrationResultLike,
-  type TroopCompletionSummaryLike,
-  type TroopControllerLike,
-  type TroopLandingState,
-  type UndoIntegrationResultLike,
+import type {
+  ApplyIntegrationResultLike,
+  TroopCompletionSummaryLike,
+  TroopControllerLike,
+  TroopLandingState,
+  UndoIntegrationResultLike,
 } from "./types.ts";
 
 export interface TroopOrchestratorHost {
@@ -112,21 +111,7 @@ export interface TroopOrchestratorHost {
   emitUndoMilestone(runId: string, res: UndoIntegrationResultLike): void;
 }
 
-const ACTIVE_RUN_STATUSES = new Set([
-  "scouting",
-  "contract_review",
-  "running",
-  "verifying_final",
-  "paused",
-]);
-
-export const TROOP_ORCHESTRATOR_TOOLS = [
-  "troop_scout",
-  "troop_dispatch",
-  "troop_update",
-  "troop_inspect",
-  "troop_control",
-] as const;
+const ACTIVE_RUN_STATUSES = new Set(["running", "verifying_final", "paused"]);
 
 const UNAPPLIED_LANDING_STATUSES = new Set([
   "fallback_branch",
@@ -259,6 +244,9 @@ export function buildTroopOrchestratorContext(
         `Partial work preserved on \`${run.integrationBranch}\`${diag}. Inspect via troop_inspect or start a new wave via troop_dispatch.`,
       );
     }
+    lines.push(
+      "Direct tools (edit, bash, git) remain unlocked — handle follow-up edits, Git commands (status/stash/merge/push), or another wave directly.",
+    );
     return lines.join("\n");
   }
 
@@ -635,7 +623,25 @@ const TaskRiskSchema = Type.Union([
   Type.Literal("high"),
 ]);
 
-const DispatchTaskSchema = Type.Object({
+function buildSettledDetails(
+  settled: Awaited<ReturnType<typeof awaitSettledAndFormat>>,
+): Record<string, unknown> {
+  return {
+    runId: settled.snapshot.run.id,
+    detached: settled.detached,
+    status: settled.snapshot.run.status,
+    ...(settled.snapshot.run.pauseReason
+      ? { pauseReason: settled.snapshot.run.pauseReason }
+      : {}),
+    ...(settled.landing ? { landing: settled.landing } : {}),
+    ...(settled.summary ? { summary: settled.summary } : {}),
+    ...(settled.snapshot.triageContext
+      ? { triageContext: settled.snapshot.triageContext }
+      : {}),
+  };
+}
+
+const DISPATCH_TASK_SCHEMA_PROPS = {
   id: Type.String({
     minLength: 1,
     description:
@@ -673,7 +679,9 @@ const DispatchTaskSchema = Type.Object({
         "Allowed ONLY on intermediate breaking-refactor tasks that have at least one downstream dependent.",
     }),
   ),
-});
+};
+
+const DispatchTaskSchema = Type.Object(DISPATCH_TASK_SCHEMA_PROPS);
 
 export function registerTroopOrchestratorHooksAndTools(
   pi: ExtensionAPI,
@@ -1085,17 +1093,7 @@ export function registerTroopOrchestratorHooksAndTools(
       });
       return textResult(settled.text, {
         ok: true,
-        detached: settled.detached,
-        runId: settled.snapshot.run.id,
-        status: settled.snapshot.run.status,
-        ...(settled.snapshot.run.pauseReason
-          ? { pauseReason: settled.snapshot.run.pauseReason }
-          : {}),
-        ...(settled.landing ? { landing: settled.landing } : {}),
-        ...(settled.summary ? { summary: settled.summary } : {}),
-        ...(settled.snapshot.triageContext
-          ? { triageContext: settled.snapshot.triageContext }
-          : {}),
+        ...buildSettledDetails(settled),
         integrationBranch: settled.snapshot.run.integrationBranch,
         taskCount: settled.snapshot.tasks.length,
         phases,
@@ -1139,26 +1137,13 @@ export function registerTroopOrchestratorHooksAndTools(
       addTasks: Type.Optional(
         Type.Array(
           Type.Object({
-            id: Type.String({ minLength: 1 }),
-            title: Type.String({ minLength: 1 }),
-            phase: Type.Optional(Type.String()),
-            description: Type.String({ minLength: 1 }),
-            ownedPaths: Type.Array(Type.String({ minLength: 1 }), {
-              minItems: 1,
-            }),
-            dependsOn: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+            ...DISPATCH_TASK_SCHEMA_PROPS,
             beforeTaskIds: Type.Optional(
               Type.Array(Type.String({ minLength: 1 }), {
                 description:
                   "Existing pending/queued/blocked tasks that should depend on this new task.",
               }),
             ),
-            acceptanceCriteria: Type.Array(Type.String({ minLength: 1 }), {
-              minItems: 1,
-            }),
-            complexity: Type.Optional(TaskComplexitySchema),
-            risk: Type.Optional(TaskRiskSchema),
-            skipPerMergeVerify: Type.Optional(Type.Boolean()),
           }),
         ),
       ),
@@ -1412,17 +1397,7 @@ export function registerTroopOrchestratorHooksAndTools(
             : `Updated wave ${afterSnap.run.id}.\n\n`;
           return textResult(`${prefix}${settled.text}`, {
             ...res,
-            runId: settled.snapshot.run.id,
-            detached: settled.detached,
-            status: settled.snapshot.run.status,
-            ...(settled.snapshot.run.pauseReason
-              ? { pauseReason: settled.snapshot.run.pauseReason }
-              : {}),
-            ...(settled.landing ? { landing: settled.landing } : {}),
-            ...(settled.summary ? { summary: settled.summary } : {}),
-            ...(settled.snapshot.triageContext
-              ? { triageContext: settled.snapshot.triageContext }
-              : {}),
+            ...buildSettledDetails(settled),
           });
         }
 
@@ -1774,17 +1749,7 @@ export function registerTroopOrchestratorHooksAndTools(
                 {
                   ok: true,
                   action: "resume",
-                  runId: settled.snapshot.run.id,
-                  detached: settled.detached,
-                  status: settled.snapshot.run.status,
-                  ...(settled.snapshot.run.pauseReason
-                    ? { pauseReason: settled.snapshot.run.pauseReason }
-                    : {}),
-                  ...(settled.landing ? { landing: settled.landing } : {}),
-                  ...(settled.summary ? { summary: settled.summary } : {}),
-                  ...(settled.snapshot.triageContext
-                    ? { triageContext: settled.snapshot.triageContext }
-                    : {}),
+                  ...buildSettledDetails(settled),
                   ...(resumeOpts.maxBudgetUsd !== undefined
                     ? { maxBudgetUsd: resumeOpts.maxBudgetUsd }
                     : {}),
@@ -1974,8 +1939,4 @@ export function registerTroopOrchestratorHooksAndTools(
       }
     },
   });
-}
-
-export function formatTroopToolError(err: unknown): string {
-  return formatError(err);
 }

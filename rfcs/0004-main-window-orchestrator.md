@@ -31,7 +31,7 @@ Table of Contents:
 
 <!-- TOC end -->
 
-Status: Accepted (Design Reviewed & Fine-Tuned)
+Status: Implemented (v0.12.0)
 
 Authors:
 

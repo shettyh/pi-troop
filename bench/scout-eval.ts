@@ -10,11 +10,14 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { VALID_ID_REGEX } from "../src/config.ts";
+import { DEFAULT_PROTECTED_PATHS, VALID_ID_REGEX } from "../src/config.ts";
+import { validateDag } from "../src/dag.ts";
 import { buildCleanGitEnv, isPlainObject } from "../src/io.ts";
-import { isPathOwned, ownedPathSetsOverlap } from "../src/paths.ts";
-import { validateScoutDraft } from "../src/prompts/validators.ts";
-import type { ScoutDraft, ScoutTaskDraft } from "../src/types.ts";
+import {
+  isPathOwned,
+  ownedPathSetsOverlap,
+  validateOwnedPaths,
+} from "../src/paths.ts";
 import type { PersistedTroopConfig } from "../src/user-config.ts";
 import {
   discoverPiSubagentsExtensionPath,
@@ -24,11 +27,13 @@ import {
 import { SCOUT_EVAL_CASES } from "./scout-cases.ts";
 import type {
   ScenarioCategory,
+  ScoutDraft,
   ScoutDraftScore,
   ScoutEvalCase,
   ScoutEvalCaseResult,
   ScoutEvalReport,
   ScoutEvalSummary,
+  ScoutTaskDraft,
 } from "./types.ts";
 
 const execFileAsync = promisify(execFile);
@@ -301,6 +306,93 @@ function isOverlyBroadPattern(
     }
   }
   return false;
+}
+
+/**
+ * Validates a benchmark/eval ScoutDraft structure, task ownedPaths, and DAG acyclicity.
+ */
+export function validateScoutDraft(
+  raw: unknown,
+  protectedPaths: readonly string[] = DEFAULT_PROTECTED_PATHS,
+): { ok: true; value: ScoutDraft } | { ok: false; errors: string[] } {
+  if (!isPlainObject(raw)) {
+    return { ok: false, errors: ["ScoutDraft must be a JSON object"] };
+  }
+  const errors: string[] = [];
+  const contractsMarkdown =
+    typeof raw.contractsMarkdown === "string" ? raw.contractsMarkdown.trim() : "";
+  const recommended =
+    isPlainObject(raw.swarmRecommendation) &&
+    typeof raw.swarmRecommendation.recommended === "boolean"
+      ? raw.swarmRecommendation.recommended
+      : true;
+  if (!contractsMarkdown && recommended) {
+    errors.push("contractsMarkdown must be a non-empty string");
+  }
+  const rawTasks = Array.isArray(raw.tasks) ? raw.tasks : null;
+  if (!rawTasks || (recommended && rawTasks.length === 0)) {
+    errors.push("tasks must be a non-empty array");
+  }
+  const tasks: ScoutTaskDraft[] = [];
+  const seenIds = new Set<string>();
+  if (rawTasks) {
+    for (let i = 0; i < rawTasks.length; i++) {
+      const t = rawTasks[i];
+      if (!isPlainObject(t)) {
+        errors.push(`tasks[${i}] must be an object`);
+        continue;
+      }
+      const id = typeof t.id === "string" ? t.id.trim() : "";
+      if (!id || !VALID_ID_REGEX.test(id)) {
+        errors.push(`tasks[${i}].id must match ${VALID_ID_REGEX.source}`);
+      } else if (seenIds.has(id)) {
+        errors.push(`Duplicate task id "${id}"`);
+      } else {
+        seenIds.add(id);
+      }
+      if (typeof t.title !== "string" || !t.title.trim()) {
+        errors.push(`tasks[${i}].title must be non-empty`);
+      }
+      if (typeof t.description !== "string" || !t.description.trim()) {
+        errors.push(`tasks[${i}].description must be non-empty`);
+      }
+      const ownedPaths = Array.isArray(t.ownedPaths)
+        ? t.ownedPaths.filter((p): p is string => typeof p === "string")
+        : [];
+      const ownedRes = validateOwnedPaths(ownedPaths, protectedPaths);
+      if (!ownedRes.valid) {
+        for (const err of ownedRes.errors) {
+          errors.push(`tasks[${i}] (${id || "?"}): ${err}`);
+        }
+      }
+      const acceptanceCriteria = Array.isArray(t.acceptanceCriteria)
+        ? t.acceptanceCriteria.filter((c): c is string => typeof c === "string")
+        : [];
+      if (acceptanceCriteria.length === 0) {
+        errors.push(`tasks[${i}].acceptanceCriteria must be non-empty`);
+      }
+      if (!Array.isArray(t.dependsOn)) {
+        errors.push(`tasks[${i}].dependsOn must be an array`);
+      }
+      tasks.push(t as unknown as ScoutTaskDraft);
+    }
+  }
+  if (tasks.length > 0 && errors.length === 0) {
+    const dagRes = validateDag(
+      tasks.map((t) => ({
+        id: t.id,
+        dependsOn: t.dependsOn,
+        ownedPaths: t.ownedPaths,
+      })),
+    );
+    if (!dagRes.valid) {
+      errors.push(...dagRes.errors);
+    }
+  }
+  if (errors.length > 0) {
+    return { ok: false, errors };
+  }
+  return { ok: true, value: raw as unknown as ScoutDraft };
 }
 
 /**

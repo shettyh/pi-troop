@@ -169,7 +169,6 @@ export function extractAdaptiveReviewMetrics(
   run: SwarmRun,
   tasks: readonly TaskNode[],
   events: readonly TroopEvent[],
-  opts?: { scoutRecommended?: boolean },
 ): AdaptiveReviewMetrics {
   let verifiersRun = 0;
   let verifiersSkipped = 0;
@@ -191,16 +190,7 @@ export function extractAdaptiveReviewMetrics(
     }
   }
 
-  // Detect headless single-agent fast-path:
-  // - scout recommended single-agent (`recommended: false`) and run executed <= 1 task
-  // - or aborted with 0 tasks, or consolidated single-worker task marker.
-  const singleAgentFastPath =
-    (opts?.scoutRecommended === false && tasks.length <= 1) ||
-    (run.status === "aborted" && tasks.length === 0) ||
-    (tasks.length === 1 &&
-      tasks[0]!.description.startsWith(
-        "Consolidated single-worker execution for goal:",
-      ));
+  const singleAgentFastPath = run.status === "aborted" && tasks.length === 0;
 
   return {
     ...(run.config.profile ? { profile: run.config.profile } : {}),

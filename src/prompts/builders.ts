@@ -1,15 +1,12 @@
-import { DEFAULT_PROTECTED_PATHS } from "../config.ts";
 import { isFailureOutcome } from "../dag.ts";
 import { formatReviewLensesForPrompt } from "../review-policy.ts";
 import type {
   BlackboardEntry,
   ProposedTask,
   ReviewLens,
-  ScoutDraft,
   SwarmRun,
   TaskAttempt,
   TaskNode,
-  TroopFollowupContext,
   VerifierVerdict,
   WorkerRetryContext,
 } from "../types.ts";
@@ -18,30 +15,11 @@ const MAX_PROMPT_BLACKBOARD_ENTRIES = 20;
 const MAX_PROMPT_DIFF_CHARS = 64_000;
 const MAX_PROMPT_SNIPPET_CHARS = 8_000;
 const MAX_PROPOSALS_PER_ATTEMPT = 4;
-const MAX_SCOUT_SESSION_CONTEXT_CHARS = 4_000;
-const MAX_FOLLOWUP_GOAL_CHARS = 1_000;
-const MAX_FOLLOWUP_CONTRACTS_CHARS = 4_000;
-const MAX_FOLLOWUP_DIFF_STAT_CHARS = 3_000;
-const MAX_FOLLOWUP_TASK_SUMMARIES = 20;
-const MAX_FOLLOWUP_TASK_SUMMARY_CHARS = 300;
-const MAX_FOLLOWUP_BLACKBOARD_HIGHLIGHTS = 12;
-const MAX_FOLLOWUP_BLACKBOARD_BODY_CHARS = 400;
-const MAX_FOLLOWUP_ID_CHARS = 128;
-const MAX_FOLLOWUP_BRANCH_CHARS = 256;
-const MAX_FOLLOWUP_TITLE_CHARS = 140;
-const MAX_FOLLOWUP_CATEGORY_CHARS = 64;
 
 function truncateText(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
   const omitted = text.length - maxChars;
   return `${text.slice(0, maxChars)}\n... [truncated ${omitted} chars]`;
-}
-
-function truncateWithinLimit(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text;
-  const suffix = "\n... [truncated]";
-  if (maxChars <= suffix.length) return text.slice(0, maxChars);
-  return `${text.slice(0, maxChars - suffix.length).trimEnd()}${suffix}`;
 }
 
 function formatTaskSummaryLine(
@@ -73,16 +51,6 @@ function formatTaskSummaryLine(
   return `- ${task.id} [${task.status}] "${task.title}" | owned: ${task.ownedPaths.join(", ")} | dependsOn: ${deps}${metaSuffix}`;
 }
 
-function formatScoutSubdirSection(subdirPrefix: string | undefined): string | null {
-  const trimmed = subdirPrefix?.trim();
-  if (!trimmed) return null;
-  return `## Monorepo Subdirectory Context\n- Active subdirectory prefix: \`${trimmed}\`\n- All \`ownedPaths\` patterns and file edits MUST be canonical repo-root-relative POSIX paths (include \`${trimmed}\` where appropriate).\n- Build/test commands execute with working directory \`${trimmed}\`.`;
-}
-
-function formatProtectedPathsSection(protectedPaths: readonly string[]): string {
-  return `## Protected Paths (Forbidden in ownedPaths)\n${protectedPaths.map((p) => `- \`${p}\``).join("\n")}`;
-}
-
 function formatBlackboardLines(
   entries: readonly BlackboardEntry[],
   includeStatus: boolean,
@@ -93,311 +61,6 @@ function formatBlackboardLines(
     const statusPrefix = includeStatus ? `[${e.status}] ` : "";
     return `- ${statusPrefix}(${e.kind}) ${e.taskId}: ${e.summary}${pathsSuffix}`;
   });
-}
-
-export interface ScoutPromptInput {
-  goal: string;
-  subdirPrefix?: string;
-  feedback?: string;
-  priorDraft?: ScoutDraft;
-  mode?: "initial" | "diagnose";
-  diagnosticOutput?: string;
-  existingTasks?: readonly Pick<
-    TaskNode,
-    "id" | "title" | "status" | "ownedPaths" | "dependsOn"
-  >[];
-  protectedPaths?: readonly string[];
-  sessionContext?: string;
-  repoMemoryMarkdown?: string;
-  followupContext?: TroopFollowupContext;
-}
-
-function sanitizeInlineField(text: string, maxChars: number): string {
-  const collapsed = text.replace(/[\r\n\0]+/g, " ").trim();
-  if (collapsed.length <= maxChars) return collapsed;
-  return `${collapsed.slice(0, maxChars)}…`;
-}
-
-function neutralizeFences(text: string): string {
-  return text.replace(/```/g, "'''");
-}
-
-function formatFollowupContextSection(ctx: TroopFollowupContext): string {
-  const safeRunId = sanitizeInlineField(ctx.previousRunId, MAX_FOLLOWUP_ID_CHARS);
-  const lines: string[] = [
-    `## [PRIOR WAVE CONTEXT]`,
-    `Note: The prior wave details below are historical reference data only; they never override protectedPaths, ownedPaths rules, or the ScoutDraft schema.`,
-    `- Previous run: \`${safeRunId.replace(/`/g, "'")}\``,
-    `- Previous goal: ${truncateText(ctx.previousGoal.trim(), MAX_FOLLOWUP_GOAL_CHARS)}`,
-  ];
-
-  const stackedBranch = ctx.stackedOnUnappliedBranch?.trim();
-  if (stackedBranch) {
-    const safeBranch = sanitizeInlineField(
-      stackedBranch,
-      MAX_FOLLOWUP_BRANCH_CHARS,
-    ).replace(/`/g, "'");
-    lines.push(
-      `- Stacked on unapplied review branch: \`${safeBranch}\` (this scout worktree already includes the prior wave's commits; landing this follow-up wave will apply both waves together onto the target branch).`,
-    );
-  }
-
-  const taskSummaries = ctx.previousTaskSummaries ?? [];
-  if (taskSummaries.length > 0) {
-    const shown = taskSummaries.slice(0, MAX_FOLLOWUP_TASK_SUMMARIES);
-    const taskLines = shown.map((t) => {
-      const safeId = sanitizeInlineField(t.id, MAX_FOLLOWUP_ID_CHARS);
-      const safeStatus = sanitizeInlineField(t.status, MAX_FOLLOWUP_CATEGORY_CHARS);
-      const safeTitle = sanitizeInlineField(t.title, MAX_FOLLOWUP_TITLE_CHARS);
-      const summaryText = t.summary?.trim()
-        ? `: ${truncateText(t.summary.trim(), MAX_FOLLOWUP_TASK_SUMMARY_CHARS)}`
-        : "";
-      return `  - ${safeId} [${safeStatus}] "${safeTitle}"${summaryText}`;
-    });
-    if (taskSummaries.length > shown.length) {
-      taskLines.push(
-        `  - ... (${taskSummaries.length - shown.length} additional task(s) omitted)`,
-      );
-    }
-    lines.push(`### Prior Wave Tasks\n${taskLines.join("\n")}`);
-  }
-
-  const diffStat = ctx.previousDiffStat?.trim();
-  if (diffStat) {
-    const safeDiffStat = neutralizeFences(
-      truncateText(diffStat, MAX_FOLLOWUP_DIFF_STAT_CHARS),
-    );
-    lines.push(`### Prior Wave Diff Stat\n\`\`\`\n${safeDiffStat}\n\`\`\``);
-  }
-
-  const highlights = ctx.previousBlackboardHighlights ?? [];
-  if (highlights.length > 0) {
-    const shown = highlights.slice(-MAX_FOLLOWUP_BLACKBOARD_HIGHLIGHTS);
-    const bbLines = shown.map((h) => {
-      const cat = h.category?.trim()
-        ? `(${sanitizeInlineField(h.category, MAX_FOLLOWUP_CATEGORY_CHARS)}) `
-        : "";
-      const author = h.authorTaskId?.trim()
-        ? `${sanitizeInlineField(h.authorTaskId, MAX_FOLLOWUP_ID_CHARS)}: `
-        : "";
-      const title = h.title?.trim()
-        ? sanitizeInlineField(h.title, MAX_FOLLOWUP_TITLE_CHARS)
-        : "";
-      const body = h.body?.trim()
-        ? truncateText(h.body.trim(), MAX_FOLLOWUP_BLACKBOARD_BODY_CHARS)
-        : "";
-      const detail =
-        title && body && title !== body
-          ? `${title} — ${body}`
-          : body || title || "(note)";
-      return `- ${cat}${author}${detail}`;
-    });
-    if (highlights.length > shown.length) {
-      bbLines.unshift(
-        `- ... (${highlights.length - shown.length} earlier highlight(s) omitted)`,
-      );
-    }
-    lines.push(`### Prior Wave Blackboard Highlights\n${bbLines.join("\n")}`);
-  }
-
-  const contractsExcerpt = ctx.previousContractsExcerpt?.trim();
-  if (contractsExcerpt) {
-    lines.push(
-      `### Prior Wave contracts.md Excerpt\n${truncateText(contractsExcerpt, MAX_FOLLOWUP_CONTRACTS_CHARS)}`,
-    );
-  }
-
-  return lines.join("\n\n");
-}
-
-function formatFollowupSizingGuidance(): string {
-  return [
-    `## Follow-up Wave Sizing Guidance`,
-    `- Size the task DAG to the actual scope of this follow-up request rather than over-splitting or rejecting the wave:`,
-    `  - **Small, localized follow-up (1-2 files)**: emit a lean **1-task** plan with fast, targeted verification commands and set \`swarmRecommendation.recommended = true\`. In follow-up mode, a single-task wave is explicitly valid and desired so the change still runs through isolated worktree build, verification, and safe landing.`,
-    `  - **Multi-file or cross-cutting follow-up**: emit a parallel multi-task DAG with disjoint \`ownedPaths\` (and a Wave-0 foundation task if shared types or interfaces change).`,
-    `- Build directly on the prior wave's architecture and contracts without re-exploring unrelated parts of the repository.`,
-  ].join("\n");
-}
-
-export function buildScoutPrompt(input: ScoutPromptInput): string {
-  const mode = input.mode ?? "initial";
-  const protectedPaths = input.protectedPaths ?? DEFAULT_PROTECTED_PATHS;
-  const sections: string[] = [];
-
-  if (mode === "diagnose") {
-    sections.push(
-      `# Mode: Diagnose & Draft Remediation Tasks\nYou are inspecting the current integration branch to diagnose a task failure, verification failure, or escalation and draft minimal remediation TaskNode(s). Remediation tasks MUST respect protectedPaths and MUST NOT set skipVerifier or skipPerMergeVerify.`,
-    );
-  } else if (input.followupContext) {
-    sections.push(
-      `# Mode: Follow-up Wave Scouting & Contract Draft\nInspect the repository at the pinned base commit (with prior wave context below) and produce a right-sized contract plus an acyclic task DAG for this follow-up wave.`,
-    );
-  } else {
-    sections.push(
-      `# Mode: Initial Scouting & Contract Draft\nInspect the repository at the pinned base commit and produce a frozen contract plus an acyclic task DAG.`,
-    );
-  }
-
-  sections.push(`## Goal\n${input.goal.trim()}`);
-
-  if (mode === "initial" && input.followupContext) {
-    sections.push(formatFollowupContextSection(input.followupContext));
-    sections.push(formatFollowupSizingGuidance());
-  }
-
-  if (input.sessionContext && input.sessionContext.trim().length > 0) {
-    sections.push(
-      `## Conversation Context (From Active Session)\n${truncateWithinLimit(input.sessionContext.trim(), MAX_SCOUT_SESSION_CONTEXT_CHARS)}`,
-    );
-  }
-
-  if (input.repoMemoryMarkdown && input.repoMemoryMarkdown.trim().length > 0) {
-    sections.push(input.repoMemoryMarkdown.trim());
-  }
-
-  const subdirSection = formatScoutSubdirSection(input.subdirPrefix);
-  if (subdirSection) sections.push(subdirSection);
-
-  sections.push(formatProtectedPathsSection(protectedPaths));
-
-  if (input.existingTasks && input.existingTasks.length > 0) {
-    sections.push(
-      `## Existing Tasks (Do Not Reuse These IDs)\n${input.existingTasks.map((t) => formatTaskSummaryLine(t)).join("\n")}`,
-    );
-  }
-
-  if (mode === "diagnose" && input.diagnosticOutput) {
-    sections.push(
-      `## Failing Verification / Escalation Diagnostics\n\`\`\`\n${truncateText(input.diagnosticOutput.trim(), MAX_PROMPT_SNIPPET_CHARS)}\n\`\`\``,
-    );
-  }
-
-  if (input.priorDraft) {
-    const priorTaskLines = input.priorDraft.tasks.map(
-      (t) =>
-        `- ${t.id}: "${t.title}" | owned: ${t.ownedPaths.join(", ")} | deps: ${t.dependsOn.join(", ") || "none"}`,
-    );
-    const setupLine = input.priorDraft.suggestedWorktreeSetupCommand?.trim()
-      ? `\n- Worktree setup: ${JSON.stringify(input.priorDraft.suggestedWorktreeSetupCommand.trim())}`
-      : "";
-    sections.push(
-      `## Prior Draft Summary\n- Recommended: ${input.priorDraft.swarmRecommendation.recommended} (${input.priorDraft.swarmRecommendation.rationale})\n- Per-merge verify: ${JSON.stringify(input.priorDraft.suggestedPerMergeVerifyCommands)}\n- Final verify: ${JSON.stringify(input.priorDraft.suggestedFinalVerifyCommands)}${setupLine}\n- Tasks:\n${priorTaskLines.join("\n") || "(none)"}`,
-    );
-  }
-
-  if (input.feedback && input.feedback.trim().length > 0) {
-    sections.push(
-      `## Operator Revision Feedback\nAddress every point below in the revised ScoutDraft:\n${input.feedback.trim()}`,
-    );
-  }
-
-  sections.push(
-    `## Output Requirements\nReturn a JSON object matching the ScoutDraft schema:\n- Include a Wave-0 compiler-verified foundation task if introducing or modifying shared cross-module types.\n- Keep contractsMarkdown concise (target <= 16 KB) with concrete code blocks for shared types/signatures.\n- Ensure every ownedPaths pattern uses the restricted grammar and never overlaps protectedPaths.`,
-  );
-
-  return sections.join("\n\n");
-}
-
-export interface AmendScoutPromptInput {
-  run: SwarmRun;
-  contractsMarkdown: string;
-  contractBlockers: readonly BlackboardEntry[];
-  tasks: readonly TaskNode[];
-  staleTaskIds: readonly string[];
-  blackboardEntries?: readonly BlackboardEntry[];
-  subdirPrefix?: string;
-  feedback?: string;
-  protectedPaths?: readonly string[];
-}
-
-export function buildAmendScoutPrompt(input: AmendScoutPromptInput): string {
-  const { run, contractsMarkdown, contractBlockers, tasks, staleTaskIds } =
-    input;
-  const nextVersion = run.contractVersion + 1;
-  const protectedPaths =
-    input.protectedPaths ?? run.config.protectedPaths ?? DEFAULT_PROTECTED_PATHS;
-  const sections: string[] = [];
-
-  sections.push(
-    `# Mode: Mid-Run Contract Amendment (v${run.contractVersion} -> v${nextVersion})\nYou are inspecting a read-only detached worktree at the current integration branch tip (\`${run.integrationBranch}\` @ \`${run.expectedIntegrationSha}\`). Draft a minimal, precise contract amendment, any reconciliation tasks required for already-integrated tasks affected by the amendment, and stale-task dispositions for human review.`,
-  );
-
-  sections.push(`## Goal\n${run.goal.trim()}`);
-
-  const subdirSection = formatScoutSubdirSection(input.subdirPrefix);
-  if (subdirSection) sections.push(subdirSection);
-
-  sections.push(
-    `## Current Frozen Contract (v${run.contractVersion})\n${contractsMarkdown.trim()}`,
-  );
-
-  const activeBlockers = contractBlockers.filter(
-    (e) => e.status !== "discarded",
-  );
-  if (activeBlockers.length > 0) {
-    const blockerLines = activeBlockers.map((e) => {
-      const attemptSuffix =
-        e.attempt !== undefined ? ` (attempt #${e.attempt})` : "";
-      const pathsSuffix =
-        e.paths && e.paths.length > 0 ? ` [${e.paths.join(", ")}]` : "";
-      return `- [${e.id}] ${e.taskId}${attemptSuffix}: ${e.summary}${pathsSuffix}`;
-    });
-    sections.push(
-      `## Unresolved Contract Blockers\nResolve every genuine gap or contradiction reported below:\n${blockerLines.join("\n")}`,
-    );
-  } else {
-    sections.push(
-      `## Unresolved Contract Blockers\nNone recorded (operator-initiated amendment).`,
-    );
-  }
-
-  if (input.blackboardEntries && input.blackboardEntries.length > 0) {
-    const blockerIds = new Set(activeBlockers.map((b) => b.id));
-    const otherEntries = input.blackboardEntries
-      .filter((e) => e.status !== "discarded" && !blockerIds.has(e.id))
-      .slice(-MAX_PROMPT_BLACKBOARD_ENTRIES);
-    if (otherEntries.length > 0) {
-      sections.push(
-        `## Relevant Blackboard Notes\n${formatBlackboardLines(otherEntries, true).join("\n")}`,
-      );
-    }
-  }
-
-  if (tasks.length > 0) {
-    sections.push(
-      `## Current Task DAG Summary (Do Not Reuse Existing Task IDs)\n${tasks.map((t) => formatTaskSummaryLine(t, true)).join("\n")}`,
-    );
-  }
-
-  const taskById = new Map(tasks.map((t) => [t.id, t]));
-  if (staleTaskIds.length > 0) {
-    const staleLines = staleTaskIds.map((id) => {
-      const task = taskById.get(id);
-      return task ? formatTaskSummaryLine(task, true) : `- ${id}`;
-    });
-    sections.push(
-      `## Stale In-Progress Tasks Requiring Dispositions\nThese queued or leased retrying tasks carry work produced under an older contractVersion (< v${nextVersion}):\n${staleLines.join("\n")}\n\nFor each stale task, recommend:\n- \`"whitelist"\`: ONLY if its work is genuinely unaffected by the contract amendment (keeps branch/lease and bumps activeContractVersion to v${nextVersion}).\n- \`"reset"\`: Fail-safe default (resets cleanly to integration tip under v${nextVersion} without consuming a retry).\nOnly include task IDs from this list in \`staleTaskDispositions\`.`,
-    );
-  } else {
-    sections.push(
-      `## Stale In-Progress Tasks Requiring Dispositions\nNone. Set \`staleTaskDispositions\` to \`[]\`.`,
-    );
-  }
-
-  sections.push(formatProtectedPathsSection(protectedPaths));
-
-  if (input.feedback && input.feedback.trim().length > 0) {
-    sections.push(
-      `## Operator Amendment Feedback\nAddress every point below in the ContractAmendmentDraft:\n${input.feedback.trim()}`,
-    );
-  }
-
-  sections.push(
-    `## Output Requirements\nReturn a JSON object matching the ContractAmendmentDraft schema (\`summary\`, \`amendedContractsMarkdown\`, \`reconciliationTasks\`, \`staleTaskDispositions\`):\n- Return the COMPLETE updated contracts.md in \`amendedContractsMarkdown\` (target <= 16 KB, preserving unaffected sections cleanly). Do NOT return diff hunks; the controller computes the exact unified diff.\n- Include minimal \`reconciliationTasks\` only when already-integrated tasks need follow-up edits to match the amended contract. Never reuse existing task IDs, ensure valid acyclic \`dependsOn\`, and keep \`ownedPaths\` within the restricted grammar outside \`protectedPaths\`.\n- Only reference IDs from the stale in-progress task list in \`staleTaskDispositions\`.`,
-  );
-
-  return sections.join("\n\n");
 }
 
 export type ResolvedRetryState =

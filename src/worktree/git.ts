@@ -336,25 +336,14 @@ export function findAllMatchingSyntheticPaths(
   return matches;
 }
 
-export function findMatchingSyntheticPath(
-  filePath: string,
-  syntheticPaths: ReadonlySet<string>,
-  caseInsensitive: boolean,
-): string | null {
-  return (
-    findAllMatchingSyntheticPaths(filePath, syntheticPaths, caseInsensitive)[0] ??
-    null
-  );
-}
-
 export function matchesSyntheticPath(
   filePath: string,
   syntheticPaths: ReadonlySet<string>,
   caseInsensitive: boolean,
 ): boolean {
   return (
-    findMatchingSyntheticPath(filePath, syntheticPaths, caseInsensitive) !==
-    null
+    findAllMatchingSyntheticPaths(filePath, syntheticPaths, caseInsensitive)
+      .length > 0
   );
 }
 
@@ -477,9 +466,131 @@ export async function getCurrentBranch(
   return name.length > 0 ? name : undefined;
 }
 
+export interface TrackedWorkingTreeState {
+  stagedFiles: string[];
+  unstagedFiles: string[];
+  allDirtyFiles: string[];
+}
+
+export async function inspectTrackedWorkingTreeState(
+  repoRoot: string,
+): Promise<TrackedWorkingTreeState> {
+  const res = await gitExec(repoRoot, ["status", "--porcelain=v1", "-z", "-uno"]);
+  const entries = parseStatusPorcelainZ(res.stdout);
+  const stagedSet = new Set<string>();
+  const unstagedSet = new Set<string>();
+  const allSet = new Set<string>();
+
+  for (const entry of entries) {
+    if (entry.indexStatus === "?" || entry.indexStatus === "!") continue;
+    const paths = entry.origPath ? [entry.origPath, entry.path] : [entry.path];
+    for (const p of paths) {
+      if (!p) continue;
+      allSet.add(p);
+      if (entry.indexStatus !== " ") {
+        stagedSet.add(p);
+      }
+      if (entry.worktreeStatus !== " ") {
+        unstagedSet.add(p);
+      }
+    }
+  }
+
+  return {
+    stagedFiles: [...stagedSet],
+    unstagedFiles: [...unstagedSet],
+    allDirtyFiles: [...allSet],
+  };
+}
+
 export async function isWorkingTreeClean(repoRoot: string): Promise<boolean> {
-  const res = await gitExec(repoRoot, ["status", "--porcelain=v1", "-uno"]);
-  return res.stdout.trim().length === 0;
+  const state = await inspectTrackedWorkingTreeState(repoRoot);
+  return state.allDirtyFiles.length === 0;
+}
+
+function formatFileListPreview(files: readonly string[]): string {
+  return files.length <= 5
+    ? files.join(", ")
+    : `${files.slice(0, 5).join(", ")} (+${files.length - 5} more)`;
+}
+
+function pathsOverlap(a: string, b: string): boolean {
+  const na = normalizePosixRelPath(a);
+  const nb = normalizePosixRelPath(b);
+  if (!na || !nb) return false;
+  return na === nb || na.startsWith(`${nb}/`) || nb.startsWith(`${na}/`);
+}
+
+async function listChangedPathsBetween(
+  repoRoot: string,
+  fromRef: string,
+  toRef: string,
+): Promise<string[] | null> {
+  const res = await gitExec(
+    repoRoot,
+    ["diff", "--name-only", "-z", fromRef, toRef],
+    { allowFailure: true },
+  );
+  if (res.code !== 0) return null;
+  return res.stdout
+    .split("\0")
+    .map((p) => normalizePosixRelPath(p))
+    .filter(Boolean);
+}
+
+function extractTabbedFileListAfter(
+  combined: string,
+  headerRe: RegExp,
+  initialFiles: string[] = [],
+): string[] {
+  const files = [...initialFiles];
+  let inList = false;
+  for (const line of combined.split(/\r?\n/)) {
+    if (headerRe.test(line)) {
+      inList = true;
+      continue;
+    }
+    if (inList) {
+      if (/^\t/.test(line)) {
+        const file = line.trim();
+        if (file && !files.includes(file)) files.push(file);
+      } else {
+        inList = false;
+      }
+    }
+  }
+  return files;
+}
+
+const LOCAL_CHANGES_OVERWRITE_RE =
+  /Your local changes to the following files would be overwritten by merge/i;
+
+function detectLocalChangesOverwriteCollision(
+  stderr: string,
+  stdout: string,
+): { colliding: boolean; files: string[] } {
+  const combined = `${stderr}\n${stdout}`;
+  if (!LOCAL_CHANGES_OVERWRITE_RE.test(combined)) {
+    return { colliding: false, files: [] };
+  }
+  return {
+    colliding: true,
+    files: extractTabbedFileListAfter(combined, LOCAL_CHANGES_OVERWRITE_RE),
+  };
+}
+
+function formatStagedDirtyFallbackReason(files: readonly string[]): string {
+  if (files.length === 0) {
+    return "Working tree has staged uncommitted changes; created review branch without modifying working files";
+  }
+  return `Working tree has staged uncommitted changes (${formatFileListPreview(files)}); created review branch without modifying working files`;
+}
+
+function formatOverlappingDirtyFallbackReason(files: readonly string[]): string {
+  if (files.length === 0) {
+    return "Working tree has uncommitted changes overlapping wave files; created review branch without modifying working files";
+  }
+  return `Uncommitted local changes overlap with wave changes (${formatFileListPreview(files)}); created review branch without modifying working files`;
 }
 
 function detectUntrackedOverwriteCollision(
@@ -495,35 +606,15 @@ function detectUntrackedOverwriteCollision(
     return { colliding: false, files: [] };
   }
 
-  const files: string[] = [];
   const singleMatch = /Untracked working tree file '([^']+)' would be overwritten/i.exec(
     combined,
   );
-  if (singleMatch?.[1]) {
-    files.push(singleMatch[1].trim());
-  }
-
-  const lines = combined.split(/\r?\n/);
-  let inList = false;
-  for (const line of lines) {
-    if (
-      /The following untracked working tree files would be overwritten|Updating the following directories would lose untracked files in them/i.test(
-        line,
-      )
-    ) {
-      inList = true;
-      continue;
-    }
-    if (inList) {
-      if (/^\t/.test(line)) {
-        const file = line.trim();
-        if (file && !files.includes(file)) files.push(file);
-      } else {
-        inList = false;
-      }
-    }
-  }
-
+  const initialFiles = singleMatch?.[1] ? [singleMatch[1].trim()] : [];
+  const files = extractTabbedFileListAfter(
+    combined,
+    /The following untracked working tree files would be overwritten|Updating the following directories would lose untracked files in them/i,
+    initialFiles,
+  );
   return { colliding: true, files };
 }
 
@@ -531,11 +622,22 @@ function formatUntrackedCollisionFallbackReason(files: readonly string[]): strin
   if (files.length === 0) {
     return "Untracked working tree file(s) would be overwritten; created review branch without modifying working files";
   }
-  const preview =
-    files.length <= 5
-      ? files.join(", ")
-      : `${files.slice(0, 5).join(", ")} (+${files.length - 5} more)`;
-  return `Untracked working tree file(s) would be overwritten (${preview}); created review branch without modifying working files`;
+  return `Untracked working tree file(s) would be overwritten (${formatFileListPreview(files)}); created review branch without modifying working files`;
+}
+
+async function abortMergeIfInProgress(repoRoot: string): Promise<void> {
+  const mergeHead = await gitExec(
+    repoRoot,
+    ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"],
+    { allowFailure: true },
+  );
+  if (mergeHead.code !== 0) return;
+  const abortRes = await gitExec(repoRoot, ["merge", "--abort"], {
+    allowFailure: true,
+  });
+  if (abortRes.code !== 0) {
+    await gitExec(repoRoot, ["reset", "--merge"], { allowFailure: true });
+  }
 }
 
 function inferAutoFallbackBranchName(
@@ -681,7 +783,8 @@ export async function applyIntegration(
     };
   }
 
-  const isClean = await isWorkingTreeClean(repoRoot);
+  const dirtyState = await inspectTrackedWorkingTreeState(repoRoot);
+  const isClean = dirtyState.allDirtyFiles.length === 0;
 
   if (mode === "auto") {
     const fallbackName = inferAutoFallbackBranchName(
@@ -690,8 +793,9 @@ export async function applyIntegration(
       branchName,
     );
 
-    // Step 3 (early): Dirty working tree -> non-destructive review branch without touching working files.
-    if (!isClean) {
+    const createFallback = async (
+      fallbackReason: string,
+    ): Promise<ApplyIntegrationResult> => {
       const created = await createNonDestructiveFallbackBranch(
         repoRoot,
         targetSha,
@@ -707,14 +811,72 @@ export async function applyIntegration(
         branchName: created.branchName,
         headSha: targetSha,
         ...(currentBranch ? { targetBranch: currentBranch } : {}),
-        fallbackReason:
-          "Working tree has uncommitted changes; created review branch without modifying working files",
+        fallbackReason,
       };
+    };
+
+    // Guard 1: Never land underneath staged/unmerged index changes.
+    if (dirtyState.stagedFiles.length > 0) {
+      return createFallback(
+        formatStagedDirtyFallbackReason(dirtyState.stagedFiles),
+      );
+    }
+
+    // Determine whether fast-forward is possible and check overlap with any unstaged edits.
+    let canFastForward = false;
+    if (preApplyHeadSha) {
+      const ancRes = await gitExec(
+        repoRoot,
+        ["merge-base", "--is-ancestor", "HEAD", targetSha],
+        { allowFailure: true },
+      );
+      canFastForward = ancRes.code === 0;
+    }
+
+    if (dirtyState.unstagedFiles.length > 0) {
+      let touchedPaths: string[] | null = null;
+      if (canFastForward) {
+        touchedPaths = await listChangedPathsBetween(repoRoot, "HEAD", targetSha);
+      } else if (preApplyHeadSha) {
+        const mbRes = await gitExec(
+          repoRoot,
+          ["merge-base", "HEAD", targetSha],
+          { allowFailure: true },
+        );
+        const mergeBase = mbRes.code === 0 ? mbRes.stdout.trim() : "";
+        if (mergeBase) {
+          const incomingPaths = await listChangedPathsBetween(
+            repoRoot,
+            mergeBase,
+            targetSha,
+          );
+          const localBranchPaths = await listChangedPathsBetween(
+            repoRoot,
+            mergeBase,
+            "HEAD",
+          );
+          if (incomingPaths !== null && localBranchPaths !== null) {
+            touchedPaths = [...incomingPaths, ...localBranchPaths];
+          }
+        }
+      }
+
+      const overlappingDirty =
+        touchedPaths === null
+          ? dirtyState.unstagedFiles
+          : dirtyState.unstagedFiles.filter((dirtyFile) =>
+              touchedPaths.some((touched) => pathsOverlap(dirtyFile, touched)),
+            );
+      if (overlappingDirty.length > 0) {
+        return createFallback(
+          formatOverlappingDirtyFallbackReason(overlappingDirty),
+        );
+      }
     }
 
     const identityArgs = await resolveFallbackIdentityArgs(repoRoot);
 
-    // Step 1: Clean tree -> try fast-forward.
+    // Step 1: Try fast-forward (works cleanly even with unrelated unstaged edits).
     const ffRes = await gitExec(
       repoRoot,
       [...identityArgs, "merge", "--ff-only", targetSha],
@@ -735,35 +897,33 @@ export async function applyIntegration(
       };
     }
 
+    const ffLocalCollision = detectLocalChangesOverwriteCollision(
+      ffRes.stderr,
+      ffRes.stdout,
+    );
+    if (ffLocalCollision.colliding) {
+      return createFallback(
+        formatOverlappingDirtyFallbackReason(
+          ffLocalCollision.files.length > 0
+            ? ffLocalCollision.files
+            : dirtyState.unstagedFiles,
+        ),
+      );
+    }
+
     const ffUntrackedCollision = detectUntrackedOverwriteCollision(
       ffRes.stderr,
       ffRes.stdout,
     );
     if (ffUntrackedCollision.colliding) {
-      await gitExec(repoRoot, ["merge", "--abort"], { allowFailure: true });
-      await gitExec(repoRoot, ["reset", "--merge"], { allowFailure: true });
-      const created = await createNonDestructiveFallbackBranch(
-        repoRoot,
-        targetSha,
-        fallbackName,
+      await abortMergeIfInProgress(repoRoot);
+      return createFallback(
+        formatUntrackedCollisionFallbackReason(ffUntrackedCollision.files),
       );
-      if (!created.ok) {
-        return { ok: false, mode: "auto", error: created.error };
-      }
-      return {
-        ok: true,
-        mode: "auto",
-        strategyUsed: "branch",
-        branchName: created.branchName,
-        headSha: targetSha,
-        ...(currentBranch ? { targetBranch: currentBranch } : {}),
-        fallbackReason: formatUntrackedCollisionFallbackReason(
-          ffUntrackedCollision.files,
-        ),
-      };
     }
 
-    // Step 2: Clean tree, cannot fast-forward -> try clean merge --no-edit.
+    // Step 2: Cannot fast-forward -> try clean 3-way merge --no-edit
+    // (safe because index has no staged changes and unstaged edits do not overlap either side).
     const mergeRes = await gitExec(
       repoRoot,
       [
@@ -791,50 +951,42 @@ export async function applyIntegration(
       };
     }
 
-    // Cleanly abort failed merge before Step 3 fallback.
-    await gitExec(repoRoot, ["merge", "--abort"], { allowFailure: true });
-    await gitExec(repoRoot, ["reset", "--merge"], { allowFailure: true });
-
-    // Step 3: Untracked collision or merge conflicts -> non-destructive review branch.
-    const created = await createNonDestructiveFallbackBranch(
-      repoRoot,
-      targetSha,
-      fallbackName,
+    const mergeLocalCollision = detectLocalChangesOverwriteCollision(
+      mergeRes.stderr,
+      mergeRes.stdout,
     );
-    if (!created.ok) {
-      return { ok: false, mode: "auto", error: created.error };
-    }
     const mergeUntrackedCollision = detectUntrackedOverwriteCollision(
       mergeRes.stderr,
       mergeRes.stdout,
     );
-    if (mergeUntrackedCollision.colliding) {
-      return {
-        ok: true,
-        mode: "auto",
-        strategyUsed: "branch",
-        branchName: created.branchName,
-        headSha: targetSha,
-        ...(currentBranch ? { targetBranch: currentBranch } : {}),
-        fallbackReason: formatUntrackedCollisionFallbackReason(
-          mergeUntrackedCollision.files,
+
+    // Cleanly abort failed merge before Step 3 fallback (preserving unrelated unstaged edits).
+    await abortMergeIfInProgress(repoRoot);
+
+    if (mergeLocalCollision.colliding) {
+      return createFallback(
+        formatOverlappingDirtyFallbackReason(
+          mergeLocalCollision.files.length > 0
+            ? mergeLocalCollision.files
+            : dirtyState.unstagedFiles,
         ),
-      };
+      );
     }
+
+    if (mergeUntrackedCollision.colliding) {
+      return createFallback(
+        formatUntrackedCollisionFallbackReason(mergeUntrackedCollision.files),
+      );
+    }
+
     const firstErrLine = (mergeRes.stderr.trim() || mergeRes.stdout.trim())
       .split(/\r?\n/)
       .find((line) => line.trim().length > 0);
-    return {
-      ok: true,
-      mode: "auto",
-      strategyUsed: "branch",
-      branchName: created.branchName,
-      headSha: targetSha,
-      ...(currentBranch ? { targetBranch: currentBranch } : {}),
-      fallbackReason: firstErrLine
+    return createFallback(
+      firstErrLine
         ? `Merge conflicts (${firstErrLine}); aborted merge and created review branch`
         : "Merge conflicts detected; aborted merge and created review branch",
-    };
+    );
   }
 
   // Working-tree-mutating explicit modes refuse a dirty working tree.
@@ -842,8 +994,7 @@ export async function applyIntegration(
     return {
       ok: false,
       mode,
-      error:
-        "Working tree is dirty; commit or stash changes before applying integration, or use mode 'branch' to create an unchecked-out review branch.",
+      error: `Working tree is dirty (${formatFileListPreview(dirtyState.allDirtyFiles)}); commit or stash changes before applying integration, or use mode 'branch' to create an unchecked-out review branch.`,
     };
   }
 

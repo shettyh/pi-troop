@@ -31,21 +31,10 @@ import {
   type ControllerHost,
 } from "./types.ts";
 
-export function getEffectiveMaxTotalSpawns(
-  run: SwarmRun,
-  _initialTaskCount = 1,
-): number | undefined {
-  return run.config.maxTotalSpawns;
-}
-
-export function checkCeilingsLocked(
-  run: SwarmRun,
-  initialTaskCount = 1,
-): PauseReason | null {
-  const effectiveMaxSpawns = getEffectiveMaxTotalSpawns(run, initialTaskCount);
+export function checkCeilingsLocked(run: SwarmRun): PauseReason | null {
   if (
-    effectiveMaxSpawns !== undefined &&
-    run.budget.spawnsUsed >= effectiveMaxSpawns
+    run.config.maxTotalSpawns !== undefined &&
+    run.budget.spawnsUsed >= run.config.maxTotalSpawns
   ) {
     return "spawn_ceiling";
   }
@@ -503,18 +492,13 @@ export async function dispatchReadyTasksLocked(
       break;
     }
 
-    const initialTaskCount = host.getInitialTaskCount();
-    const ceiling = checkCeilingsLocked(currentRun, initialTaskCount);
+    const ceiling = checkCeilingsLocked(currentRun);
     if (ceiling) {
-      const effectiveMaxSpawns = getEffectiveMaxTotalSpawns(
-        currentRun,
-        initialTaskCount,
-      );
       host.initiateDrainPauseLocked(
         ceiling,
         ceiling === "budget_exceeded"
           ? `Budget ceiling reached ($${currentRun.budget.estimatedCostUsd.toFixed(4)} >= $${currentRun.config.maxBudgetUsd})`
-          : `Spawn ceiling reached (${currentRun.budget.spawnsUsed} >= ${effectiveMaxSpawns})`,
+          : `Spawn ceiling reached (${currentRun.budget.spawnsUsed} >= ${currentRun.config.maxTotalSpawns})`,
       );
       break;
     }

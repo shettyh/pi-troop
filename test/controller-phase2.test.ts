@@ -12,17 +12,19 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { getRunBridge, readWorkerBinding } from "../src/bridge.ts";
-import { TroopController } from "../src/controller.ts";
-import { countFailedAttempts } from "../src/dag.ts";
+import {
+  TroopController,
+  type CreateFromPlanInput,
+  type CreateFromPlanOptions,
+  type CreateFromPlanTaskInput,
+} from "../src/controller.ts";
 import { UnixSocketBridgeClient } from "../src/ipc-bridge.ts";
 import { FakeRunnerAdapter } from "../src/runner/fake.ts";
 import type {
-  ContractAmendmentDraft,
   RunnerStatusSnapshot,
-  ScoutDraft,
   VerifierVerdict,
 } from "../src/types.ts";
-import { WorktreeManager, integrationRef } from "../src/worktree.ts";
+import { WorktreeManager } from "../src/worktree.ts";
 
 const tempDirs: string[] = [];
 const controllersToClose: TroopController[] = [];
@@ -106,6 +108,15 @@ async function waitForCondition(
   }
 }
 
+async function startPlan(
+  plan: CreateFromPlanInput,
+  opts: CreateFromPlanOptions,
+): Promise<TroopController> {
+  const controller = await TroopController.createFromPlan(plan, opts);
+  controllersToClose.push(controller);
+  return controller;
+}
+
 afterEach(async () => {
   while (controllersToClose.length > 0) {
     const ctrl = controllersToClose.pop()!;
@@ -128,8 +139,8 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     const { repoRoot, cacheRoot } = initTempGitRepo();
     const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
 
-    const draft: ScoutDraft = {
-      swarmRecommendation: { recommended: true, rationale: "Multi-task DAG" },
+    const plan: CreateFromPlanInput = {
+      goal: "Build core",
       contractsMarkdown: "# Contracts v1\n- Implement modules cleanly.\n",
       tasks: [
         {
@@ -165,10 +176,6 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
           acceptanceCriteria: ["src/util.ts exists"],
         },
       ],
-      suggestedPerMergeVerifyCommands: [],
-      suggestedFinalVerifyCommands: [],
-      assumptions: [],
-      risks: [],
     };
 
     const alerts: string[] = [];
@@ -178,10 +185,6 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
 
     const runner = new FakeRunnerAdapter({
       onSpawn: async (req, handle) => {
-        if (req.agent === "troop-scout") {
-          handle.complete({ structuredOutput: draft });
-          return;
-        }
         if (req.agent === "troop-verifier") {
           verifierPrompts.push(req.task);
           handle.complete({ structuredOutput: passVerdict() });
@@ -245,16 +248,13 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
       },
     });
 
-    const { controller } = await TroopController.startScout("Build core", {
+    const controller = await startPlan(plan, {
       repoRoot,
       worktreeManager: wm,
       runner,
       config: { maxConcurrency: 4, proposalPolicy: "human_gate" },
       onAlert: (msg) => alerts.push(msg),
     });
-    controllersToClose.push(controller);
-
-    await controller.approveAndFreeze(draft);
 
     // Wait for t1 to integrate while t4 is still running
     await waitForCondition(
@@ -291,20 +291,30 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     assert.deepEqual(p2.spliceableBlocks, ["t3"]);
 
     // Reject p2 -> t3 hold released; approve p1 -> t_prop_1 spliced before t2
-    const rejectedP2 = await controller.rejectProposal(
-      p2.proposal.id,
-      "Not needed",
-    );
+    const rejectRes = await controller.mutateDag({
+      rejectProposals: [{ proposalId: p2.proposal.id, reason: "Not needed" }],
+    });
+    assert.equal(rejectRes.ok, true);
+    assert.deepEqual(rejectRes.rejectedProposalIds, [p2.proposal.id]);
+    const rejectedP2 = controller.store.getProposal(p2.proposal.id)!;
     assert.equal(rejectedP2.status, "rejected");
     assert.equal(rejectedP2.rejectionReason, "Not needed");
 
-    const approvedP1 = await controller.approveProposal(p1.proposal.id);
-    assert.equal(approvedP1.proposal.status, "approved");
-    assert.equal(approvedP1.task.id, "t_prop_1");
-    assert.equal(approvedP1.task.proposalDepth, 1);
-    assert.equal(approvedP1.task.verifyCommands, undefined);
-    assert.equal(approvedP1.task.skipPerMergeVerify, undefined);
-    assert.equal(approvedP1.task.skipVerifier, undefined);
+    const approveRes = await controller.mutateDag({
+      approveProposals: [{ proposalId: p1.proposal.id }],
+    });
+    assert.equal(approveRes.ok, true);
+    assert.deepEqual(approveRes.approvedProposals, [
+      { proposalId: p1.proposal.id, taskId: "t_prop_1" },
+    ]);
+    const approvedP1Prop = controller.store.getProposal(p1.proposal.id)!;
+    const approvedP1Task = controller.store.getTask("t_prop_1")!;
+    assert.equal(approvedP1Prop.status, "approved");
+    assert.equal(approvedP1Task.id, "t_prop_1");
+    assert.equal(approvedP1Task.proposalDepth, 1);
+    assert.equal(approvedP1Task.verifyCommands, undefined);
+    assert.equal(approvedP1Task.skipPerMergeVerify, undefined);
+    assert.equal(approvedP1Task.skipVerifier, undefined);
 
     // t2 now depends on t_prop_1 and was demoted ready -> pending
     const t2AfterSplice = controller.store.getTask("t2")!;
@@ -326,8 +336,8 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     const { repoRoot, cacheRoot } = initTempGitRepo();
     const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
 
-    const draft: ScoutDraft = {
-      swarmRecommendation: { recommended: true, rationale: "Parallel branches" },
+    const plan: CreateFromPlanInput = {
+      goal: "Auto admit test",
       contractsMarkdown: "# Contracts v1\n",
       tasks: [
         {
@@ -363,10 +373,6 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
           acceptanceCriteria: ["never passes"],
         },
       ],
-      suggestedPerMergeVerifyCommands: [],
-      suggestedFinalVerifyCommands: [],
-      assumptions: [],
-      risks: [],
     };
 
     let busyHandle: ReturnType<FakeRunnerAdapter["getHandle"]> | undefined;
@@ -374,10 +380,6 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
 
     const runner = new FakeRunnerAdapter({
       onSpawn: async (req, handle) => {
-        if (req.agent === "troop-scout") {
-          handle.complete({ structuredOutput: draft });
-          return;
-        }
         if (req.agent === "troop-verifier") {
           handle.complete({ structuredOutput: passVerdict() });
           return;
@@ -471,7 +473,7 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
       },
     });
 
-    const { controller } = await TroopController.startScout("Auto admit test", {
+    const controller = await startPlan(plan, {
       repoRoot,
       worktreeManager: wm,
       runner,
@@ -483,9 +485,6 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
         onTaskFailure: "continue_independent",
       },
     });
-    controllersToClose.push(controller);
-
-    await controller.approveAndFreeze(draft);
 
     // Wait until t_busy and t1 are both running so t_busy is leased when t1 integrates
     await waitForCondition(() => Boolean(busyHandle && t1Handle));
@@ -533,60 +532,56 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
 
     // Approving without clearing non-spliceable failed block fails cleanly
     await assert.rejects(
-      () => controller.approveProposal(pendingAfterBusy[0]!.proposal.id),
+      () =>
+        controller.mutateDag({
+          approveProposals: [{ proposalId: pendingAfterBusy[0]!.proposal.id }],
+        }),
       /non-spliceable/i,
     );
 
     // Approving with adjusted blocks: [] & dependsOn: ["t1"] succeeds!
-    const admitted = await controller.approveProposal(
-      pendingAfterBusy[0]!.proposal.id,
-      {
-        dependsOn: ["t1"],
-        blocks: [],
-      },
-    );
-    assert.equal(admitted.task.id, "t_prop_3");
-    assert.deepEqual(admitted.task.dependsOn, ["t1"]);
+    const admitted = await controller.mutateDag({
+      approveProposals: [
+        {
+          proposalId: pendingAfterBusy[0]!.proposal.id,
+          dependsOn: ["t1"],
+          blocks: [],
+        },
+      ],
+    });
+    assert.equal(admitted.ok, true);
+    assert.deepEqual(admitted.approvedProposals, [
+      { proposalId: pendingAfterBusy[0]!.proposal.id, taskId: "t_prop_3" },
+    ]);
+    assert.deepEqual(controller.store.getTask("t_prop_3")?.dependsOn, ["t1"]);
   });
 
   it("3. discards proposals & releases holds on bounce, and arbitrates proposals on split-brain post-CAS recovery", async () => {
     const { repoRoot, cacheRoot } = initTempGitRepo();
     const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
 
-    const draft: ScoutDraft = {
-      swarmRecommendation: { recommended: true, rationale: "Two tasks" },
-      contractsMarkdown: "# Contracts v1\n",
-      tasks: [
-        {
-          id: "t1",
-          title: "First",
-          description: "Writes src/a.ts",
-          dependsOn: [],
-          ownedPaths: ["src/a.ts"],
-          acceptanceCriteria: ["src/a.ts exists"],
-        },
-        {
-          id: "t2",
-          title: "Second",
-          description: "Writes src/b.ts",
-          dependsOn: [],
-          ownedPaths: ["src/b.ts"],
-          acceptanceCriteria: ["src/b.ts exists"],
-        },
-      ],
-      suggestedPerMergeVerifyCommands: [],
-      suggestedFinalVerifyCommands: [],
-      assumptions: [],
-      risks: [],
-    };
+    const tasks: CreateFromPlanTaskInput[] = [
+      {
+        id: "t1",
+        title: "First",
+        description: "Writes src/a.ts",
+        dependsOn: [],
+        ownedPaths: ["src/a.ts"],
+        acceptanceCriteria: ["src/a.ts exists"],
+      },
+      {
+        id: "t2",
+        title: "Second",
+        description: "Writes src/b.ts",
+        dependsOn: [],
+        ownedPaths: ["src/b.ts"],
+        acceptanceCriteria: ["src/b.ts exists"],
+      },
+    ];
 
     let t1Attempt = 0;
     const runner = new FakeRunnerAdapter({
       onSpawn: async (req, handle) => {
-        if (req.agent === "troop-scout") {
-          handle.complete({ structuredOutput: draft });
-          return;
-        }
         if (req.agent === "troop-verifier") {
           handle.complete({ structuredOutput: passVerdict() });
           return;
@@ -623,15 +618,15 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
       },
     });
 
-    const { controller } = await TroopController.startScout("Bounce discard", {
-      repoRoot,
-      worktreeManager: wm,
-      runner,
-      config: { maxConcurrency: 1, maxRetriesPerTask: 2, proposalPolicy: "human_gate" },
-    });
-    controllersToClose.push(controller);
-
-    await controller.approveAndFreeze(draft);
+    const controller = await startPlan(
+      { goal: "Bounce discard", contractsMarkdown: "# Contracts v1\n", tasks },
+      {
+        repoRoot,
+        worktreeManager: wm,
+        runner,
+        config: { maxConcurrency: 1, maxRetriesPerTask: 2, proposalPolicy: "human_gate" },
+      },
+    );
     const done = await controller.waitUntilSettled();
     assert.equal(done.status, "completed");
 
@@ -645,21 +640,16 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     // --- Part B: Split-brain post-CAS crash recovery runs proposal arbitration atomically ---
     const { repoRoot: repo2, cacheRoot: cache2 } = initTempGitRepo();
     const wm2 = await WorktreeManager.create(repo2, { cacheRoot: cache2 });
-    const runner2 = new FakeRunnerAdapter({
-      onSpawn: (req, handle) => {
-        if (req.agent === "troop-scout") {
-          handle.complete({ structuredOutput: draft });
-        }
+    const runner2 = new FakeRunnerAdapter();
+    const c2 = await startPlan(
+      { goal: "Split brain", contractsMarkdown: "# Contracts v1\n", tasks },
+      {
+        repoRoot: repo2,
+        worktreeManager: wm2,
+        runner: runner2,
+        config: { proposalPolicy: "auto_admit" },
       },
-    });
-    const { controller: c2 } = await TroopController.startScout("Split brain", {
-      repoRoot: repo2,
-      worktreeManager: wm2,
-      runner: runner2,
-      config: { proposalPolicy: "auto_admit" },
-    });
-    controllersToClose.push(c2);
-    await c2.approveAndFreeze(draft);
+    );
     await c2.pause({ stopActive: true });
     await c2.waitUntilSettled();
 
@@ -718,394 +708,6 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     assert.deepEqual([...reopened.store.listHeldTaskIds()], []);
   });
 
-  it("4. mid-run contract amendment: contract_blocker cleanup, scout draftAmendment, applyAmendment whitelist vs reset (queued_for_merge & leased ready), and stale failed retry", async () => {
-    const { repoRoot, cacheRoot } = initTempGitRepo();
-    const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
-
-    const initialDraft: ScoutDraft = {
-      swarmRecommendation: { recommended: true, rationale: "Amendment test" },
-      contractsMarkdown:
-        "# Contracts v1\n\n## Types\n`export interface User { id: string }`\n",
-      tasks: [
-        {
-          id: "t1",
-          title: "Integrated foundation",
-          description: "Lands v1 types",
-          dependsOn: [],
-          ownedPaths: ["src/types.ts"],
-          acceptanceCriteria: ["src/types.ts exports User"],
-        },
-        {
-          id: "t2",
-          title: "Blocker discoverer",
-          description: "Finds missing email field on User",
-          dependsOn: ["t1"],
-          ownedPaths: ["src/auth.ts"],
-          acceptanceCriteria: ["src/auth.ts uses User.email"],
-        },
-        {
-          id: "t3",
-          title: "Unaffected queued task",
-          description: "Logger unrelated to User",
-          dependsOn: ["t1"],
-          ownedPaths: ["src/logger.ts"],
-          acceptanceCriteria: ["src/logger.ts exports log"],
-        },
-        {
-          id: "t4",
-          title: "Affected queued task",
-          description: "Profile uses User",
-          dependsOn: ["t1"],
-          ownedPaths: ["src/profile.ts"],
-          acceptanceCriteria: ["src/profile.ts uses User.email"],
-        },
-        {
-          id: "t5",
-          title: "Leased retrying ready task",
-          description: "Settings uses User",
-          dependsOn: ["t1"],
-          ownedPaths: ["src/settings.ts"],
-          acceptanceCriteria: ["src/settings.ts uses User.email"],
-        },
-        {
-          id: "t6",
-          title: "Stale failed task",
-          description: "Admin uses User",
-          dependsOn: ["t1"],
-          ownedPaths: ["src/admin.ts"],
-          acceptanceCriteria: ["src/admin.ts uses User.email"],
-        },
-      ],
-      suggestedPerMergeVerifyCommands: [],
-      suggestedFinalVerifyCommands: [],
-      assumptions: [],
-      risks: [],
-    };
-
-    const amendDraftPayload: ContractAmendmentDraft = {
-      summary: "Add email: string to User interface",
-      amendedContractsMarkdown:
-        "# Contracts v2\n\n## Types\n`export interface User { id: string; email: string }`\n",
-      reconciliationTasks: [
-        {
-          id: "t_rec_1",
-          title: "Update User interface in src/types.ts",
-          description: "Add email: string to User",
-          dependsOn: ["t1"],
-          ownedPaths: ["src/types.ts"],
-          acceptanceCriteria: ["User has email: string"],
-        },
-      ],
-      staleTaskDispositions: [
-        {
-          taskId: "t3",
-          action: "whitelist",
-          rationale: "Logger does not reference User",
-        },
-        {
-          taskId: "t4",
-          action: "reset",
-          rationale: "Profile must adopt User.email",
-        },
-        {
-          taskId: "t5",
-          action: "reset",
-          rationale: "Settings must adopt User.email",
-        },
-      ],
-    };
-
-    const seenPromptsByTask = new Map<string, string[]>();
-    let scoutCalls = 0;
-
-    const runner = new FakeRunnerAdapter({
-      onSpawn: async (req, handle) => {
-        if (req.agent === "troop-scout") {
-          scoutCalls++;
-          if (scoutCalls === 1) {
-            handle.complete({ structuredOutput: initialDraft });
-          } else {
-            // Amendment scout prompt must include contract_blocker & stale tasks
-            assert.ok(req.task.includes("User interface missing email"));
-            assert.ok(req.task.includes("t3"));
-            assert.ok(req.task.includes("t4"));
-            assert.ok(req.task.includes("t5"));
-            handle.complete({ structuredOutput: amendDraftPayload });
-          }
-          return;
-        }
-        if (req.agent === "troop-verifier") {
-          handle.complete({ structuredOutput: passVerdict() });
-          return;
-        }
-
-        const taskId = req.nodeId.split(":")[0];
-        const list = seenPromptsByTask.get(taskId) ?? [];
-        list.push(req.task);
-        seenPromptsByTask.set(taskId, list);
-
-        if (taskId === "t1") {
-          writeRelFile(
-            req.cwd,
-            "src/types.ts",
-            "export interface User { id: string }\n",
-          );
-          handle.complete({ output: "t1 v1 done" });
-          return;
-        }
-
-        if (taskId === "t2" && list.length === 1) {
-          const binding = readWorkerBinding(req.cwd);
-          const bridge = getRunBridge(binding.runId)!;
-          await bridge.postBlackboard(binding.token, {
-            kind: "discovery",
-            summary: "Ephemeral note that should be discarded",
-          });
-          await bridge.proposeTask!(binding.token, {
-            title: "Discarded proposal",
-            description: "Should be discarded on contract_blocked",
-            dependsOn: ["t2"],
-            ownedPaths: ["src/discarded.ts"],
-            acceptanceCriteria: ["x"],
-            rationale: "discard",
-          });
-          await bridge.postBlackboard(binding.token, {
-            kind: "contract_blocker",
-            summary: "User interface missing email field required by auth",
-            paths: ["src/types.ts", "src/auth.ts"],
-          });
-          handle.complete({ output: "blocked on contract" });
-          return;
-        }
-
-        // Write valid v2 implementations for all remaining tasks after amendment
-        const fileByTask: Record<string, [string, string]> = {
-          t_rec_1: [
-            "src/types.ts",
-            "export interface User { id: string; email: string }\n",
-          ],
-          t2: ["src/auth.ts", "export const auth = 'v2';\n"],
-          t3: ["src/logger.ts", "export const log = () => {};\n"],
-          t4: ["src/profile.ts", "export const profile = 'v2';\n"],
-          t5: ["src/settings.ts", "export const settings = 'v2';\n"],
-          t6: ["src/admin.ts", "export const admin = 'v2';\n"],
-        };
-        const target = fileByTask[taskId];
-        if (target) {
-          writeRelFile(req.cwd, target[0], target[1]);
-          handle.complete({ output: `${taskId} done` });
-        }
-      },
-    });
-
-    const { controller } = await TroopController.startScout("Amend flow", {
-      repoRoot,
-      worktreeManager: wm,
-      runner,
-      config: { maxConcurrency: 1 },
-    });
-    controllersToClose.push(controller);
-
-    await controller.approveAndFreeze(initialDraft);
-    const paused = await controller.waitUntilSettled();
-    assert.equal(paused.status, "paused");
-    assert.equal(paused.pauseReason, "contract_amendment");
-    assert.equal(controller.store.getTask("t1")?.integratedContractVersion, 1);
-
-    // Verify t2 contract_blocked exit cleaned non-blocker provisional note & proposal,
-    // preserved contract_blocker, released leaseHeld, and did NOT consume retries!
-    const t2 = controller.store.getTask("t2")!;
-    assert.equal(t2.status, "ready");
-    assert.equal(t2.leaseHeld, false);
-    assert.equal(countFailedAttempts(t2), 0);
-    assert.equal(t2.attempts[0]?.outcome, "contract_blocked");
-    assert.equal(controller.store.listPendingContractBlockers().length, 1);
-    assert.equal(controller.listProposals("discarded").length, 1);
-    assert.equal(
-      controller
-        .store.readBlackboard({ includeProvisional: true })
-        .filter((e) => e.kind === "discovery").length,
-      0,
-    );
-
-    // Seed realistic stale v1 in-progress tasks before calling draftAmendment/applyAmendment:
-    // - t3: queued_for_merge (v1, will be whitelisted)
-    // - t4: queued_for_merge (v1, will be reset) with a pending proposal & provisional note
-    // - t5: leased retrying ready (v1, had verify_cmd_failed retryContext, will be reset)
-    // - t6: failed (v1, will be manually retried after amendment)
-    const intSha = controller.store.getRun()!.expectedIntegrationSha;
-    for (const id of ["t3", "t4", "t5", "t6"] as const) {
-      const wt = await wm.ensureWorkerWorktree(controller.runId, id, intSha);
-      writeRelFile(wt, `src/${id}_stale.ts`, `export const ${id} = "v1";\n`);
-      if (id === "t3") {
-        // Make t3 clean valid work on src/logger.ts so it integrates cleanly when whitelisted
-        rmSync(path.join(wt, `src/${id}_stale.ts`));
-        writeRelFile(wt, "src/logger.ts", "export const log = () => 'v1-ok';\n");
-        git(wt, ["add", "."]);
-        git(wt, ["commit", "-m", "t3 logger"]);
-      }
-    }
-
-    controller.store.updateTask("t3", {
-      status: "queued_for_merge",
-      leaseHeld: true,
-      activeContractVersion: 1,
-      attemptBaseSha: intSha,
-    });
-    controller.store.updateTask("t4", {
-      status: "queued_for_merge",
-      leaseHeld: true,
-      activeContractVersion: 1,
-      attemptBaseSha: intSha,
-    });
-    controller.store.postBlackboardEntry({
-      taskId: "t4",
-      attempt: 1,
-      kind: "interface_note",
-      summary: "t4 stale v1 note",
-    });
-    controller.store.createProposal({
-      proposedByTaskId: "t4",
-      proposedByAttempt: 1,
-      title: "t4 stale proposal",
-      description: "Must be discarded on reset",
-      dependsOn: ["t4"],
-      ownedPaths: ["src/t4_extra.ts"],
-      acceptanceCriteria: ["x"],
-      rationale: "stale",
-    });
-
-    controller.store.recordAttempt("t5", {
-      attempt: 1,
-      contractVersion: 1,
-      baseIntegrationSha: intSha,
-      attemptBaseSha: intSha,
-      outcome: "verify_cmd_failed",
-      summary: "STALE_V1_FAILURE_MARKER_T5",
-      startedAt: new Date().toISOString(),
-      endedAt: new Date().toISOString(),
-    });
-    controller.store.setTaskRetryContext("t5", {
-      failedCommand: "npm test",
-      exitCode: 1,
-      commandOutput: "STALE_V1_FAILURE_MARKER_T5",
-    });
-    controller.store.updateTask("t5", {
-      status: "ready",
-      leaseHeld: true,
-      activeContractVersion: 1,
-      attemptBaseSha: intSha,
-    });
-
-    controller.store.recordAttempt("t6", {
-      attempt: 1,
-      contractVersion: 1,
-      baseIntegrationSha: intSha,
-      attemptBaseSha: intSha,
-      outcome: "verifier_rejected",
-      summary: "STALE_V1_FAILURE_MARKER_T6",
-      startedAt: new Date().toISOString(),
-      endedAt: new Date().toISOString(),
-    });
-    controller.store.updateTask("t6", {
-      status: "failed",
-      leaseHeld: false,
-      activeContractVersion: 1,
-      attemptBaseSha: intSha,
-    });
-
-    // Stale task list includes queued_for_merge (t3, t4) and leased ready (t5), NOT failed t6 or unleased t2
-    assert.deepEqual(
-      controller.listStaleTasksForAmendment().map((t) => t.id),
-      ["t3", "t4", "t5"],
-    );
-
-    // 1. Draft amendment via read-only scout
-    const drafted = await controller.draftAmendment("Include email on User");
-    assert.ok(drafted.contractsUnifiedDiff?.includes("-`export interface User { id: string }`"));
-    assert.ok(drafted.contractsUnifiedDiff?.includes("+`export interface User { id: string; email: string }`"));
-
-    // 2. Apply amendment atomically
-    const applied = await controller.applyAmendment(drafted);
-    assert.equal(applied.run.contractVersion, 2);
-    assert.deepEqual(applied.whitelistedTaskIds, ["t3"]);
-    assert.deepEqual(applied.resetTaskIds, ["t4", "t5"]);
-    assert.equal(applied.addedTasks.map((t) => t.id).join(","), "t_rec_1");
-    assert.equal(applied.resolvedBlockersCount, 1);
-
-    // Contract blockers resolved to discarded; committed controller decision entry appended
-    assert.equal(controller.store.listPendingContractBlockers().length, 0);
-    const committedNotes = controller.store.readBlackboard({
-      includeProvisional: false,
-    });
-    assert.ok(
-      committedNotes.some(
-        (e) =>
-          e.taskId === "controller" &&
-          e.status === "committed" &&
-          e.summary.includes("v1 -> v2"),
-      ),
-    );
-
-    // Whitelisted t3 kept queued_for_merge with bumped activeContractVersion = 2
-    const t3After = controller.store.getTask("t3")!;
-    assert.equal(t3After.status, "queued_for_merge");
-    assert.equal(t3After.activeContractVersion, 2);
-    assert.equal(t3After.leaseHeld, true);
-
-    // Non-whitelisted t4 & t5 settled via contract_blocked: ready, leaseHeld=false,
-    // provisional entries & proposals discarded, worktrees clean at integrationSha
-    for (const id of ["t4", "t5"] as const) {
-      const task = controller.store.getTask(id)!;
-      assert.equal(task.status, "ready");
-      assert.equal(task.leaseHeld, false);
-      assert.equal(task.activeContractVersion, undefined);
-      assert.equal(task.attemptBaseSha, intSha);
-      assert.equal(
-        task.attempts[task.attempts.length - 1]?.outcome,
-        "contract_blocked",
-      );
-      const wtPath = wm.workerWorktreePath(controller.runId, id);
-      assert.equal(git(wtPath, ["status", "--porcelain"]), "");
-    }
-    assert.equal(countFailedAttempts(controller.store.getTask("t5")!), 1); // unchanged!
-    assert.equal(
-      controller.store.listProposals({ taskId: "t4", status: "discarded" }).length,
-      1,
-    );
-
-    // 3. Manual /troop retry on stale failed task t6 resets worktree & clears v1 failure packet
-    await controller.retryTask("t6");
-    const t6After = controller.store.getTask("t6")!;
-    assert.equal(t6After.status, "ready");
-    assert.equal(t6After.attemptBaseSha, intSha);
-    assert.equal(
-      git(wm.workerWorktreePath(controller.runId, "t6"), ["status", "--porcelain"]),
-      "",
-    );
-
-    // 4. Resume and finish entire run under v2!
-    await controller.resume();
-    const completed = await controller.waitUntilSettled();
-    assert.equal(completed.status, "completed");
-    assert.equal(completed.contractVersion, 2);
-
-    // Verify reset tasks (t4, t5, t6) received contract amendment update & ZERO stale v1 failure markers!
-    for (const id of ["t4", "t5", "t6"] as const) {
-      const prompt = seenPromptsByTask.get(id)?.[0] ?? "";
-      assert.ok(prompt.includes("# Frozen Contract (v2)"), `${id} prompt missing v2`);
-      assert.ok(
-        prompt.includes("Contract Amendment Update"),
-        `${id} prompt missing amendment update`,
-      );
-      assert.equal(
-        prompt.includes("STALE_V1_FAILURE_MARKER"),
-        false,
-        `${id} prompt leaked stale v1 failure packet`,
-      );
-    }
-  });
-
   it("5. rpc_detached lifecycle: UDS IPC bridge, steerTask, stall lastActivityAt probe, and /reload bridge-before-status reconciliation", async () => {
     savedSockDir = process.env.PI_TROOP_SOCK_DIR;
     const sockDir = makeTempDir("p2-sock-");
@@ -1114,8 +716,8 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     const { repoRoot, cacheRoot } = initTempGitRepo();
     const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
 
-    const draft: ScoutDraft = {
-      swarmRecommendation: { recommended: true, rationale: "RPC detached test" },
+    const plan: CreateFromPlanInput = {
+      goal: "RPC detached test",
       contractsMarkdown: "# Contracts v1\n",
       tasks: [
         {
@@ -1143,10 +745,6 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
           acceptanceCriteria: ["src/w3.ts exists"],
         },
       ],
-      suggestedPerMergeVerifyCommands: [],
-      suggestedFinalVerifyCommands: [],
-      assumptions: [],
-      risks: [],
     };
 
     const alerts: string[] = [];
@@ -1157,10 +755,6 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     const runner1 = new FakeRunnerAdapter({
       supportsSteer: true,
       onSpawn: async (req, handle) => {
-        if (req.agent === "troop-scout") {
-          handle.complete({ structuredOutput: draft });
-          return;
-        }
         if (req.agent === "troop-verifier") {
           handle.complete({ structuredOutput: passVerdict() });
           return;
@@ -1211,23 +805,17 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
       return snap;
     };
 
-    const { controller: ctrl1 } = await TroopController.startScout(
-      "RPC detached test",
-      {
-        repoRoot,
-        worktreeManager: wm,
-        runner: runner1,
-        config: {
-          maxConcurrency: 2,
-          workerExecutionMode: "rpc_detached",
-          stallTimeoutMs: 150,
-        },
-        onAlert: (msg) => alerts.push(msg),
+    const ctrl1 = await startPlan(plan, {
+      repoRoot,
+      worktreeManager: wm,
+      runner: runner1,
+      config: {
+        maxConcurrency: 2,
+        workerExecutionMode: "rpc_detached",
+        stallTimeoutMs: 150,
       },
-    );
-    controllersToClose.push(ctrl1);
-
-    await ctrl1.approveAndFreeze(draft);
+      onAlert: (msg) => alerts.push(msg),
+    });
     await waitForCondition(
       () =>
         ctrl1.store.getTask("t1")?.status === "running" &&
@@ -1419,7 +1007,10 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     const parkedAfterT2 = await ctrl2.waitUntilSettled();
     assert.equal(parkedAfterT2.status, "paused");
     assert.equal(parkedAfterT2.pauseReason, "proposal_review");
-    await ctrl2.rejectProposal(propRes.proposal.id, "Not needed");
+    const rejectRes = await ctrl2.mutateDag({
+      rejectProposals: [{ proposalId: propRes.proposal.id, reason: "Not needed" }],
+    });
+    assert.equal(rejectRes.ok, true);
     await ctrl2.resume();
     const finished = await ctrl2.waitUntilSettled();
     assert.equal(finished.status, "completed");
@@ -1438,41 +1029,27 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     // --- Part A: pause({ stopActive: true }) stops re-attached worker on paused(recovered) preserving pauseReason ---
     const { repoRoot, cacheRoot } = initTempGitRepo();
     const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
-    const draft1: ScoutDraft = {
-      swarmRecommendation: { recommended: true, rationale: "Single task" },
-      contractsMarkdown: "# Contracts v1\n",
-      tasks: [
-        {
-          id: "t1",
-          title: "Detached worker",
-          description: "Runs detached",
-          dependsOn: [],
-          ownedPaths: ["src/a.ts"],
-          acceptanceCriteria: ["src/a.ts exists"],
-        },
-      ],
-      suggestedPerMergeVerifyCommands: [],
-      suggestedFinalVerifyCommands: [],
-      assumptions: [],
-      risks: [],
-    };
-
-    const runnerA1 = new FakeRunnerAdapter({
-      supportsSteer: true,
-      onSpawn: (req, handle) => {
-        if (req.agent === "troop-scout") {
-          handle.complete({ structuredOutput: draft1 });
-        }
+    const tasks1: CreateFromPlanTaskInput[] = [
+      {
+        id: "t1",
+        title: "Detached worker",
+        description: "Runs detached",
+        dependsOn: [],
+        ownedPaths: ["src/a.ts"],
+        acceptanceCriteria: ["src/a.ts exists"],
       },
-    });
-    const { controller: cA1 } = await TroopController.startScout("Pause stopActive", {
-      repoRoot,
-      worktreeManager: wm,
-      runner: runnerA1,
-      config: { workerExecutionMode: "rpc_detached" },
-    });
-    controllersToClose.push(cA1);
-    await cA1.approveAndFreeze(draft1);
+    ];
+
+    const runnerA1 = new FakeRunnerAdapter({ supportsSteer: true });
+    const cA1 = await startPlan(
+      { goal: "Pause stopActive", contractsMarkdown: "# Contracts v1\n", tasks: tasks1 },
+      {
+        repoRoot,
+        worktreeManager: wm,
+        runner: runnerA1,
+        config: { workerExecutionMode: "rpc_detached" },
+      },
+    );
     await waitForCondition(
       () => cA1.store.getTask("t1")?.status === "running" && Boolean(cA1.store.getTask("t1")?.activeRunId),
     );
@@ -1522,10 +1099,6 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
       // even though this run uses workerExecutionMode: "delegation".
       supportsSteer: true,
       onSpawn: async (req, handle) => {
-        if (req.agent === "troop-scout") {
-          handle.complete({ structuredOutput: draft1 });
-          return;
-        }
         if (req.agent === "troop-verifier") {
           verifierHandle = handle;
           return;
@@ -1546,19 +1119,20 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
       },
     });
 
-    const { controller: cB } = await TroopController.startScout("Delegation checks", {
-      repoRoot: repo2,
-      worktreeManager: wm2,
-      runner: runnerB,
-      config: {
-        workerExecutionMode: "delegation",
-        proposalPolicy: "human_gate",
-        stallTimeoutMs: 60,
+    const cB = await startPlan(
+      { goal: "Delegation checks", contractsMarkdown: "# Contracts v1\n", tasks: tasks1 },
+      {
+        repoRoot: repo2,
+        worktreeManager: wm2,
+        runner: runnerB,
+        config: {
+          workerExecutionMode: "delegation",
+          proposalPolicy: "human_gate",
+          stallTimeoutMs: 60,
+        },
+        onAlert: (msg) => alerts2.push(msg),
       },
-      onAlert: (msg) => alerts2.push(msg),
-    });
-    controllersToClose.push(cB);
-    await cB.approveAndFreeze(draft1);
+    );
     await waitForCondition(() => workerSpawnCount === 1);
 
     // Fix 4b: Proposal posted by still-running t1 is NOT yet counted as actionable!
@@ -1609,10 +1183,6 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     const wm3 = await WorktreeManager.create(repo3, { cacheRoot: cache3 });
     const runnerC = new FakeRunnerAdapter({
       onSpawn: (req, handle) => {
-        if (req.agent === "troop-scout") {
-          handle.complete({ structuredOutput: draft1 });
-          return;
-        }
         if (req.agent === "troop-verifier") {
           handle.complete({ structuredOutput: passVerdict() });
           return;
@@ -1621,13 +1191,14 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
         handle.complete({ output: "done" });
       },
     });
-    const { controller: cC } = await TroopController.startScout("Stale merge bounce", {
-      repoRoot: repo3,
-      worktreeManager: wm3,
-      runner: runnerC,
-    });
-    controllersToClose.push(cC);
-    await cC.approveAndFreeze(draft1);
+    const cC = await startPlan(
+      { goal: "Stale merge bounce", contractsMarkdown: "# Contracts v1\n", tasks: tasks1 },
+      {
+        repoRoot: repo3,
+        worktreeManager: wm3,
+        runner: runnerC,
+      },
+    );
     await cC.pause({ stopActive: true });
     await cC.waitUntilSettled();
 
@@ -1678,33 +1249,21 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     // --- Part A: Adopted rpc_detached worker completes silently (no runner event) and is rescued by reattach poller ---
     const { repoRoot: repoA, cacheRoot: cacheA } = initTempGitRepo();
     const wmA = await WorktreeManager.create(repoA, { cacheRoot: cacheA });
-    const draftA: ScoutDraft = {
-      swarmRecommendation: { recommended: true, rationale: "Reattach poll test" },
-      contractsMarkdown: "# Contracts v1\n",
-      tasks: [
-        {
-          id: "t1",
-          title: "Adopted detached worker",
-          description: "Completes after reload without emitting async-complete",
-          dependsOn: [],
-          ownedPaths: ["src/reattached.ts"],
-          acceptanceCriteria: ["src/reattached.ts exists"],
-        },
-      ],
-      suggestedPerMergeVerifyCommands: [],
-      suggestedFinalVerifyCommands: [],
-      assumptions: [],
-      risks: [],
-    };
+    const tasksA: CreateFromPlanTaskInput[] = [
+      {
+        id: "t1",
+        title: "Adopted detached worker",
+        description: "Completes after reload without emitting async-complete",
+        dependsOn: [],
+        ownedPaths: ["src/reattached.ts"],
+        acceptanceCriteria: ["src/reattached.ts exists"],
+      },
+    ];
 
     let a1ActivitySeq = 1;
     const runnerA1 = new FakeRunnerAdapter({
       supportsSteer: true,
-      onSpawn: (req, handle) => {
-        if (req.agent === "troop-scout") {
-          handle.complete({ structuredOutput: draftA });
-          return;
-        }
+      onSpawn: (req) => {
         // Leave t1 running across shutdown()
         writeRelFile(req.cwd, "src/reattached.ts", "export const reattached = 1;\n");
       },
@@ -1725,8 +1284,8 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
       return snap;
     };
 
-    const { controller: ctrlA1 } = await TroopController.startScout(
-      "Reattach poller test",
+    const ctrlA1 = await startPlan(
+      { goal: "Reattach poller test", contractsMarkdown: "# Contracts v1\n", tasks: tasksA },
       {
         repoRoot: repoA,
         worktreeManager: wmA,
@@ -1737,8 +1296,6 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
         },
       },
     );
-    controllersToClose.push(ctrlA1);
-    await ctrlA1.approveAndFreeze(draftA);
     await waitForCondition(
       () =>
         ctrlA1.store.getTask("t1")?.status === "running" &&
@@ -1832,16 +1389,9 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     // --- Part B: Adopted rpc_detached worker vanishes (status -> unknown) -> synthesized failed & retried ---
     const { repoRoot: repoB, cacheRoot: cacheB } = initTempGitRepo();
     const wmB = await WorktreeManager.create(repoB, { cacheRoot: cacheB });
-    const runnerB1 = new FakeRunnerAdapter({
-      supportsSteer: true,
-      onSpawn: (req, handle) => {
-        if (req.agent === "troop-scout") {
-          handle.complete({ structuredOutput: draftA });
-        }
-      },
-    });
-    const { controller: ctrlB1 } = await TroopController.startScout(
-      "Reattach unknown test",
+    const runnerB1 = new FakeRunnerAdapter({ supportsSteer: true });
+    const ctrlB1 = await startPlan(
+      { goal: "Reattach unknown test", contractsMarkdown: "# Contracts v1\n", tasks: tasksA },
       {
         repoRoot: repoB,
         worktreeManager: wmB,
@@ -1849,8 +1399,6 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
         config: { workerExecutionMode: "rpc_detached" },
       },
     );
-    controllersToClose.push(ctrlB1);
-    await ctrlB1.approveAndFreeze(draftA);
     await waitForCondition(
       () =>
         ctrlB1.store.getTask("t1")?.status === "running" &&
@@ -1907,10 +1455,6 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     const runnerC = new FakeRunnerAdapter({
       supportsSteer: true,
       onSpawn: (req, handle) => {
-        if (req.agent === "troop-scout") {
-          handle.complete({ structuredOutput: draftA });
-          return;
-        }
         if (req.agent === "troop-verifier") {
           handle.complete({ structuredOutput: passVerdict() });
           return;
@@ -1925,8 +1469,8 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
       },
     });
 
-    const { controller: ctrlC } = await TroopController.startScout(
-      "Stall rescue test",
+    const ctrlC = await startPlan(
+      { goal: "Stall rescue test", contractsMarkdown: "# Contracts v1\n", tasks: tasksA },
       {
         repoRoot: repoC,
         worktreeManager: wmC,
@@ -1938,8 +1482,6 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
         onAlert: (msg) => alertsC.push(msg),
       },
     );
-    controllersToClose.push(ctrlC);
-    await ctrlC.approveAndFreeze(draftA);
 
     const finishedC = await ctrlC.waitUntilSettled();
     assert.equal(finishedC.status, "completed");
@@ -1957,8 +1499,8 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     const { repoRoot, cacheRoot } = initTempGitRepo();
     const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
 
-    const draft: ScoutDraft = {
-      swarmRecommendation: { recommended: true, rationale: "Observability E2E" },
+    const plan: CreateFromPlanInput = {
+      goal: "Observability test",
       contractsMarkdown: "# Contracts v1\n- Write src/obs.ts\n",
       tasks: [
         {
@@ -1968,13 +1510,8 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
           dependsOn: [],
           ownedPaths: ["src/obs.ts", "src/obs2.ts", "src/obs3.ts"],
           acceptanceCriteria: ["src/obs.ts exists", "exports obs"],
-          verifyCommands: ["node -e 'process.exit(0)'"],
         },
       ],
-      suggestedPerMergeVerifyCommands: [],
-      suggestedFinalVerifyCommands: [],
-      assumptions: [],
-      risks: [],
     };
 
     let workerHandle: ReturnType<FakeRunnerAdapter["getHandle"]> | undefined;
@@ -1985,10 +1522,6 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
 
     const runner = new FakeRunnerAdapter({
       onSpawn: (req, handle) => {
-        if (req.agent === "troop-scout") {
-          handle.complete({ structuredOutput: draft });
-          return;
-        }
         if (req.agent === "troop-verifier") {
           verifierHandle = handle;
           return;
@@ -1998,19 +1531,17 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
       },
     });
 
-    const { controller } = await TroopController.startScout(
-      "Observability test",
-      {
-        repoRoot,
-        worktreeManager: wm,
-        runner,
-        config: { stallTimeoutMs: 120 },
-        onAlert: (message, level) => alerts.push({ message, level }),
-        onStateChange: (snap) => snapshots.push(snap),
+    const controller = await startPlan(plan, {
+      repoRoot,
+      worktreeManager: wm,
+      runner,
+      config: {
+        stallTimeoutMs: 120,
+        perMergeVerifyCommands: ["node -e 'process.exit(0)'"],
       },
-    );
-    controllersToClose.push(controller);
-    await controller.approveAndFreeze(draft);
+      onAlert: (message, level) => alerts.push({ message, level }),
+      onStateChange: (snap) => snapshots.push(snap),
+    });
 
     await waitForCondition(() => Boolean(workerHandle));
 
@@ -2145,8 +1676,9 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     // 5. resume({ worktreeSetupCommand }) persists updated config, clears stale lastDiagnostic, and clears setup_required pause
     const { repoRoot: repo2, cacheRoot: cache2 } = initTempGitRepo();
     const wm2 = await WorktreeManager.create(repo2, { cacheRoot: cache2 });
-    const draft2: ScoutDraft = {
-      ...draft,
+    const plan2: CreateFromPlanInput = {
+      goal: "Setup resume test",
+      contractsMarkdown: plan.contractsMarkdown,
       tasks: [
         {
           id: "t1",
@@ -2155,7 +1687,6 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
           dependsOn: [],
           ownedPaths: ["src/obs.ts"],
           acceptanceCriteria: ["src/obs.ts exists"],
-          skipVerifier: true,
         },
       ],
     };
@@ -2163,24 +1694,16 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     let c2WorkerCwd = "";
     const runner2 = new FakeRunnerAdapter({
       onSpawn: (req, handle) => {
-        if (req.agent === "troop-scout") {
-          handle.complete({ structuredOutput: draft2 });
-          return;
-        }
         c2WorkerHandle = handle;
         c2WorkerCwd = req.cwd;
       },
     });
-    const { controller: c2 } = await TroopController.startScout(
-      "Setup resume test",
-      {
-        repoRoot: repo2,
-        worktreeManager: wm2,
-        runner: runner2,
-      },
-    );
-    controllersToClose.push(c2);
-    await c2.approveAndFreeze(draft2);
+    const c2 = await startPlan(plan2, {
+      repoRoot: repo2,
+      worktreeManager: wm2,
+      runner: runner2,
+      config: { verifierPolicy: "off" },
+    });
     await waitForCondition(() => Boolean(c2WorkerHandle));
     await c2.pause({ stopActive: true, reason: "setup_required" });
     await c2.waitUntilSettled();
@@ -2250,8 +1773,8 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
       const { repoRoot, cacheRoot } = initTempGitRepo();
       const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
 
-      const initialDraft: ScoutDraft = {
-        swarmRecommendation: { recommended: true, rationale: "auto final_verify" },
+      const plan: CreateFromPlanInput = {
+        goal: "Auto final verify heal",
         contractsMarkdown: "# Contracts\n- Create src/app.ts\n",
         tasks: [
           {
@@ -2261,33 +1784,8 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
             dependsOn: [],
             ownedPaths: ["src/app.ts"],
             acceptanceCriteria: ["src/app.ts exists"],
-            skipVerifier: true,
           },
         ],
-        suggestedPerMergeVerifyCommands: [],
-        suggestedFinalVerifyCommands: [
-          `node -e "const fs=require('node:fs'); if(!fs.existsSync('src/fix.ts')) { console.error('MISSING_FINAL_FIX'); process.exit(1); }"`,
-        ],
-        assumptions: [],
-        risks: [],
-      };
-      const remediationDraft: ScoutDraft = {
-        swarmRecommendation: { recommended: true, rationale: "add fix" },
-        contractsMarkdown: "# Contracts\n- Remediation\n",
-        tasks: [
-          {
-            id: "t_rem_1",
-            title: "Add src/fix.ts",
-            description: "Create src/fix.ts",
-            dependsOn: [],
-            ownedPaths: ["src/fix.ts"],
-            acceptanceCriteria: ["src/fix.ts exists"],
-          },
-        ],
-        suggestedPerMergeVerifyCommands: [],
-        suggestedFinalVerifyCommands: [],
-        assumptions: [],
-        risks: [],
       };
 
       let scoutCalls = 0;
@@ -2295,9 +1793,7 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
         onSpawn: (req, handle) => {
           if (req.agent === "troop-scout") {
             scoutCalls++;
-            handle.complete({
-              structuredOutput: scoutCalls === 1 ? initialDraft : remediationDraft,
-            });
+            handle.fail("unexpected scout spawn");
             return;
           }
           if (req.agent === "troop-verifier") {
@@ -2314,17 +1810,21 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
         },
       });
 
-      const { controller, draft } = await TroopController.startScout(
-        "Auto final verify heal",
-        { repoRoot, worktreeManager: wm, runner },
-      );
-      controllersToClose.push(controller);
-      await controller.approveAndFreeze(draft);
+      const controller = await startPlan(plan, {
+        repoRoot,
+        worktreeManager: wm,
+        runner,
+        config: {
+          finalVerifyCommands: [
+            `node -e "const fs=require('node:fs'); if(!fs.existsSync('src/fix.ts')) { console.error('MISSING_FINAL_FIX'); process.exit(1); }"`,
+          ],
+        },
+      });
 
       const paused = await controller.waitUntilSettled();
       assert.equal(paused.status, "paused");
       assert.equal(paused.pauseReason, "final_verify_failed");
-      assert.equal(scoutCalls, 1, "Must not spawn hidden diagnose scout");
+      assert.equal(scoutCalls, 0, "Must not spawn hidden diagnose scout");
       const triage = controller.getSnapshot().triageContext;
       assert.ok(triage);
       assert.equal(triage.remediationsRemaining, 2);
@@ -2359,8 +1859,8 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
       const { repoRoot, cacheRoot } = initTempGitRepo();
       const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
 
-      const initialDraft: ScoutDraft = {
-        swarmRecommendation: { recommended: true, rationale: "stagnation" },
+      const plan: CreateFromPlanInput = {
+        goal: "Stagnation breaker test",
         contractsMarkdown: "# Contracts\n",
         tasks: [
           {
@@ -2370,15 +1870,8 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
             dependsOn: [],
             ownedPaths: ["src/app.ts"],
             acceptanceCriteria: ["ok"],
-            skipVerifier: true,
           },
         ],
-        suggestedPerMergeVerifyCommands: [],
-        suggestedFinalVerifyCommands: [
-          `node -e "console.error('REPEAT_ERR at ' + new Date().toISOString() + ' 42ms'); process.exit(1);"`,
-        ],
-        assumptions: [],
-        risks: [],
       };
 
       let scoutCalls = 0;
@@ -2386,7 +1879,7 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
         onSpawn: (req, handle) => {
           if (req.agent === "troop-scout") {
             scoutCalls++;
-            handle.complete({ structuredOutput: initialDraft });
+            handle.fail("unexpected scout spawn");
             return;
           }
           if (req.agent === "troop-verifier") {
@@ -2403,17 +1896,17 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
         },
       });
 
-      const { controller, draft } = await TroopController.startScout(
-        "Stagnation breaker test",
-        {
-          repoRoot,
-          worktreeManager: wm,
-          runner,
-          config: { maxAutoRemediations: 2 },
+      const controller = await startPlan(plan, {
+        repoRoot,
+        worktreeManager: wm,
+        runner,
+        config: {
+          maxAutoRemediations: 2,
+          finalVerifyCommands: [
+            `node -e "console.error('REPEAT_ERR at ' + new Date().toISOString() + ' 42ms'); process.exit(1);"`,
+          ],
         },
-      );
-      controllersToClose.push(controller);
-      await controller.approveAndFreeze(draft);
+      });
 
       const paused1 = await controller.waitUntilSettled();
       assert.equal(paused1.status, "paused");
@@ -2440,7 +1933,7 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
       assert.equal(paused.status, "paused");
       assert.equal(paused.pauseReason, "final_verify_failed");
       assert.equal(paused.autoRemediationsUsed, 1);
-      assert.equal(scoutCalls, 1);
+      assert.equal(scoutCalls, 0);
       assert.equal(controller.getSnapshot().triageContext?.stagnated, true);
       assert.equal(
         controller.getSnapshot().triageContext?.humanDecisionRequired,
@@ -2480,8 +1973,8 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
     {
       const { repoRoot, cacheRoot } = initTempGitRepo();
       const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
-      const initialDraft: ScoutDraft = {
-        swarmRecommendation: { recommended: true, rationale: "sec" },
+      const plan: CreateFromPlanInput = {
+        goal: "Fail-closed remediation test",
         contractsMarkdown: "# Contracts\n",
         tasks: [
           {
@@ -2491,32 +1984,26 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
             dependsOn: [],
             ownedPaths: ["src/app.ts"],
             acceptanceCriteria: ["ok"],
-            skipVerifier: true,
           },
         ],
-        suggestedPerMergeVerifyCommands: [],
-        suggestedFinalVerifyCommands: [`node -e "process.exit(1)"`],
-        assumptions: [],
-        risks: [],
       };
 
       const runner = new FakeRunnerAdapter({
         onSpawn: (req, handle) => {
-          if (req.agent === "troop-scout") {
-            handle.complete({ structuredOutput: initialDraft });
-            return;
-          }
           writeRelFile(req.cwd, "src/app.ts", "export const a = 1;\n");
           handle.complete();
         },
       });
 
-      const { controller, draft } = await TroopController.startScout(
-        "Fail-closed remediation test",
-        { repoRoot, worktreeManager: wm, runner },
-      );
-      controllersToClose.push(controller);
-      await controller.approveAndFreeze(draft);
+      const controller = await startPlan(plan, {
+        repoRoot,
+        worktreeManager: wm,
+        runner,
+        config: {
+          verifierPolicy: "off",
+          finalVerifyCommands: [`node -e "process.exit(1)"`],
+        },
+      });
 
       const paused = await controller.waitUntilSettled();
       assert.equal(paused.status, "paused");
@@ -2546,8 +2033,8 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
     {
       const { repoRoot, cacheRoot } = initTempGitRepo();
       const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
-      const initialDraft: ScoutDraft = {
-        swarmRecommendation: { recommended: true, rationale: "budget" },
+      const plan: CreateFromPlanInput = {
+        goal: "Budget-gated auto-remediation",
         contractsMarkdown: "# Contracts\n",
         tasks: [
           {
@@ -2557,48 +2044,39 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
             dependsOn: [],
             ownedPaths: ["src/app.ts"],
             acceptanceCriteria: ["ok"],
-            skipVerifier: true,
           },
         ],
-        suggestedPerMergeVerifyCommands: [],
-        suggestedFinalVerifyCommands: [`node -e "process.exit(1)"`],
-        assumptions: [],
-        risks: [],
       };
       let scoutCalls = 0;
       const runner = new FakeRunnerAdapter({
         onSpawn: (req, handle) => {
           if (req.agent === "troop-scout") {
             scoutCalls++;
-            handle.complete({
-              structuredOutput: initialDraft,
-              usage: { inputTokens: 10, outputTokens: 10, costUsd: 0.05 },
-            });
+            handle.fail("unexpected scout spawn");
             return;
           }
           writeRelFile(req.cwd, "src/app.ts", "export const a = 1;\n");
           handle.complete({
-            usage: { inputTokens: 10, outputTokens: 10, costUsd: 0.05 },
+            usage: { inputTokens: 10, outputTokens: 10, costUsd: 0.10 },
           });
         },
       });
 
-      const { controller, draft } = await TroopController.startScout(
-        "Budget-gated auto-remediation",
-        {
-          repoRoot,
-          worktreeManager: wm,
-          runner,
-          config: { maxBudgetUsd: 0.10 },
+      const controller = await startPlan(plan, {
+        repoRoot,
+        worktreeManager: wm,
+        runner,
+        config: {
+          maxBudgetUsd: 0.10,
+          verifierPolicy: "off",
+          finalVerifyCommands: [`node -e "process.exit(1)"`],
         },
-      );
-      controllersToClose.push(controller);
-      await controller.approveAndFreeze(draft);
+      });
 
       const paused = await controller.waitUntilSettled();
       assert.equal(paused.status, "paused");
       assert.equal(paused.pauseReason, "final_verify_failed");
-      assert.equal(scoutCalls, 1, "Must NOT spawn diagnose scout past maxBudgetUsd");
+      assert.equal(scoutCalls, 0, "Must NOT spawn diagnose scout past maxBudgetUsd");
       assert.equal(
         controller.getSnapshot().triageContext?.humanDecisionRequired,
         true,
@@ -2625,8 +2103,8 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
     const { repoRoot, cacheRoot } = initTempGitRepo();
     const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
 
-    const initialDraft: ScoutDraft = {
-      swarmRecommendation: { recommended: true, rationale: "esc" },
+    const plan: CreateFromPlanInput = {
+      goal: "Auto verifier_escalation pair cap",
       contractsMarkdown: "# Contracts\n",
       tasks: [
         {
@@ -2638,28 +2116,6 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
           acceptanceCriteria: ["ok"],
         },
       ],
-      suggestedPerMergeVerifyCommands: [],
-      suggestedFinalVerifyCommands: [],
-      assumptions: [],
-      risks: [],
-    };
-    const fixDraft: ScoutDraft = {
-      swarmRecommendation: { recommended: true, rationale: "fix upstream" },
-      contractsMarkdown: "# Contracts\n",
-      tasks: [
-        {
-          id: "t_up_fix",
-          title: "Fix upstream helper",
-          description: "Write src/upstream.ts",
-          dependsOn: [],
-          ownedPaths: ["src/upstream.ts"],
-          acceptanceCriteria: ["ok"],
-        },
-      ],
-      suggestedPerMergeVerifyCommands: [],
-      suggestedFinalVerifyCommands: [],
-      assumptions: [],
-      risks: [],
     };
 
     let scoutCalls = 0;
@@ -2668,9 +2124,7 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
       onSpawn: (req, handle) => {
         if (req.agent === "troop-scout") {
           scoutCalls++;
-          handle.complete({
-            structuredOutput: scoutCalls === 1 ? initialDraft : fixDraft,
-          });
+          handle.fail("unexpected scout spawn");
           return;
         }
         if (req.agent === "troop-verifier") {
@@ -2725,22 +2179,17 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
       },
     });
 
-    const { controller, draft } = await TroopController.startScout(
-      "Auto verifier_escalation pair cap",
-      {
-        repoRoot,
-        worktreeManager: wm,
-        runner,
-        config: { maxAutoRemediations: 2 },
-      },
-    );
-    controllersToClose.push(controller);
-    await controller.approveAndFreeze(draft);
+    const controller = await startPlan(plan, {
+      repoRoot,
+      worktreeManager: wm,
+      runner,
+      config: { maxAutoRemediations: 2 },
+    });
 
     const paused1 = await controller.waitUntilSettled();
     assert.equal(paused1.status, "paused");
     assert.equal(paused1.pauseReason, "verifier_escalation");
-    assert.equal(scoutCalls, 1);
+    assert.equal(scoutCalls, 0);
     assert.equal(controller.getSnapshot().triageContext?.humanDecisionRequired, false);
 
     // Main-window autonomous triage splices t_up_fix before queued t1 via mutateDag
@@ -2767,15 +2216,15 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
     assert.equal(controller.store.getTask("t_up_fix")?.status, "integrated");
     assert.ok(controller.store.getTask("t1")!.dependsOn.includes("t_up_fix"));
     assert.equal(paused.autoRemediationsUsed, 1);
-    assert.equal(scoutCalls, 1);
+    assert.equal(scoutCalls, 0);
   });
 
-  it("3. auto-remediates task_failed once per failing task and allows manual diagnose() on task_failed", async () => {
+  it("3. auto-remediates task_failed via mutateDag with prerequisite splicing and atomic retry", async () => {
     const { repoRoot, cacheRoot } = initTempGitRepo();
     const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
 
-    const initialDraft: ScoutDraft = {
-      swarmRecommendation: { recommended: true, rationale: "task_failed" },
+    const plan: CreateFromPlanInput = {
+      goal: "Auto task_failed heal",
       contractsMarkdown: "# Contracts\n",
       tasks: [
         {
@@ -2785,7 +2234,6 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
           dependsOn: [],
           ownedPaths: ["src/t1.ts"],
           acceptanceCriteria: ["ok"],
-          skipVerifier: true,
         },
         {
           id: "t2",
@@ -2794,31 +2242,8 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
           dependsOn: ["t1"],
           ownedPaths: ["src/t2.ts"],
           acceptanceCriteria: ["ok"],
-          skipVerifier: true,
         },
       ],
-      suggestedPerMergeVerifyCommands: [],
-      suggestedFinalVerifyCommands: [],
-      assumptions: [],
-      risks: [],
-    };
-    const prereqDraft: ScoutDraft = {
-      swarmRecommendation: { recommended: true, rationale: "prereq" },
-      contractsMarkdown: "# Contracts\n",
-      tasks: [
-        {
-          id: "t_prereq",
-          title: "Add prerequisite",
-          description: "Write src/prereq.ts",
-          dependsOn: [],
-          ownedPaths: ["src/prereq.ts"],
-          acceptanceCriteria: ["ok"],
-        },
-      ],
-      suggestedPerMergeVerifyCommands: [],
-      suggestedFinalVerifyCommands: [],
-      assumptions: [],
-      risks: [],
     };
 
     let scoutCalls = 0;
@@ -2827,9 +2252,7 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
       onSpawn: (req, handle) => {
         if (req.agent === "troop-scout") {
           scoutCalls++;
-          handle.complete({
-            structuredOutput: scoutCalls === 1 ? initialDraft : prereqDraft,
-          });
+          handle.fail("unexpected scout spawn");
           return;
         }
         if (req.agent === "troop-verifier") {
@@ -2858,22 +2281,17 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
       },
     });
 
-    const { controller, draft } = await TroopController.startScout(
-      "Auto task_failed heal",
-      {
-        repoRoot,
-        worktreeManager: wm,
-        runner,
-        config: { maxRetriesPerTask: 0, maxAutoRemediations: 2 },
-      },
-    );
-    controllersToClose.push(controller);
-    await controller.approveAndFreeze(draft);
+    const controller = await startPlan(plan, {
+      repoRoot,
+      worktreeManager: wm,
+      runner,
+      config: { maxRetriesPerTask: 0, maxAutoRemediations: 2 },
+    });
 
     const paused1 = await controller.waitUntilSettled();
     assert.equal(paused1.status, "paused");
     assert.equal(paused1.pauseReason, "task_failed");
-    assert.equal(scoutCalls, 1);
+    assert.equal(scoutCalls, 0);
     const triage1 = controller.getSnapshot().triageContext;
     assert.ok(triage1);
     assert.equal(triage1.failedTasks.length, 1);
@@ -2904,47 +2322,14 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
     assert.equal(controller.store.getTask("t_prereq")?.status, "integrated");
     assert.equal(controller.store.getTask("t1")?.status, "integrated");
     assert.equal(controller.store.getTask("t2")?.status, "integrated");
-
-    // Also verify manual diagnose() is now allowed when paused on task_failed
-    const { repoRoot: repo2, cacheRoot: cache2 } = initTempGitRepo();
-    const wm2 = await WorktreeManager.create(repo2, { cacheRoot: cache2 });
-    let scout2Calls = 0;
-    const runner2 = new FakeRunnerAdapter({
-      onSpawn: (req, handle) => {
-        if (req.agent === "troop-scout") {
-          scout2Calls++;
-          handle.complete({
-            structuredOutput: scout2Calls === 1 ? initialDraft : prereqDraft,
-          });
-          return;
-        }
-        handle.fail("always fails");
-      },
-    });
-    const { controller: c2, draft: d2 } = await TroopController.startScout(
-      "Manual diagnose on task_failed",
-      {
-        repoRoot: repo2,
-        worktreeManager: wm2,
-        runner: runner2,
-        config: { maxRetriesPerTask: 0, maxAutoRemediations: 0 },
-      },
-    );
-    controllersToClose.push(c2);
-    await c2.approveAndFreeze(d2);
-    const paused2 = await c2.waitUntilSettled();
-    assert.equal(paused2.status, "paused");
-    assert.equal(paused2.pauseReason, "task_failed");
-    const diag2 = await c2.diagnose();
-    assert.equal(diag2.tasks[0]?.id, "t_prereq");
   });
 
   it("4. deterministically auto-amends additive contract_amendment when 0 integrated tasks are stale and pauses at cap or when >=1 integrated task exists", async () => {
     const { repoRoot, cacheRoot } = initTempGitRepo();
     const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
 
-    const initialDraft: ScoutDraft = {
-      swarmRecommendation: { recommended: true, rationale: "auto amend" },
+    const plan: CreateFromPlanInput = {
+      goal: "Additive auto-amendment test",
       contractsMarkdown: "# Contracts v1\n- `export interface Foo { id: string }`\n",
       tasks: [
         {
@@ -2954,7 +2339,6 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
           dependsOn: [],
           ownedPaths: ["src/a.ts"],
           acceptanceCriteria: ["ok"],
-          skipVerifier: true,
         },
         {
           id: "t2",
@@ -2963,21 +2347,14 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
           dependsOn: ["t1"],
           ownedPaths: ["src/b.ts"],
           acceptanceCriteria: ["ok"],
-          skipVerifier: true,
         },
       ],
-      suggestedPerMergeVerifyCommands: [],
-      suggestedFinalVerifyCommands: [],
-      assumptions: [],
-      risks: [],
     };
 
-    const amendDraft: ContractAmendmentDraft = {
+    const amendSpec = {
       summary: "Add optional tag field to Foo",
       amendedContractsMarkdown:
         "# Contracts v2\n- `export interface Foo { id: string; tag?: string }`\n",
-      reconciliationTasks: [],
-      staleTaskDispositions: [],
     };
 
     let scoutCalls = 0;
@@ -2986,9 +2363,7 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
       onSpawn: async (req, handle) => {
         if (req.agent === "troop-scout") {
           scoutCalls++;
-          handle.complete({
-            structuredOutput: scoutCalls === 1 ? initialDraft : amendDraft,
-          });
+          handle.fail("unexpected scout spawn");
           return;
         }
         const taskId = req.nodeId.split(":")[0];
@@ -3023,24 +2398,19 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
       },
     });
 
-    const { controller, draft } = await TroopController.startScout(
-      "Additive auto-amendment test",
-      {
-        repoRoot,
-        worktreeManager: wm,
-        runner,
-        config: { maxAutoAmendments: 2 },
-      },
-    );
-    controllersToClose.push(controller);
-    await controller.approveAndFreeze(draft);
+    const controller = await startPlan(plan, {
+      repoRoot,
+      worktreeManager: wm,
+      runner,
+      config: { maxAutoAmendments: 2, verifierPolicy: "off" },
+    });
 
     // t1's blocker at 0/2 integrated pauses with triageContext; main window applies amendment
     const paused1 = await controller.waitUntilSettled();
     assert.equal(paused1.status, "paused");
     assert.equal(paused1.pauseReason, "contract_amendment");
     assert.equal(paused1.contractVersion, 1);
-    assert.equal(scoutCalls, 1);
+    assert.equal(scoutCalls, 0);
     const triage1 = controller.getSnapshot().triageContext;
     assert.ok(triage1);
     assert.equal(triage1.pendingContractBlockers.length, 1);
@@ -3048,8 +2418,8 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
 
     const amend1 = await controller.mutateDag({
       amendContracts: {
-        contracts: amendDraft.amendedContractsMarkdown,
-        summary: amendDraft.summary,
+        contracts: amendSpec.amendedContractsMarkdown,
+        summary: amendSpec.summary,
       },
       resume: true,
       isAutonomousTurn: true,
@@ -3064,7 +2434,7 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
     assert.equal(paused.contractVersion, 2);
     assert.equal(paused.autoAmendmentsUsed, 1);
     assert.equal(controller.store.getTask("t1")?.status, "integrated");
-    assert.equal(scoutCalls, 1, "Must NOT spawn hidden amend scout");
+    assert.equal(scoutCalls, 0, "Must NOT spawn hidden amend scout");
 
     // Breaking amendment while t1 is integrated requires explicit allowBreaking confirmation
     const breakingAttempt = await controller.mutateDag({
@@ -3123,8 +2493,8 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
         return origProvision(wtPath, cfg, opts);
       };
 
-      const draft: ScoutDraft = {
-        swarmRecommendation: { recommended: true, rationale: "step3 block" },
+      const plan: CreateFromPlanInput = {
+        goal: "Step 3 setup_required routing",
         contractsMarkdown: "# Contracts\n",
         tasks: [
           {
@@ -3134,36 +2504,26 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
             dependsOn: [],
             ownedPaths: ["sync-server/src/a.ts"],
             acceptanceCriteria: ["ok"],
-            skipVerifier: true,
           },
         ],
-        suggestedPerMergeVerifyCommands: ["node -e 'process.exit(0)'"],
-        suggestedFinalVerifyCommands: [],
-        assumptions: [],
-        risks: [],
       };
       const runner = new FakeRunnerAdapter({
         onSpawn: (req, handle) => {
-          if (req.agent === "troop-scout") {
-            handle.complete({ structuredOutput: draft });
-            return;
-          }
           writeRelFile(req.cwd, "sync-server/src/a.ts", "export const a = 2;\n");
           handle.complete();
         },
       });
 
-      const { controller, draft: scouted } = await TroopController.startScout(
-        "Step 3 setup_required routing",
-        {
-          repoRoot,
-          worktreeManager: wm,
-          runner,
-          config: { worktreeNodeModulesMode: "symlink" },
+      const controller = await startPlan(plan, {
+        repoRoot,
+        worktreeManager: wm,
+        runner,
+        config: {
+          worktreeNodeModulesMode: "symlink",
+          verifierPolicy: "off",
+          perMergeVerifyCommands: ["node -e 'process.exit(0)'"],
         },
-      );
-      controllersToClose.push(controller);
-      await controller.approveAndFreeze(scouted);
+      });
 
       const paused = await controller.waitUntilSettled();
       assert.equal(paused.status, "paused");
@@ -3188,8 +2548,8 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
         return origProvision(wtPath, cfg, opts);
       };
 
-      const draft: ScoutDraft = {
-        swarmRecommendation: { recommended: true, rationale: "final block" },
+      const plan: CreateFromPlanInput = {
+        goal: "Final verify setup_required routing",
         contractsMarkdown: "# Contracts\n",
         tasks: [
           {
@@ -3199,36 +2559,26 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
             dependsOn: [],
             ownedPaths: ["sync-server/src/a.ts"],
             acceptanceCriteria: ["ok"],
-            skipVerifier: true,
           },
         ],
-        suggestedPerMergeVerifyCommands: [],
-        suggestedFinalVerifyCommands: ["node -e 'process.exit(0)'"],
-        assumptions: [],
-        risks: [],
       };
       const runner = new FakeRunnerAdapter({
         onSpawn: (req, handle) => {
-          if (req.agent === "troop-scout") {
-            handle.complete({ structuredOutput: draft });
-            return;
-          }
           writeRelFile(req.cwd, "sync-server/src/a.ts", "export const a = 2;\n");
           handle.complete();
         },
       });
 
-      const { controller, draft: scouted } = await TroopController.startScout(
-        "Final verify setup_required routing",
-        {
-          repoRoot,
-          worktreeManager: wm,
-          runner,
-          config: { worktreeNodeModulesMode: "symlink" },
+      const controller = await startPlan(plan, {
+        repoRoot,
+        worktreeManager: wm,
+        runner,
+        config: {
+          worktreeNodeModulesMode: "symlink",
+          verifierPolicy: "off",
+          finalVerifyCommands: ["node -e 'process.exit(0)'"],
         },
-      );
-      controllersToClose.push(controller);
-      await controller.approveAndFreeze(scouted);
+      });
 
       const paused = await controller.waitUntilSettled();
       assert.equal(paused.status, "paused");
@@ -3241,8 +2591,8 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
     {
       const { repoRoot, cacheRoot } = initTempGitRepo();
       const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
-      const draft: ScoutDraft = {
-        swarmRecommendation: { recommended: true, rationale: "verifier retry" },
+      const plan: CreateFromPlanInput = {
+        goal: "Verifier 2-retry recovery",
         contractsMarkdown: "# Contracts\n",
         tasks: [
           {
@@ -3254,18 +2604,10 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
             acceptanceCriteria: ["ok"],
           },
         ],
-        suggestedPerMergeVerifyCommands: [],
-        suggestedFinalVerifyCommands: [],
-        assumptions: [],
-        risks: [],
       };
       let verifierCalls = 0;
       const runner = new FakeRunnerAdapter({
         onSpawn: (req, handle) => {
-          if (req.agent === "troop-scout") {
-            handle.complete({ structuredOutput: draft });
-            return;
-          }
           if (req.agent === "troop-verifier") {
             verifierCalls++;
             if (verifierCalls <= 2) {
@@ -3280,17 +2622,12 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
         },
       });
 
-      const { controller, draft: scouted } = await TroopController.startScout(
-        "Verifier 2-retry recovery",
-        {
-          repoRoot,
-          worktreeManager: wm,
-          runner,
-          verifierRetryBackoffMs: 5,
-        },
-      );
-      controllersToClose.push(controller);
-      await controller.approveAndFreeze(scouted);
+      const controller = await startPlan(plan, {
+        repoRoot,
+        worktreeManager: wm,
+        runner,
+        verifierRetryBackoffMs: 5,
+      });
 
       const done = await controller.waitUntilSettled();
       assert.equal(done.status, "completed");
@@ -3301,8 +2638,8 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
     {
       const { repoRoot, cacheRoot } = initTempGitRepo();
       const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
-      const draft: ScoutDraft = {
-        swarmRecommendation: { recommended: true, rationale: "2-task breaker" },
+      const plan: CreateFromPlanInput = {
+        goal: "Consecutive 2-task verifier breaker",
         contractsMarkdown: "# Contracts\n",
         tasks: [
           {
@@ -3322,19 +2659,11 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
             acceptanceCriteria: ["ok"],
           },
         ],
-        suggestedPerMergeVerifyCommands: [],
-        suggestedFinalVerifyCommands: [],
-        assumptions: [],
-        risks: [],
       };
       let t1VerifyCalls = 0;
       let t2VerifyCalls = 0;
       const runner = new FakeRunnerAdapter({
         onSpawn: (req, handle) => {
-          if (req.agent === "troop-scout") {
-            handle.complete({ structuredOutput: draft });
-            return;
-          }
           if (req.agent === "troop-verifier") {
             const taskId = req.nodeId.split(":")[0];
             if (taskId === "t1") {
@@ -3360,17 +2689,12 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
         },
       });
 
-      const { controller, draft: scouted } = await TroopController.startScout(
-        "Consecutive 2-task verifier breaker",
-        {
-          repoRoot,
-          worktreeManager: wm,
-          runner,
-          verifierRetryBackoffMs: 5,
-        },
-      );
-      controllersToClose.push(controller);
-      await controller.approveAndFreeze(scouted);
+      const controller = await startPlan(plan, {
+        repoRoot,
+        worktreeManager: wm,
+        runner,
+        verifierRetryBackoffMs: 5,
+      });
 
       const paused = await controller.waitUntilSettled();
       assert.equal(paused.status, "paused");
@@ -3386,8 +2710,8 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
     {
       const { repoRoot, cacheRoot } = initTempGitRepo();
       const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
-      const draft: ScoutDraft = {
-        swarmRecommendation: { recommended: true, rationale: "cas" },
+      const plan: CreateFromPlanInput = {
+        goal: "Step 5 integrity_error test",
         contractsMarkdown: "# Contracts\n",
         tasks: [
           {
@@ -3397,13 +2721,8 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
             dependsOn: [],
             ownedPaths: ["src/a.ts"],
             acceptanceCriteria: ["ok"],
-            skipVerifier: true,
           },
         ],
-        suggestedPerMergeVerifyCommands: [],
-        suggestedFinalVerifyCommands: [],
-        assumptions: [],
-        risks: [],
       };
       wm.advanceIntegrationRefCas = async () => ({
         ok: false,
@@ -3411,21 +2730,17 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
       });
       const runner = new FakeRunnerAdapter({
         onSpawn: (req, handle) => {
-          if (req.agent === "troop-scout") {
-            handle.complete({ structuredOutput: draft });
-            return;
-          }
           writeRelFile(req.cwd, "src/a.ts", "export const a = 1;\n");
           handle.complete();
         },
       });
 
-      const { controller, draft: scouted } = await TroopController.startScout(
-        "Step 5 integrity_error test",
-        { repoRoot, worktreeManager: wm, runner },
-      );
-      controllersToClose.push(controller);
-      await controller.approveAndFreeze(scouted);
+      const controller = await startPlan(plan, {
+        repoRoot,
+        worktreeManager: wm,
+        runner,
+        config: { verifierPolicy: "off" },
+      });
 
       const paused = await controller.waitUntilSettled();
       assert.equal(paused.status, "paused");
@@ -3437,8 +2752,8 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
     {
       const { repoRoot, cacheRoot } = initTempGitRepo();
       const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
-      const draft: ScoutDraft = {
-        swarmRecommendation: { recommended: true, rationale: "reload" },
+      const plan: CreateFromPlanInput = {
+        goal: "Clean reload auto-resume",
         contractsMarkdown: "# Contracts\n",
         tasks: [
           {
@@ -3448,28 +2763,17 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
             dependsOn: [],
             ownedPaths: ["src/a.ts"],
             acceptanceCriteria: ["ok"],
-            skipVerifier: true,
           },
         ],
-        suggestedPerMergeVerifyCommands: [],
-        suggestedFinalVerifyCommands: [],
-        assumptions: [],
-        risks: [],
       };
-      const runner1 = new FakeRunnerAdapter({
-        onSpawn: (req, handle) => {
-          if (req.agent === "troop-scout") {
-            handle.complete({ structuredOutput: draft });
-          }
-          // Leave t1 running until sudden shutdown
-        },
+      // Leave t1 running until sudden shutdown
+      const runner1 = new FakeRunnerAdapter();
+      const c1 = await startPlan(plan, {
+        repoRoot,
+        worktreeManager: wm,
+        runner: runner1,
+        config: { verifierPolicy: "off" },
       });
-      const { controller: c1, draft: scouted } = await TroopController.startScout(
-        "Clean reload auto-resume",
-        { repoRoot, worktreeManager: wm, runner: runner1 },
-      );
-      controllersToClose.push(c1);
-      await c1.approveAndFreeze(scouted);
       await waitForCondition(() => c1.store.getTask("t1")?.status === "running");
       const runId = c1.runId;
       await c1.shutdown();
@@ -3507,8 +2811,8 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
     const { repoRoot, cacheRoot } = initTempGitRepo();
     const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
 
-    const draft: ScoutDraft = {
-      swarmRecommendation: { recommended: true, rationale: "2-stage stall" },
+    const plan: CreateFromPlanInput = {
+      goal: "2-stage stall watchdog test",
       contractsMarkdown: "# Contracts\n",
       tasks: [
         {
@@ -3518,7 +2822,6 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
           dependsOn: [],
           ownedPaths: ["src/wedged.ts"],
           acceptanceCriteria: ["ok"],
-          skipVerifier: true,
         },
         {
           id: "t_healthy",
@@ -3527,13 +2830,8 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
           dependsOn: [],
           ownedPaths: ["src/healthy.ts"],
           acceptanceCriteria: ["ok"],
-          skipVerifier: true,
         },
       ],
-      suggestedPerMergeVerifyCommands: [],
-      suggestedFinalVerifyCommands: [],
-      assumptions: [],
-      risks: [],
     };
 
     let wedgedCalls = 0;
@@ -3543,10 +2841,6 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
     const runner = new FakeRunnerAdapter({
       supportsSteer: true,
       onSpawn: (req, handle) => {
-        if (req.agent === "troop-scout") {
-          handle.complete({ structuredOutput: draft });
-          return;
-        }
         const taskId = req.nodeId.split(":")[0];
         if (taskId === "t_wedged") {
           wedgedCalls++;
@@ -3568,21 +2862,17 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
       },
     });
 
-    const { controller, draft: scouted } = await TroopController.startScout(
-      "2-stage stall watchdog test",
-      {
-        repoRoot,
-        worktreeManager: wm,
-        runner,
-        config: {
-          maxConcurrency: 2,
-          stallTimeoutMs: 120,
-          workerExecutionMode: "rpc_detached",
-        },
+    const controller = await startPlan(plan, {
+      repoRoot,
+      worktreeManager: wm,
+      runner,
+      config: {
+        maxConcurrency: 2,
+        stallTimeoutMs: 120,
+        workerExecutionMode: "rpc_detached",
+        verifierPolicy: "off",
       },
-    );
-    controllersToClose.push(controller);
-    await controller.approveAndFreeze(scouted);
+    });
 
     await waitForCondition(() => Boolean(healthyHandle));
 

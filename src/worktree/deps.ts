@@ -478,13 +478,17 @@ async function detectDependencyTrapsInternal(
   return { hasWorkspaceTrap, hasManifestTrap, reasons };
 }
 
-export async function detectDependencyTraps(
+async function collectRepoDepsContext(
   host: Pick<WorktreeDepsHost, "repoRoot" | "subdirPrefix" | "caseInsensitive">,
   opts?: Pick<
     ProvisionDepsOptions,
     "baseCommit" | "targetSha" | "taskOwnedPaths"
   >,
-): Promise<DependencyTrapReport> {
+): Promise<{
+  trackedFiles: string[];
+  existingNodeModules: string[];
+  traps: DependencyTrapReport;
+}> {
   const trackedFiles = await listTrackedFiles(host.repoRoot);
   const existingNodeModules = await existingRepoNodeModulesRelPaths(
     host.repoRoot,
@@ -492,12 +496,23 @@ export async function detectDependencyTraps(
     host.caseInsensitive,
     trackedFiles,
   );
-  return detectDependencyTrapsInternal(
+  const traps = await detectDependencyTrapsInternal(
     host,
     opts,
     trackedFiles,
     existingNodeModules,
   );
+  return { trackedFiles, existingNodeModules, traps };
+}
+
+export async function detectDependencyTraps(
+  host: Pick<WorktreeDepsHost, "repoRoot" | "subdirPrefix" | "caseInsensitive">,
+  opts?: Pick<
+    ProvisionDepsOptions,
+    "baseCommit" | "targetSha" | "taskOwnedPaths"
+  >,
+): Promise<DependencyTrapReport> {
+  return (await collectRepoDepsContext(host, opts)).traps;
 }
 
 function evaluateProvisioningBlockReason(
@@ -527,19 +542,7 @@ export async function checkDependencyProvisioningPreFlight(
     "baseCommit" | "targetSha" | "taskOwnedPaths"
   >,
 ): Promise<DependencyPreFlightResult> {
-  const trackedFiles = await listTrackedFiles(host.repoRoot);
-  const existingNodeModules = await existingRepoNodeModulesRelPaths(
-    host.repoRoot,
-    host.subdirPrefix,
-    host.caseInsensitive,
-    trackedFiles,
-  );
-  const traps = await detectDependencyTrapsInternal(
-    host,
-    opts,
-    trackedFiles,
-    existingNodeModules,
-  );
+  const { existingNodeModules, traps } = await collectRepoDepsContext(host, opts);
   let reason = evaluateProvisioningBlockReason(
     config,
     existingNodeModules,
@@ -648,23 +651,12 @@ export async function provisionWorktreeDeps(
   config: Pick<RunConfig, "worktreeSetupCommand" | "worktreeNodeModulesMode">,
   opts?: ProvisionDepsOptions,
 ): Promise<ProvisionDepsResult> {
-  const trackedFiles = await listTrackedFiles(host.repoRoot);
-  const candidates = await existingRepoNodeModulesRelPaths(
-    host.repoRoot,
-    host.subdirPrefix,
-    host.caseInsensitive,
-    trackedFiles,
-  );
-  const traps = await detectDependencyTrapsInternal(
-    host,
-    {
+  const { existingNodeModules: candidates, traps } =
+    await collectRepoDepsContext(host, {
       baseCommit: opts?.baseCommit,
       targetSha: opts?.targetSha,
       taskOwnedPaths: opts?.taskOwnedPaths,
-    },
-    trackedFiles,
-    candidates,
-  );
+    });
 
   const setupCmd = config.worktreeSetupCommand?.trim();
   if (setupCmd) {
@@ -723,6 +715,24 @@ export async function provisionWorktreeDeps(
     return { attempted: true, ok: true, command: detected.command };
   };
 
+  const resolveAutoSetupFallback = async (
+    onFailure: (autoSuffix: string) => ProvisionDepsResult,
+  ): Promise<ProvisionDepsResult> => {
+    const autoRes = await tryAutoLockfileSetup();
+    if (autoRes.attempted && autoRes.ok) {
+      return {
+        strategy: "setup_command",
+        syntheticPaths: host.getSyntheticPaths(wtPath),
+        traps,
+      };
+    }
+    const autoSuffix =
+      autoRes.attempted && !autoRes.ok
+        ? ` Auto-setup "${autoRes.command}" failed (exit ${autoRes.exitCode}): ${autoRes.output || "no output"}.`
+        : "";
+    return onFailure(autoSuffix);
+  };
+
   if (candidates.length === 0) {
     const wtNodeModulesPath = path.join(host.commandCwd(wtPath), "node_modules");
     if (!(await pathExists(wtNodeModulesPath))) {
@@ -756,24 +766,12 @@ export async function provisionWorktreeDeps(
     traps,
   );
   if (blockReason) {
-    const autoRes = await tryAutoLockfileSetup();
-    if (autoRes.attempted && autoRes.ok) {
-      return {
-        strategy: "setup_command",
-        syntheticPaths: host.getSyntheticPaths(wtPath),
-        traps,
-      };
-    }
-    const autoSuffix =
-      autoRes.attempted && !autoRes.ok
-        ? ` Auto-setup "${autoRes.command}" failed (exit ${autoRes.exitCode}): ${autoRes.output || "no output"}.`
-        : "";
-    return {
+    return resolveAutoSetupFallback((autoSuffix) => ({
       strategy: "blocked",
       syntheticPaths: host.getSyntheticPaths(wtPath),
       traps,
       error: `${blockReason}.${autoSuffix} ${SETUP_RECOVERY_HINT}`,
-    };
+    }));
   }
 
   if (
@@ -800,24 +798,12 @@ export async function provisionWorktreeDeps(
             force: true,
           });
         }
-        const autoRes = await tryAutoLockfileSetup();
-        if (autoRes.attempted && autoRes.ok) {
-          return {
-            strategy: "setup_command",
-            syntheticPaths: host.getSyntheticPaths(wtPath),
-            traps,
-          };
-        }
-        const autoSuffix =
-          autoRes.attempted && !autoRes.ok
-            ? ` Auto-setup "${autoRes.command}" failed (exit ${autoRes.exitCode}): ${autoRes.output || "no output"}.`
-            : "";
-        return {
+        return resolveAutoSetupFallback((autoSuffix) => ({
           strategy: "blocked",
           syntheticPaths: host.getSyntheticPaths(wtPath),
           traps,
           error: `Copy-on-Write clone unavailable;${autoSuffix} ${SETUP_RECOVERY_HINT} Or opt into worktreeNodeModulesMode='symlink'.`,
-        };
+        }));
       }
       cloned.push(relNm);
       newlyCloned.push(relNm);

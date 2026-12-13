@@ -387,7 +387,7 @@ export class TroopStore {
   // -------------------------------------------------------------------------
 
   createRun(input: CreateRunInput): SwarmRun {
-    const status: RunStatus = input.status ?? "scouting";
+    const status: RunStatus = input.status ?? "running";
     if (!isRunTerminal(status)) {
       const existingActive = findActiveRun(this.repoRoot);
       if (existingActive && existingActive.id !== this.runId) {
@@ -526,48 +526,19 @@ export class TroopStore {
           next.pauseReason = patch.pauseReason;
         }
       }
-      if ("targetBranch" in patch) {
-        if (
-          patch.targetBranch === null ||
-          patch.targetBranch === undefined ||
-          patch.targetBranch.length === 0
-        ) {
-          delete next.targetBranch;
-        } else {
-          next.targetBranch = patch.targetBranch;
-        }
-      }
-      if ("preApplyHeadSha" in patch) {
-        if (
-          patch.preApplyHeadSha === null ||
-          patch.preApplyHeadSha === undefined ||
-          patch.preApplyHeadSha.length === 0
-        ) {
-          delete next.preApplyHeadSha;
-        } else {
-          next.preApplyHeadSha = patch.preApplyHeadSha;
-        }
-      }
-      if ("appliedHeadSha" in patch) {
-        if (
-          patch.appliedHeadSha === null ||
-          patch.appliedHeadSha === undefined ||
-          patch.appliedHeadSha.length === 0
-        ) {
-          delete next.appliedHeadSha;
-        } else {
-          next.appliedHeadSha = patch.appliedHeadSha;
-        }
-      }
-      if ("lastFailureSignature" in patch) {
-        if (
-          patch.lastFailureSignature === null ||
-          patch.lastFailureSignature === undefined ||
-          patch.lastFailureSignature.length === 0
-        ) {
-          delete next.lastFailureSignature;
-        } else {
-          next.lastFailureSignature = patch.lastFailureSignature;
+      for (const field of [
+        "targetBranch",
+        "preApplyHeadSha",
+        "appliedHeadSha",
+        "lastFailureSignature",
+      ] as const) {
+        if (field in patch) {
+          const val = patch[field];
+          if (val === null || val === undefined || val.length === 0) {
+            delete next[field];
+          } else {
+            next[field] = val;
+          }
         }
       }
 
@@ -969,18 +940,6 @@ export class TroopStore {
       return undefined;
     }
     return JSON.parse(row.retry_context_json) as WorkerRetryContext;
-  }
-
-  getTaskSteeringNotes(taskId: string): string[] {
-    const row = this.db
-      .prepare("SELECT steering_notes_json FROM tasks WHERE id = ?")
-      .get(taskId) as { steering_notes_json: string | null } | undefined;
-    if (!row || row.steering_notes_json === null) {
-      return [];
-    }
-    const parsed: unknown = JSON.parse(row.steering_notes_json);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter((v): v is string => typeof v === "string");
   }
 
   appendTaskSteeringNote(taskId: string, note: string): string[] {
@@ -1595,16 +1554,35 @@ export class TroopStore {
     appendFileSync(this.eventsPath, `${JSON.stringify(event)}\n`, "utf8");
   }
 
-  readEvents(): TroopEvent[] {
+  readEvents(opts?: { limit?: number; resilient?: boolean }): TroopEvent[] {
     if (!existsSync(this.eventsPath)) return [];
     const raw = readFileSync(this.eventsPath, "utf8");
     const events: TroopEvent[] = [];
     for (const line of raw.split("\n")) {
       const trimmed = line.trim();
       if (trimmed.length === 0) continue;
-      events.push(JSON.parse(trimmed) as TroopEvent);
+      if (opts?.resilient) {
+        try {
+          const parsed: unknown = JSON.parse(trimmed);
+          if (
+            typeof parsed === "object" &&
+            parsed !== null &&
+            !Array.isArray(parsed) &&
+            typeof (parsed as Record<string, unknown>).type === "string" &&
+            (parsed as Record<string, unknown>).type !== "" &&
+            typeof (parsed as Record<string, unknown>).timestamp === "string" &&
+            (parsed as Record<string, unknown>).timestamp !== ""
+          ) {
+            events.push(parsed as TroopEvent);
+          }
+        } catch {
+          // Ignore truncated/corrupted lines in resilient read mode.
+        }
+      } else {
+        events.push(JSON.parse(trimmed) as TroopEvent);
+      }
     }
-    return events;
+    return opts?.limit !== undefined ? events.slice(-opts.limit) : events;
   }
 
   close(): void {

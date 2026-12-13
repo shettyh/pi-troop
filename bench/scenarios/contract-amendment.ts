@@ -677,8 +677,6 @@ export const contractAmendmentScenario: DogfoodScenario = {
     },
     amendments: [
       {
-        guidance:
-          "Add required non-empty tenantId: string to SessionToken and CreateSessionInput in src/types.ts, add reconciliation task t_rec_1 to update src/types.ts and test/types.test.ts, and reset stale v1 downstream task t2.",
         draft: {
           summary: "Add required tenantId: string to SessionToken and CreateSessionInput",
           amendedContractsMarkdown: [

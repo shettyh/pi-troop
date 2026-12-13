@@ -14,7 +14,10 @@ import {
   parseTroopCommand,
   type TroopStatusSnapshotLike,
 } from "../src/cli-format.ts";
-import { resolvePreferredWorkerExecutionMode } from "../src/config.ts";
+import {
+  DEFAULT_RUN_CONFIG,
+  resolvePreferredWorkerExecutionMode,
+} from "../src/config.ts";
 import {
   TroopController,
   type CreateFromPlanInput,
@@ -43,7 +46,6 @@ import {
 import { listRuns } from "../src/store.ts";
 import { resolveTaskByRef } from "../src/task-lookup.ts";
 import type { BudgetState, RunConfig, RunnerAdapter } from "../src/types.ts";
-import { DEFAULT_RUN_CONFIG } from "../src/user-config.ts";
 import type { DiffStatAndPatchResult } from "../src/worktree.ts";
 
 export type { PiTroopExtensionDeps, TroopControllerLike };

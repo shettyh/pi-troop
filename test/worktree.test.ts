@@ -240,13 +240,6 @@ describe("WorktreeManager repo setup, exclude, scout parity & lifecycle", () => 
         "main",
       );
 
-      const scoutPath = await wm.createScoutWorktree("r-scout", repo.baseCommit);
-      const scoutFile = await fs.readFile(path.join(scoutPath, "src/a.ts"), "utf8");
-      assert.equal(scoutFile, "export const a = 1;\n");
-      await assert.rejects(fs.stat(path.join(scoutPath, "untracked-wip.txt")));
-
-      await wm.removeScoutWorktree("r-scout");
-      await assert.rejects(fs.stat(scoutPath));
       await wm.cleanupRunWorktrees("r-scout", true);
     } finally {
       await repo.cleanup();
@@ -1781,29 +1774,93 @@ describe("Dependency provisioning, traps & applyIntegration", () => {
       await fs.rm(path.join(repo.root, "foo"), { recursive: true, force: true });
       await wm.cleanupRunWorktrees("r-dir-collide", true);
 
-      // 3. Tracked modified and staged files still refuse direct mutation and fall back cleanly
-      await git(repo.root, ["checkout", "-b", "dirty-tracked", repo.baseCommit]);
+      // 3. Non-overlapping unstaged tracked edits land cleanly (ff + merge) and preserve local edits
+      await git(repo.root, ["checkout", "-b", "dirty-unrelated-ff", repo.baseCommit]);
       await fs.writeFile(path.join(repo.root, "src/b.ts"), "export const b = 1234;\n");
       assert.equal(await wm.isWorkingTreeClean(), false);
-      const dirtyAuto = await wm.applyIntegration(intRefName, "auto");
-      assert.equal(dirtyAuto.ok, true);
-      assert.equal(dirtyAuto.strategyUsed, "branch");
-      assert.match(dirtyAuto.fallbackReason ?? "", /uncommitted/i);
+      const unrelatedFf = await wm.applyIntegration(intRefName, "auto");
+      assert.equal(unrelatedFf.ok, true);
+      assert.equal(unrelatedFf.strategyUsed, "ff");
+      assert.equal(unrelatedFf.appliedHeadSha, cand.candidateCommitSha);
+      assert.equal(
+        await fs.readFile(path.join(repo.root, "src/a.ts"), "utf8"),
+        "export const a = 505;\n",
+      );
       assert.equal(
         await fs.readFile(path.join(repo.root, "src/b.ts"), "utf8"),
         "export const b = 1234;\n",
       );
+      await git(repo.root, ["checkout", "--", "src/b.ts"]);
+
+      // Diverged branch with unrelated unstaged edit -> clean 3-way merge preserves local edit
+      await git(repo.root, ["checkout", "-b", "dirty-unrelated-merge", repo.baseCommit]);
+      await fs.writeFile(path.join(repo.root, "README.md"), "# Diverged unrelated\n");
+      await git(repo.root, ["add", "README.md"]);
+      await git(repo.root, ["commit", "-m", "diverged readme for unrelated dirty merge"]);
+      await fs.writeFile(path.join(repo.root, "src/b.ts"), "export const b = 5678;\n");
+      const unrelatedMerge = await wm.applyIntegration(intRefName, "auto");
+      assert.equal(unrelatedMerge.ok, true);
+      assert.equal(unrelatedMerge.strategyUsed, "merge");
+      assert.equal(
+        await fs.readFile(path.join(repo.root, "src/a.ts"), "utf8"),
+        "export const a = 505;\n",
+      );
+      assert.equal(
+        await fs.readFile(path.join(repo.root, "src/b.ts"), "utf8"),
+        "export const b = 5678;\n",
+      );
+      await git(repo.root, ["checkout", "--", "src/b.ts"]);
+
+      // Diverged branch with merge conflict on src/a.ts AND unrelated unstaged edit on src/b.ts:
+      // aborts merge cleanly, falls back to review branch, and preserves src/b.ts untouched
+      await git(repo.root, ["checkout", "-b", "dirty-unrelated-conflict", repo.baseCommit]);
+      await fs.writeFile(path.join(repo.root, "src/a.ts"), "export const a = 9999;\n");
+      await git(repo.root, ["add", "src/a.ts"]);
+      await git(repo.root, ["commit", "-m", "conflicting edit on a.ts"]);
+      const conflictUnrelatedHead = (await git(repo.root, ["rev-parse", "HEAD"])).trim();
+      await fs.writeFile(path.join(repo.root, "src/b.ts"), "export const b = 4321;\n");
+      const conflictWithUnrelated = await wm.applyIntegration(intRefName, "auto");
+      assert.equal(conflictWithUnrelated.ok, true);
+      assert.equal(conflictWithUnrelated.strategyUsed, "branch");
+      assert.match(conflictWithUnrelated.fallbackReason ?? "", /conflict/i);
+      assert.equal(
+        await fs.readFile(path.join(repo.root, "src/a.ts"), "utf8"),
+        "export const a = 9999;\n",
+      );
+      assert.equal(
+        await fs.readFile(path.join(repo.root, "src/b.ts"), "utf8"),
+        "export const b = 4321;\n",
+      );
+      assert.equal(
+        (await git(repo.root, ["rev-parse", "HEAD"])).trim(),
+        conflictUnrelatedHead,
+      );
+      await assert.rejects(fs.stat(path.join(repo.root, ".git", "MERGE_HEAD")));
+      await git(repo.root, ["checkout", "--", "src/b.ts"]);
+
+      // 4. Overlapping tracked modified files and staged files still refuse direct mutation and list exact files
+      await git(repo.root, ["checkout", "-b", "dirty-overlapping", repo.baseCommit]);
+      await fs.writeFile(path.join(repo.root, "src/a.ts"), "export const a = 1234;\n");
+      assert.equal(await wm.isWorkingTreeClean(), false);
+      const dirtyAuto = await wm.applyIntegration(intRefName, "auto");
+      assert.equal(dirtyAuto.ok, true);
+      assert.equal(dirtyAuto.strategyUsed, "branch");
+      assert.match(dirtyAuto.fallbackReason ?? "", /uncommitted.*src\/a\.ts/i);
+      assert.equal(
+        await fs.readFile(path.join(repo.root, "src/a.ts"), "utf8"),
+        "export const a = 1234;\n",
+      );
       assert.equal((await git(repo.root, ["rev-parse", "HEAD"])).trim(), repo.baseCommit);
 
-      // Staged new file is also treated as dirty
-      await git(repo.root, ["checkout", "--", "src/b.ts"]);
+      // Staged new file is also treated as dirty and listed in fallbackReason
+      await git(repo.root, ["checkout", "--", "src/a.ts"]);
       await fs.writeFile(path.join(repo.root, "staged-new.ts"), "export const s = 1;\n");
       await git(repo.root, ["add", "staged-new.ts"]);
       assert.equal(await wm.isWorkingTreeClean(), false);
       const stagedAuto = await wm.applyIntegration(intRefName, "auto");
       assert.equal(stagedAuto.ok, true);
       assert.equal(stagedAuto.strategyUsed, "branch");
-      assert.match(stagedAuto.fallbackReason ?? "", /uncommitted/i);
+      assert.match(stagedAuto.fallbackReason ?? "", /staged.*staged-new\.ts/i);
       assert.equal(
         await fs.readFile(path.join(repo.root, "staged-new.ts"), "utf8"),
         "export const s = 1;\n",

@@ -446,49 +446,36 @@ function cloneFieldValue(val: unknown): unknown {
   return val;
 }
 
-function cloneComplexityModels(
-  complexityModels:
-    | Partial<Record<TaskComplexity, RoleModelOverride>>
-    | undefined,
-): Partial<Record<TaskComplexity, RoleModelOverride>> | undefined {
-  if (!complexityModels) return undefined;
-  const cm: Partial<Record<TaskComplexity, RoleModelOverride>> = {};
-  for (const tier of VALID_TASK_COMPLEXITIES) {
-    const entry = complexityModels[tier];
+function cloneModelMap<K extends string>(
+  map: Partial<Record<K, RoleModelOverride>> | undefined,
+  keys: readonly K[],
+): Partial<Record<K, RoleModelOverride>> | undefined {
+  if (!map) return undefined;
+  const out: Partial<Record<K, RoleModelOverride>> = {};
+  for (const key of keys) {
+    const entry = map[key];
     if (entry && (entry.model !== undefined || entry.thinking !== undefined)) {
       const cloned: RoleModelOverride = {};
       if (entry.model !== undefined) cloned.model = entry.model;
       if (entry.thinking !== undefined) cloned.thinking = entry.thinking;
-      cm[tier] = cloned;
+      out[key] = cloned;
     }
   }
-  return Object.keys(cm).length > 0 ? cm : undefined;
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 function clonePersistedConfig(cfg: PersistedTroopConfig): PersistedTroopConfig {
   const out: PersistedTroopConfig = {};
-  if (cfg.roleModels) {
-    const rm: Partial<Record<TroopRole, RoleModelOverride>> = {};
-    for (const role of VALID_ROLES) {
-      const entry = cfg.roleModels[role];
-      if (entry && (entry.model !== undefined || entry.thinking !== undefined)) {
-        const cloned: RoleModelOverride = {};
-        if (entry.model !== undefined) cloned.model = entry.model;
-        if (entry.thinking !== undefined) cloned.thinking = entry.thinking;
-        rm[role] = cloned;
-      }
-    }
-    if (Object.keys(rm).length > 0) {
-      out.roleModels = rm;
-    }
-  }
+  const rm = cloneModelMap(cfg.roleModels, VALID_ROLES);
+  if (rm) out.roleModels = rm;
 
   for (const spec of CONFIG_FIELD_SPECS) {
     const val = cfg[spec.key];
     if (val === undefined) continue;
     if (spec.kind === "complexityModels") {
-      const cm = cloneComplexityModels(
+      const cm = cloneModelMap(
         val as Partial<Record<TaskComplexity, RoleModelOverride>>,
+        VALID_TASK_COMPLEXITIES,
       );
       if (cm) out.complexityModels = cm;
       continue;
@@ -601,6 +588,72 @@ function validateFieldValue(
   }
 }
 
+function parseAndApplyModelSpec(
+  rawSpec: string,
+  fieldLabel: string,
+  prefix: string,
+  entry: RoleModelOverride,
+): void {
+  let spec: ParsedModelThinkingSpec;
+  try {
+    spec = parseModelThinkingSpec(rawSpec);
+  } catch (err) {
+    throw new Error(
+      `${prefix}Invalid ${fieldLabel}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (!spec.clear) {
+    entry.model = spec.model;
+    if (spec.thinking !== undefined) entry.thinking = spec.thinking;
+  }
+}
+
+function validateModelOverrideObject(
+  rawVal: Record<string, unknown>,
+  fieldPath: string,
+  prefix: string,
+  opts?: { expectedFieldsHint?: string; deprecateThinkingWarnings?: string[] },
+): RoleModelOverride {
+  for (const field of Object.keys(rawVal)) {
+    if (field !== "model" && field !== "thinking") {
+      throw new Error(
+        `${prefix}Unknown field "${field}" in "${fieldPath}" (expected ${opts?.expectedFieldsHint ?? '"model" or "thinking"'})`,
+      );
+    }
+  }
+  const entry: RoleModelOverride = {};
+  if (rawVal.model !== undefined) {
+    if (typeof rawVal.model !== "string" || rawVal.model.trim().length === 0) {
+      throw new Error(
+        `${prefix}Invalid "${fieldPath}.model": expected a non-empty string`,
+      );
+    }
+    parseAndApplyModelSpec(rawVal.model, `"${fieldPath}.model"`, prefix, entry);
+  }
+  if (rawVal.thinking !== undefined) {
+    if (typeof rawVal.thinking !== "string") {
+      throw new Error(
+        `${prefix}Invalid "${fieldPath}.thinking": expected one of ${VALID_THINKING_LEVELS.join(", ")}`,
+      );
+    }
+    const normThinking = rawVal.thinking.trim().toLowerCase();
+    if (!VALID_THINKING_SET.has(normThinking)) {
+      throw new Error(
+        `${prefix}Invalid "${fieldPath}.thinking" "${rawVal.thinking}": expected one of ${VALID_THINKING_LEVELS.join(", ")}`,
+      );
+    }
+    if (entry.thinking === undefined) {
+      entry.thinking = normThinking;
+    }
+    opts?.deprecateThinkingWarnings?.push(
+      entry.model !== undefined
+        ? `${prefix}"${fieldPath}.thinking" is deprecated; migrated onto the model spec as "${entry.model}:${entry.thinking}" (rewritten on next save)`
+        : `${prefix}"${fieldPath}.thinking" without a model is deprecated; still honored, but prefer "model": "provider/model:${normThinking}" or the profile default thinking`,
+    );
+  }
+  return entry;
+}
+
 function validateRoleModelsField(
   rawRoleModels: unknown,
   prefix: string,
@@ -621,55 +674,12 @@ function validateRoleModelsField(
         `${prefix}Invalid "roleModels.${roleKey}": expected an object with "model" (provider/model[:thinking])`,
       );
     }
-    for (const field of Object.keys(roleVal)) {
-      if (field !== "model" && field !== "thinking") {
-        throw new Error(
-          `${prefix}Unknown field "${field}" in "roleModels.${roleKey}" (expected "model")`,
-        );
-      }
-    }
-    const entry: RoleModelOverride = {};
-    if (roleVal.model !== undefined) {
-      if (typeof roleVal.model !== "string" || roleVal.model.trim().length === 0) {
-        throw new Error(
-          `${prefix}Invalid "roleModels.${roleKey}.model": expected a non-empty string`,
-        );
-      }
-      let spec: ParsedModelThinkingSpec;
-      try {
-        spec = parseModelThinkingSpec(roleVal.model);
-      } catch (err) {
-        throw new Error(
-          `${prefix}Invalid "roleModels.${roleKey}.model": ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-      if (!spec.clear) {
-        entry.model = spec.model;
-        if (spec.thinking !== undefined) entry.thinking = spec.thinking;
-      }
-    }
-    if (roleVal.thinking !== undefined) {
-      if (typeof roleVal.thinking !== "string") {
-        throw new Error(
-          `${prefix}Invalid "roleModels.${roleKey}.thinking": expected one of ${VALID_THINKING_LEVELS.join(", ")}`,
-        );
-      }
-      const normThinking = roleVal.thinking.trim().toLowerCase();
-      if (!VALID_THINKING_SET.has(normThinking)) {
-        throw new Error(
-          `${prefix}Invalid "roleModels.${roleKey}.thinking" "${roleVal.thinking}": expected one of ${VALID_THINKING_LEVELS.join(", ")}`,
-        );
-      }
-      // Legacy form: inline ":thinking" on the model spec wins over the separate field.
-      if (entry.thinking === undefined) {
-        entry.thinking = normThinking;
-      }
-      warnings?.push(
-        entry.model !== undefined
-          ? `${prefix}"roleModels.${roleKey}.thinking" is deprecated; migrated onto the model spec as "${entry.model}:${entry.thinking}" (rewritten on next save)`
-          : `${prefix}"roleModels.${roleKey}.thinking" without a model is deprecated; still honored, but prefer "model": "provider/model:${normThinking}" or the profile default thinking`,
-      );
-    }
+    const entry = validateModelOverrideObject(
+      roleVal,
+      `roleModels.${roleKey}`,
+      prefix,
+      { expectedFieldsHint: '"model"', deprecateThinkingWarnings: warnings },
+    );
     if (entry.model !== undefined || entry.thinking !== undefined) {
       rm[roleKey as TroopRole] = entry;
     }
@@ -693,68 +703,21 @@ function validateComplexityModelsField(
     }
     if (tierVal === undefined) continue;
 
-    const entry: RoleModelOverride = {};
+    let entry: RoleModelOverride;
     if (typeof tierVal === "string") {
       if (tierVal.trim().length === 0) {
         throw new Error(
           `${prefix}Invalid "complexityModels.${tierKey}": expected a non-empty model spec string or object with "model"/"thinking"`,
         );
       }
-      let spec: ParsedModelThinkingSpec;
-      try {
-        spec = parseModelThinkingSpec(tierVal);
-      } catch (err) {
-        throw new Error(
-          `${prefix}Invalid "complexityModels.${tierKey}": ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-      if (!spec.clear) {
-        entry.model = spec.model;
-        if (spec.thinking !== undefined) entry.thinking = spec.thinking;
-      }
+      entry = {};
+      parseAndApplyModelSpec(tierVal, `"complexityModels.${tierKey}"`, prefix, entry);
     } else if (isPlainObject(tierVal)) {
-      for (const field of Object.keys(tierVal)) {
-        if (field !== "model" && field !== "thinking") {
-          throw new Error(
-            `${prefix}Unknown field "${field}" in "complexityModels.${tierKey}" (expected "model" or "thinking")`,
-          );
-        }
-      }
-      if (tierVal.model !== undefined) {
-        if (typeof tierVal.model !== "string" || tierVal.model.trim().length === 0) {
-          throw new Error(
-            `${prefix}Invalid "complexityModels.${tierKey}.model": expected a non-empty string`,
-          );
-        }
-        let spec: ParsedModelThinkingSpec;
-        try {
-          spec = parseModelThinkingSpec(tierVal.model);
-        } catch (err) {
-          throw new Error(
-            `${prefix}Invalid "complexityModels.${tierKey}.model": ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
-        if (!spec.clear) {
-          entry.model = spec.model;
-          if (spec.thinking !== undefined) entry.thinking = spec.thinking;
-        }
-      }
-      if (tierVal.thinking !== undefined) {
-        if (typeof tierVal.thinking !== "string") {
-          throw new Error(
-            `${prefix}Invalid "complexityModels.${tierKey}.thinking": expected one of ${VALID_THINKING_LEVELS.join(", ")}`,
-          );
-        }
-        const normThinking = tierVal.thinking.trim().toLowerCase();
-        if (!VALID_THINKING_SET.has(normThinking)) {
-          throw new Error(
-            `${prefix}Invalid "complexityModels.${tierKey}.thinking" "${tierVal.thinking}": expected one of ${VALID_THINKING_LEVELS.join(", ")}`,
-          );
-        }
-        if (entry.thinking === undefined) {
-          entry.thinking = normThinking;
-        }
-      }
+      entry = validateModelOverrideObject(
+        tierVal,
+        `complexityModels.${tierKey}`,
+        prefix,
+      );
     } else {
       throw new Error(
         `${prefix}Invalid "complexityModels.${tierKey}": expected a model string (provider/model[:thinking]) or object with "model"/"thinking"`,
@@ -875,6 +838,28 @@ function readConfigFile(
   return { exists: true, config: validated, warnings };
 }
 
+function serializeModelMap<K extends string>(
+  map: Partial<Record<K, RoleModelOverride>>,
+  keys: readonly K[],
+): Record<string, { model?: string; thinking?: string }> | undefined {
+  const out: Record<string, { model?: string; thinking?: string }> = {};
+  for (const key of keys) {
+    const entry = map[key];
+    if (!entry) continue;
+    if (entry.model !== undefined) {
+      out[key] = {
+        model:
+          entry.thinking !== undefined
+            ? `${entry.model}:${entry.thinking}`
+            : entry.model,
+      };
+    } else if (entry.thinking !== undefined) {
+      out[key] = { thinking: entry.thinking };
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /**
  * Converts the in-memory persisted form into the on-disk JSON shape: role
  * thinking is folded onto the model spec (`provider/model:thinking`).
@@ -884,41 +869,13 @@ export function serializePersistedConfig(
 ): Record<string, unknown> {
   const out: Record<string, unknown> = { ...cfg };
   if (cfg.roleModels) {
-    const rm: Record<string, { model?: string; thinking?: string }> = {};
-    for (const role of VALID_ROLES) {
-      const entry = cfg.roleModels[role];
-      if (!entry) continue;
-      if (entry.model !== undefined) {
-        rm[role] = {
-          model:
-            entry.thinking !== undefined
-              ? `${entry.model}:${entry.thinking}`
-              : entry.model,
-        };
-      } else if (entry.thinking !== undefined) {
-        rm[role] = { thinking: entry.thinking };
-      }
-    }
-    if (Object.keys(rm).length > 0) out.roleModels = rm;
+    const rm = serializeModelMap(cfg.roleModels, VALID_ROLES);
+    if (rm) out.roleModels = rm;
     else delete out.roleModels;
   }
   if (cfg.complexityModels) {
-    const cm: Record<string, { model?: string; thinking?: string }> = {};
-    for (const tier of VALID_TASK_COMPLEXITIES) {
-      const entry = cfg.complexityModels[tier];
-      if (!entry) continue;
-      if (entry.model !== undefined) {
-        cm[tier] = {
-          model:
-            entry.thinking !== undefined
-              ? `${entry.model}:${entry.thinking}`
-              : entry.model,
-        };
-      } else if (entry.thinking !== undefined) {
-        cm[tier] = { thinking: entry.thinking };
-      }
-    }
-    if (Object.keys(cm).length > 0) out.complexityModels = cm;
+    const cm = serializeModelMap(cfg.complexityModels, VALID_TASK_COMPLEXITIES);
+    if (cm) out.complexityModels = cm;
     else delete out.complexityModels;
   }
   return out;
@@ -1033,74 +990,54 @@ export function trustProjectCommands(
   return next;
 }
 
-function deepMergeRoleModels(
-  base: Partial<Record<TroopRole, RoleModelOverride>> | undefined,
-  override: Partial<Record<TroopRole, RoleModelOverride>> | undefined,
-): Partial<Record<TroopRole, RoleModelOverride>> | undefined {
+function deepMergeModelMap<K extends string>(
+  base: Partial<Record<K, RoleModelOverride>> | undefined,
+  override: Partial<Record<K, RoleModelOverride>> | undefined,
+  keys: readonly K[],
+): Partial<Record<K, RoleModelOverride>> | undefined {
   if (!base && !override) return undefined;
-  const merged: Partial<Record<TroopRole, RoleModelOverride>> = {};
+  const merged: Partial<Record<K, RoleModelOverride>> = {};
 
-  for (const role of VALID_ROLES) {
-    const b = base?.[role];
-    const o = override?.[role];
+  for (const key of keys) {
+    const b = base?.[key];
+    const o = override?.[key];
     if (!b && !o) continue;
 
-    const nextRole: RoleModelOverride = {};
-    if (b?.model !== undefined) nextRole.model = b.model;
-    if (b?.thinking !== undefined) nextRole.thinking = b.thinking;
+    const nextEntry: RoleModelOverride = {};
+    if (b?.model !== undefined) nextEntry.model = b.model;
+    if (b?.thinking !== undefined) nextEntry.thinking = b.thinking;
 
     if (o) {
       if ("model" in o) {
-        if (o.model === undefined) delete nextRole.model;
-        else nextRole.model = o.model;
+        if (o.model === undefined) delete nextEntry.model;
+        else nextEntry.model = o.model;
       }
       if ("thinking" in o) {
-        if (o.thinking === undefined) delete nextRole.thinking;
-        else nextRole.thinking = o.thinking;
+        if (o.thinking === undefined) delete nextEntry.thinking;
+        else nextEntry.thinking = o.thinking;
       }
     }
 
-    if (nextRole.model !== undefined || nextRole.thinking !== undefined) {
-      merged[role] = nextRole;
+    if (nextEntry.model !== undefined || nextEntry.thinking !== undefined) {
+      merged[key] = nextEntry;
     }
   }
 
   return Object.keys(merged).length > 0 ? merged : undefined;
 }
 
+function deepMergeRoleModels(
+  base: Partial<Record<TroopRole, RoleModelOverride>> | undefined,
+  override: Partial<Record<TroopRole, RoleModelOverride>> | undefined,
+): Partial<Record<TroopRole, RoleModelOverride>> | undefined {
+  return deepMergeModelMap(base, override, VALID_ROLES);
+}
+
 function deepMergeComplexityModels(
   base: Partial<Record<TaskComplexity, RoleModelOverride>> | undefined,
   override: Partial<Record<TaskComplexity, RoleModelOverride>> | undefined,
 ): Partial<Record<TaskComplexity, RoleModelOverride>> | undefined {
-  if (!base && !override) return undefined;
-  const merged: Partial<Record<TaskComplexity, RoleModelOverride>> = {};
-
-  for (const tier of VALID_TASK_COMPLEXITIES) {
-    const b = base?.[tier];
-    const o = override?.[tier];
-    if (!b && !o) continue;
-
-    const nextTier: RoleModelOverride = {};
-    if (b?.model !== undefined) nextTier.model = b.model;
-    if (b?.thinking !== undefined) nextTier.thinking = b.thinking;
-
-    if (o) {
-      if ("model" in o) {
-        if (o.model === undefined) delete nextTier.model;
-        else nextTier.model = o.model;
-      }
-      if ("thinking" in o) {
-        if (o.thinking === undefined) delete nextTier.thinking;
-        else nextTier.thinking = o.thinking;
-      }
-    }
-
-    if (nextTier.model !== undefined || nextTier.thinking !== undefined) {
-      merged[tier] = nextTier;
-    }
-  }
-
-  return Object.keys(merged).length > 0 ? merged : undefined;
+  return deepMergeModelMap(base, override, VALID_TASK_COMPLEXITIES);
 }
 
 const CLEARABLE_CAP_KEYS = new Set<keyof RunConfig>([
@@ -2007,32 +1944,43 @@ export function unsetPersistedConfigKey(
   return next;
 }
 
-export function getEffectiveConfigValue(
-  config: RunConfig,
+function readConfigDisplayField(
+  obj: {
+    roleModels?: Partial<Record<TroopRole, RoleModelOverride>>;
+    complexityModels?: Partial<Record<TaskComplexity, RoleModelOverride>>;
+  } & Record<string, unknown>,
   key: ConfigurableKey,
 ): unknown {
   const roleRef = parseRoleKey(key);
   if (roleRef) {
-    return formatRoleModelSpec(config.roleModels?.[roleRef.role]);
+    return formatRoleModelSpec(obj.roleModels?.[roleRef.role]);
   }
   if (key === "complexityModels") {
-    return formatComplexityModelsSpec(config.complexityModels);
+    return formatComplexityModelsSpec(obj.complexityModels);
   }
-  return config[key as keyof RunConfig];
+  return obj[key];
+}
+
+export function getEffectiveConfigValue(
+  config: RunConfig,
+  key: ConfigurableKey,
+): unknown {
+  return readConfigDisplayField(
+    config as unknown as Record<string, unknown> &
+      Pick<RunConfig, "roleModels" | "complexityModels">,
+    key,
+  );
 }
 
 export function getPersistedConfigValue(
   cfg: PersistedTroopConfig,
   key: ConfigurableKey,
 ): unknown {
-  const roleRef = parseRoleKey(key);
-  if (roleRef) {
-    return formatRoleModelSpec(cfg.roleModels?.[roleRef.role]);
-  }
-  if (key === "complexityModels") {
-    return formatComplexityModelsSpec(cfg.complexityModels);
-  }
-  return cfg[key as keyof PersistedTroopConfig];
+  return readConfigDisplayField(
+    cfg as unknown as Record<string, unknown> &
+      Pick<PersistedTroopConfig, "roleModels" | "complexityModels">,
+    key,
+  );
 }
 
 export { DEFAULT_RUN_CONFIG, DEFAULT_PROTECTED_PATHS };

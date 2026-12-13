@@ -8,7 +8,6 @@ import type {
   RunConfig,
   RunStatus,
   RunnerAdapter,
-  ScoutDraft,
   SpawnRequest,
   SteerTaskResult,
   SwarmRun,
@@ -19,7 +18,6 @@ import type {
   ToolBudget,
   TroopCompletionSummary,
   TroopEvent,
-  TroopFollowupContext,
   TroopStatusSnapshot,
   TroopTriageContext,
   UndoApplyResult,
@@ -29,7 +27,6 @@ export type {
   SteerTaskResult,
   TaskInspection,
   TroopCompletionSummary,
-  TroopFollowupContext,
   TroopTriageContext,
   UndoApplyResult,
 };
@@ -45,26 +42,8 @@ export interface TroopControllerOptions {
   reattachedWorkerPollIntervalMs?: number;
   verifierRetryBackoffMs?: number;
   autoResumeOnRecover?: boolean;
-  sessionContext?: string;
   onStateChange?: (snapshot: TroopStatusSnapshot) => void;
   onAlert?: (message: string, level: "info" | "warning" | "error") => void;
-}
-
-export interface StartScoutOptions extends TroopControllerOptions {
-  config?: Partial<RunConfig>;
-  baseRef?: string;
-  sessionContext?: string;
-  followupContext?: TroopFollowupContext;
-}
-
-export interface ApproveProposalOptions {
-  dependsOn?: string[];
-  blocks?: string[];
-  ownedPaths?: string[];
-}
-
-export interface ApplyAmendmentOptions {
-  whitelistedTaskIds?: string[];
 }
 
 export interface CreateFromPlanTaskInput {
@@ -90,7 +69,6 @@ export interface CreateFromPlanOptions extends TroopControllerOptions {
   config?: Partial<RunConfig>;
   baseRef?: string;
   initialBudget?: Partial<BudgetState>;
-  verifyCommandsSource?: string;
 }
 
 export interface MutateDagAddTaskInput extends CreateFromPlanTaskInput {
@@ -184,22 +162,6 @@ export interface MutateDagResult {
   resumed?: boolean;
 }
 
-export interface AddTaskInput {
-  id?: string;
-  title: string;
-  phase?: string;
-  description: string;
-  ownedPaths: string[];
-  dependsOn?: string[];
-  beforeTaskId?: string;
-  acceptanceCriteria: string[];
-  verifyCommands?: string[];
-  skipPerMergeVerify?: boolean;
-  skipVerifier?: boolean;
-  complexity?: TaskComplexity;
-  risk?: TaskRisk;
-}
-
 export interface PauseOptions {
   stopActive?: boolean;
   reason?: PauseReason;
@@ -210,20 +172,6 @@ export interface ResumeOptions {
   maxTotalSpawns?: number | null;
   worktreeSetupCommand?: string;
   isAutonomousTurn?: boolean;
-}
-
-export interface SkipTaskOptions {
-  unblockDependents?: boolean;
-}
-
-export interface RetryTaskOptions {
-  hint?: string;
-}
-
-export interface ApplyDiagnosisOptions {
-  beforeTaskId?: string;
-  isAutoRemediation?: boolean;
-  resetFailedTaskId?: string;
 }
 
 export interface CleanOptions {
@@ -265,7 +213,6 @@ export interface ActiveWorkerMeta {
 
 export interface EscalationContext {
   taskId: string;
-  upstreamTaskId?: string;
   summary: string;
 }
 
@@ -281,19 +228,13 @@ export interface ControllerHost {
   isClosed(): boolean;
   withLock<T>(fn: () => Promise<T>): Promise<T>;
   requireRun(): SwarmRun;
-  getInitialTaskCount(): number;
   getVerifierRetryBackoffMs(): number;
   shouldAutoResumeOnRecover(): boolean;
-  getSessionContext(): string | undefined;
 
   getPinned(): PinnedRunIntegrity | undefined;
   pinFromStore(run: SwarmRun, tasks: readonly TaskNode[]): void;
   pinTaskFlags(task: Pick<TaskNode, "id" | "verifyCommands" | "skipPerMergeVerify" | "skipVerifier">): void;
 
-  getCurrentDraft(): ScoutDraft | undefined;
-  setCurrentDraft(draft: ScoutDraft | undefined): void;
-  getFollowupContext(): TroopFollowupContext | undefined;
-  getLastDiagnostic(): string | undefined;
   setLastDiagnostic(diagnostic: string): void;
   clearLastDiagnostic(): void;
   loadPersistedDiagnostic(): string | undefined;
@@ -318,14 +259,9 @@ export interface ControllerHost {
   emitStateChange(): void;
   emitAlert(message: string, level: "info" | "warning" | "error"): void;
   scheduleTick(): void;
-  startLoop(): Promise<void>;
 
   completeRunLocked(): Promise<void>;
-  handleFinalVerifyFailedLocked(
-    diagnostic: string,
-    failedCommand: string,
-    errorText: string,
-  ): void;
+  handleFinalVerifyFailedLocked(diagnostic: string): void;
   initiateDrainPauseLocked(reason: PauseReason, alertMsg?: string): void;
   transitionToPausedLocked(reason: PauseReason): void;
   finalizeProposalArbitrationSideEffects(

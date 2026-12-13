@@ -81,3 +81,21 @@ export function dispatchRunnerEvent(
     listener(event);
   }
 }
+
+export function sanitizeSingleLine(raw: string, maxLen = 120): string {
+  const collapsed = raw.replace(/\s+/g, " ").trim();
+  if (collapsed.length <= maxLen) return collapsed;
+  return `${collapsed.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
+export function formatToolActionSummary(
+  toolName: string | undefined,
+  toolArgs: string | undefined,
+): string | undefined {
+  if (!toolName) return undefined;
+  const cleanArgs =
+    typeof toolArgs === "string" ? sanitizeSingleLine(toolArgs, 100) : "";
+  if (!cleanArgs) return sanitizeSingleLine(toolName, 120);
+  const sep = toolName.toLowerCase() === "bash" ? ": " : " ";
+  return sanitizeSingleLine(`${toolName}${sep}${cleanArgs}`, 120);
+}

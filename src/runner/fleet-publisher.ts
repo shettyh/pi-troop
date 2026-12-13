@@ -11,7 +11,6 @@ const MAX_EXTERNAL_ID_LEN = 160;
 const MAX_EXTERNAL_SESSION_ID_LEN = 4096;
 const MAX_EXTERNAL_TEXT_LEN = 160;
 const MAX_EXTERNAL_PREVIEW_LEN = 4096;
-const MAX_EXTERNAL_PATH_LEN = 4096;
 
 export interface SessionManagerLike {
   getSessionId(): string;
@@ -36,8 +35,6 @@ export interface ExternalRunRecord {
   endedAt?: number;
   currentAction?: string;
   preview?: string;
-  reportPath?: string;
-  transcriptPath?: string;
 }
 
 interface ExternalRunRegistry {
@@ -121,8 +118,6 @@ export class FleetRunsPublisher {
       startedAt?: number;
       currentAction?: string;
       preview?: string;
-      reportPath?: string;
-      transcriptPath?: string;
     },
   ): void {
     const reg = getExternalRunsRegistry();
@@ -144,7 +139,7 @@ export class FleetRunsPublisher {
     };
 
     const setOpt = (
-      key: "currentAction" | "preview" | "reportPath" | "transcriptPath",
+      key: "currentAction" | "preview",
       val: string | undefined,
       maxLen: number,
     ) => {
@@ -155,8 +150,6 @@ export class FleetRunsPublisher {
 
     setOpt("currentAction", input.currentAction, MAX_EXTERNAL_TEXT_LEN);
     setOpt("preview", input.preview, MAX_EXTERNAL_PREVIEW_LEN);
-    setOpt("reportPath", input.reportPath, MAX_EXTERNAL_PATH_LEN);
-    setOpt("transcriptPath", input.transcriptPath, MAX_EXTERNAL_PATH_LEN);
 
     reg.runs.set(runKey, record);
     this.ownedIds.add(safeId);
@@ -171,8 +164,6 @@ export class FleetRunsPublisher {
       endedAt?: number;
       currentAction?: string;
       preview?: string;
-      reportPath?: string;
-      transcriptPath?: string;
     },
   ): void {
     const reg = getExternalRunsRegistry();
@@ -212,17 +203,6 @@ export class FleetRunsPublisher {
       );
       if (preview) next.preview = preview;
       else delete next.preview;
-    }
-    if (patch.reportPath !== undefined) {
-      const p = sanitizeSingleLineText(patch.reportPath, MAX_EXTERNAL_PATH_LEN);
-      if (p) next.reportPath = p;
-    }
-    if (patch.transcriptPath !== undefined) {
-      const p = sanitizeSingleLineText(
-        patch.transcriptPath,
-        MAX_EXTERNAL_PATH_LEN,
-      );
-      if (p) next.transcriptPath = p;
     }
 
     reg.runs.set(runKey, next);

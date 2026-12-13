@@ -7,6 +7,13 @@ import type {
   TroopCompletionSummaryLike,
   TroopLandingState,
 } from "./types.ts";
+import {
+  styleBold,
+  styleFg,
+  type MinimalWidgetThemeLike,
+  type StructuralWidgetComponent,
+  type WidgetThemeTone,
+} from "./widget.ts";
 
 export const TROOP_MILESTONE_ENTRY_TYPE = "pi-troop-milestone";
 export const TROOP_WAKEUP_MESSAGE_TYPE = "pi-troop-wakeup";
@@ -49,43 +56,9 @@ export interface TroopWakeupDetails {
   summary?: TroopCompletionSummaryLike;
 }
 
-interface StructuralComponent {
-  render(width: number): readonly string[];
-  invalidate(): void;
-}
-
-type ThemeTone = "accent" | "success" | "warning" | "error" | "muted" | "dim";
-
-interface MinimalThemeLike {
-  fg?: (token: ThemeTone, text: string) => string;
-  bold?: (text: string) => string;
-}
-
-function styleFg(
-  theme: MinimalThemeLike | undefined,
-  token: ThemeTone,
-  text: string,
-): string {
-  if (typeof theme?.fg === "function") {
-    try {
-      return theme.fg(token, text);
-    } catch {
-      return text;
-    }
-  }
-  return text;
-}
-
-function styleBold(theme: MinimalThemeLike | undefined, text: string): string {
-  if (typeof theme?.bold === "function") {
-    try {
-      return theme.bold(text);
-    } catch {
-      return text;
-    }
-  }
-  return text;
-}
+type StructuralComponent = StructuralWidgetComponent;
+type ThemeTone = WidgetThemeTone;
+type MinimalThemeLike = MinimalWidgetThemeLike;
 
 function clipText(raw: string, maxWidth: number): string {
   const single = raw.replace(/\s+/g, " ").trim();

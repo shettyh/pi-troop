@@ -4,7 +4,11 @@ import {
   stripTerminalSequences,
   visibleWidth,
 } from "@earendil-works/pi-tui";
-import type { TroopStatusSnapshotLike } from "../cli-format.ts";
+import {
+  countTasksByStatus,
+  pluralize,
+  type TroopStatusSnapshotLike,
+} from "../cli-format.ts";
 import { formatDurationMs, formatUsd } from "../format-utils.ts";
 import { formatShortRoleLabel } from "../task-lookup.ts";
 import type {
@@ -85,7 +89,7 @@ export function measureVisibleWidth(raw: string): number {
   return visibleWidth(stripTerminalEscapes(raw));
 }
 
-function styleFg(
+export function styleFg(
   theme: MinimalWidgetThemeLike | undefined,
   token: WidgetThemeTone,
   text: string,
@@ -108,7 +112,7 @@ function styleFg(
   return text;
 }
 
-function styleBold(
+export function styleBold(
   theme: MinimalWidgetThemeLike | undefined,
   text: string,
 ): string {
@@ -271,35 +275,10 @@ function renderSegmentsClamped(
     .join("");
 }
 
-function pluralize(
-  count: number,
-  singular: string,
-  plural = `${singular}s`,
-): string {
-  return `${count} ${count === 1 ? singular : plural}`;
-}
-
 function formatElapsed(startedAt: string, nowMs: number): string | undefined {
   const startMs = Date.parse(startedAt);
   if (!Number.isFinite(startMs)) return undefined;
   return formatDurationMs(Math.max(0, nowMs - startMs));
-}
-
-function countTasks(tasks: readonly TaskNode[]): {
-  total: number;
-  integrated: number;
-  failed: number;
-  blocked: number;
-} {
-  let integrated = 0;
-  let failed = 0;
-  let blocked = 0;
-  for (const t of tasks) {
-    if (t.status === "integrated") integrated++;
-    else if (t.status === "failed") failed++;
-    else if (t.status === "blocked") blocked++;
-  }
-  return { total: tasks.length, integrated, failed, blocked };
 }
 
 function buildProgressBarSegments(
@@ -406,12 +385,11 @@ function resolveDotTone(
   hasStalledWorker: boolean,
 ): WidgetThemeTone {
   const { run, tasks } = snapshot;
-  const counts = countTasks(tasks);
+  const counts = countTasksByStatus(tasks);
   const pendingProposals = snapshot.pendingProposalsCount ?? 0;
   const pendingBlockers = snapshot.pendingContractBlockersCount ?? 0;
 
   switch (run.status) {
-    case "scouting":
     case "verifying_final":
       return "accent";
     case "running": {
@@ -427,7 +405,6 @@ function resolveDotTone(
       }
       return "accent";
     }
-    case "contract_review":
     case "paused":
       return "warning";
     case "failed":
@@ -455,7 +432,7 @@ function buildSummarySegments(
   verifyingCount: number,
 ): StyledSegment[] {
   const { run, tasks, activeWorkers, mergeQueueDepth } = snapshot;
-  const counts = countTasks(tasks);
+  const counts = countTasksByStatus(tasks);
   const pendingProposals = snapshot.pendingProposalsCount ?? 0;
   const pendingBlockers = snapshot.pendingContractBlockersCount ?? 0;
   const costText = formatUsd(run.budget.estimatedCostUsd, {
@@ -464,18 +441,6 @@ function buildSummarySegments(
   const showBar = width >= 72 && counts.total > 0;
 
   switch (run.status) {
-    case "scouting":
-      return [{ text: "scouting codebase…", tone: "muted" }];
-
-    case "contract_review": {
-      const taskHint =
-        typeof snapshot.draftTaskCount === "number" &&
-        snapshot.draftTaskCount > 0
-          ? ` (${pluralize(snapshot.draftTaskCount, "task")})`
-          : "";
-      return [{ text: `plan ready${taskHint}`, tone: "warning" }];
-    }
-
     case "running": {
       const groups: StyledSegment[][] = [];
       if (counts.total > 0) {
