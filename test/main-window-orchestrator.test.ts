@@ -20,6 +20,7 @@ import { TroopController } from "../src/controller.ts";
 import { buildWakeupContent } from "../src/extension/completion.ts";
 import {
   TROOP_MILESTONE_ENTRY_TYPE,
+  TROOP_WAKEUP_MESSAGE_TYPE,
   type TroopMilestoneData,
 } from "../src/extension/scrollback.ts";
 import {
@@ -1194,5 +1195,972 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
         assert.match(lines[0]!, /\[Phase 2: Adapters\]/);
       }
     }
+  });
+
+  it("enforces autonomous guardrails on troop_control(action: 'resume') and supports operator maxTotalSpawns recovery", async () => {
+    const repoRoot = makeTempDir("pi-troop-resume-guard-");
+    initGitRepo(repoRoot);
+
+    const run: SwarmRun = {
+      schemaVersion: 1,
+      id: "run-guard",
+      goal: "Guardrail test",
+      baseCommit: "11111111",
+      integrationBranch: "troop/run-guard/integration",
+      expectedIntegrationSha: "11111111",
+      contractVersion: 1,
+      contractSha256: "abc",
+      status: "paused",
+      pauseReason: "budget_exceeded",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      config: resolveRunConfig({ maxBudgetUsd: 5, maxTotalSpawns: 4 }),
+      budget: { spawnsUsed: 4, inputTokens: 100, outputTokens: 50, estimatedCostUsd: 5.1 },
+    };
+
+    let triageContext: TroopStatusSnapshot["triageContext"];
+    const resumeCalls: Array<Record<string, unknown> | undefined> = [];
+
+    const fakePi = makeFakePi();
+    const ext = createPiTroopExtension({
+      resolveRepoRoot: () => repoRoot,
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (id) => new FleetRunsPublisher(id),
+      createRunner: () => new FakeRunnerAdapter(),
+      createFromPlan: async () => {
+        throw new Error("unused");
+      },
+      openActive: async () => ({
+        waitUntilSettled: async () => run,
+        pause: async () => {},
+        resume: async (opts) => {
+          resumeCalls.push(opts as Record<string, unknown> | undefined);
+          run.status = "running";
+          run.pauseReason = undefined;
+        },
+        diff: async () => ({ stat: "", patch: "", truncated: false }),
+        apply: async () => ({ ok: true, mode: "auto" }),
+        abort: async () => {},
+        clean: async () => {},
+        getSnapshot: () => ({
+          run,
+          tasks: [],
+          blackboardCount: 0,
+          contractsMarkdown: "# C",
+          activeWorkers: 0,
+          mergeQueueDepth: 0,
+          ...(triageContext ? { triageContext } : {}),
+        }),
+        inspectTask: () => {
+          throw new Error("none");
+        },
+        getRecentAuditEvents: () => [],
+        getLastDiagnostic: () => undefined,
+        shutdown: async () => {},
+      }),
+      openLatestRun: async () => null,
+    });
+    ext(fakePi.pi);
+
+    const { ctx } = makeFakeCtx({ cwd: repoRoot, hasUI: true });
+    await fakePi.emitEvent("session_start", {}, ctx);
+
+    // Put extension in autonomous mode via wakeup turn
+    await fakePi.emitEvent(
+      "before_agent_start",
+      {
+        systemPrompt: "BASE",
+        messageType: "custom",
+        message: { role: "custom", customType: TROOP_WAKEUP_MESSAGE_TYPE },
+      },
+      ctx,
+    );
+
+    // 1. Autonomous turn cannot raise maxBudgetUsd
+    const budgetRaiseRes = await fakePi.callTool(
+      "troop_control",
+      { action: "resume", maxBudgetUsd: 20 },
+      ctx,
+    );
+    assert.deepEqual(budgetRaiseRes.details, {
+      ok: false,
+      humanDecisionRequired: true,
+      action: "resume",
+      pauseReason: "budget_exceeded",
+    });
+    assert.equal(resumeCalls.length, 0);
+
+    // 2. Autonomous turn cannot raise/uncap maxTotalSpawns
+    run.pauseReason = "spawn_ceiling";
+    const spawnRaiseRes = await fakePi.callTool(
+      "troop_control",
+      { action: "resume", maxTotalSpawns: null },
+      ctx,
+    );
+    assert.deepEqual(spawnRaiseRes.details, {
+      ok: false,
+      humanDecisionRequired: true,
+      action: "resume",
+      pauseReason: "spawn_ceiling",
+    });
+    assert.equal(resumeCalls.length, 0);
+
+    // 3. Autonomous turn cannot resume any human checkpoint pause reason
+    for (const reason of [
+      "budget_exceeded",
+      "spawn_ceiling",
+      "setup_required",
+      "proposal_review",
+      "integrity_error",
+    ] as const) {
+      run.status = "paused";
+      run.pauseReason = reason;
+      triageContext = undefined;
+      const refused = await fakePi.callTool(
+        "troop_control",
+        { action: "resume" },
+        ctx,
+      );
+      assert.deepEqual(refused.details, {
+        ok: false,
+        humanDecisionRequired: true,
+        action: "resume",
+        pauseReason: reason,
+      });
+    }
+    assert.equal(resumeCalls.length, 0);
+
+    // 4. Autonomous turn can resume triageable pause only when humanDecisionRequired === false
+    run.status = "paused";
+    run.pauseReason = "task_failed";
+    triageContext = {
+      pauseReason: "task_failed",
+      remediationsUsed: 0,
+      maxAutoRemediations: 2,
+      remediationsRemaining: 2,
+      amendmentsUsed: 0,
+      maxAutoAmendments: 1,
+      amendmentsRemaining: 1,
+      stagnated: false,
+      humanDecisionRequired: false,
+      failedTasks: [],
+      pendingContractBlockers: [],
+    };
+    const autoAllowed = await fakePi.callTool(
+      "troop_control",
+      { action: "resume" },
+      ctx,
+    );
+    assert.equal((autoAllowed.details as { ok: boolean }).ok, true);
+    assert.equal(resumeCalls.length, 1);
+    assert.equal(resumeCalls[0]?.isAutonomousTurn, true);
+
+    // 5. Operator turn can raise or uncap maxTotalSpawns to recover from spawn_ceiling
+    await fakePi.emitEvent(
+      "before_agent_start",
+      { systemPrompt: "BASE", messageType: "user" },
+      ctx,
+    );
+    run.status = "paused";
+    run.pauseReason = "spawn_ceiling";
+    triageContext = undefined;
+    const opRaise = await fakePi.callTool(
+      "troop_control",
+      { action: "resume", maxTotalSpawns: 12 },
+      ctx,
+    );
+    assert.equal((opRaise.details as { ok: boolean }).ok, true);
+    assert.equal(resumeCalls.length, 2);
+    assert.equal(resumeCalls[1]?.maxTotalSpawns, 12);
+    assert.equal(resumeCalls[1]?.isAutonomousTurn, false);
+
+    run.status = "paused";
+    run.pauseReason = "spawn_ceiling";
+    const opUncap = await fakePi.callTool(
+      "troop_control",
+      { action: "resume", maxTotalSpawns: null },
+      ctx,
+    );
+    assert.equal((opUncap.details as { ok: boolean }).ok, true);
+    assert.equal(resumeCalls.length, 3);
+    assert.equal(resumeCalls[2]?.maxTotalSpawns, null);
+    assert.equal(resumeCalls[2]?.isAutonomousTurn, false);
+  });
+
+  it("tracks turn origin across queued followUp/steer message_start events without flipping on unrelated custom messages", async () => {
+    const repoRoot = makeTempDir("pi-troop-msg-start-");
+    initGitRepo(repoRoot);
+
+    const run: SwarmRun = {
+      schemaVersion: 1,
+      id: "run-origin",
+      goal: "Turn origin tracking",
+      baseCommit: "11111111",
+      integrationBranch: "troop/run-origin/integration",
+      expectedIntegrationSha: "11111111",
+      contractVersion: 1,
+      contractSha256: "abc",
+      status: "paused",
+      pauseReason: "budget_exceeded",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      config: resolveRunConfig({ maxBudgetUsd: 5 }),
+      budget: { spawnsUsed: 1, inputTokens: 0, outputTokens: 0, estimatedCostUsd: 5.5 },
+    };
+
+    const resumeCalls: Array<Record<string, unknown> | undefined> = [];
+    const fakePi = makeFakePi();
+    const ext = createPiTroopExtension({
+      resolveRepoRoot: () => repoRoot,
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (id) => new FleetRunsPublisher(id),
+      createRunner: () => new FakeRunnerAdapter(),
+      createFromPlan: async () => {
+        throw new Error("unused");
+      },
+      openActive: async () => ({
+        waitUntilSettled: async () => run,
+        pause: async () => {},
+        resume: async (opts) => {
+          resumeCalls.push(opts as Record<string, unknown> | undefined);
+          run.status = "running";
+          run.pauseReason = undefined;
+        },
+        diff: async () => ({ stat: "", patch: "", truncated: false }),
+        apply: async () => ({ ok: true, mode: "auto" }),
+        abort: async () => {},
+        clean: async () => {},
+        getSnapshot: () => ({
+          run,
+          tasks: [],
+          blackboardCount: 0,
+          contractsMarkdown: "# C",
+          activeWorkers: 0,
+          mergeQueueDepth: 0,
+        }),
+        inspectTask: () => {
+          throw new Error("none");
+        },
+        getRecentAuditEvents: () => [],
+        getLastDiagnostic: () => undefined,
+        shutdown: async () => {},
+      }),
+      openLatestRun: async () => null,
+    });
+    ext(fakePi.pi);
+
+    const { ctx } = makeFakeCtx({ cwd: repoRoot, hasUI: true });
+    await fakePi.emitEvent("session_start", {}, ctx);
+
+    // 1. Start in a user turn via before_agent_start
+    await fakePi.emitEvent(
+      "before_agent_start",
+      { systemPrompt: "BASE", messageType: "user" },
+      ctx,
+    );
+
+    // 2. Unrelated custom message via message_start must NOT flip origin to autonomous
+    await fakePi.emitEvent(
+      "message_start",
+      {
+        type: "message_start",
+        message: { role: "custom", customType: "unrelated-extension-banner" },
+      },
+      ctx,
+    );
+    const stillOperator = await fakePi.callTool(
+      "troop_control",
+      { action: "resume", maxBudgetUsd: 10 },
+      ctx,
+    );
+    assert.equal((stillOperator.details as { ok: boolean }).ok, true);
+    assert.equal(resumeCalls.length, 1);
+    assert.equal(resumeCalls[0]?.isAutonomousTurn, false);
+
+    // 3. Queued followUp pi-troop-wakeup arrives mid-stream (no before_agent_start!) -> flips to autonomous
+    run.status = "paused";
+    run.pauseReason = "budget_exceeded";
+    await fakePi.emitEvent(
+      "message_start",
+      {
+        type: "message_start",
+        message: { role: "custom", customType: TROOP_WAKEUP_MESSAGE_TYPE },
+      },
+      ctx,
+    );
+    const blockedOnWakeup = await fakePi.callTool(
+      "troop_control",
+      { action: "resume", maxBudgetUsd: 25 },
+      ctx,
+    );
+    assert.equal((blockedOnWakeup.details as { ok: boolean }).ok, false);
+    assert.equal(
+      (blockedOnWakeup.details as { humanDecisionRequired?: boolean })
+        .humanDecisionRequired,
+      true,
+    );
+    assert.equal(resumeCalls.length, 1);
+
+    // 4. Queued user steer/followUp arrives mid-stream (no before_agent_start!) -> flips back to operator
+    await fakePi.emitEvent(
+      "message_start",
+      {
+        type: "message_start",
+        message: { role: "user", content: "Raise budget to $25 and resume" },
+      },
+      ctx,
+    );
+    const operatorRecovered = await fakePi.callTool(
+      "troop_control",
+      { action: "resume", maxBudgetUsd: 25 },
+      ctx,
+    );
+    assert.equal((operatorRecovered.details as { ok: boolean }).ok, true);
+    assert.equal(resumeCalls.length, 2);
+    assert.equal(resumeCalls[1]?.maxBudgetUsd, 25);
+    assert.equal(resumeCalls[1]?.isAutonomousTurn, false);
+  });
+
+  it("stops runaway scout subagent if AbortSignal fires while runner.spawn() is in flight", async () => {
+    const repoRoot = makeTempDir("pi-troop-scout-abort-race-");
+    initGitRepo(repoRoot);
+
+    const stoppedRunIds: string[] = [];
+    let resolveSpawn!: (res: { runId: string }) => void;
+    let spawnStarted!: () => void;
+    const spawnStartedPromise = new Promise<void>((resolve) => {
+      spawnStarted = resolve;
+    });
+
+    const raceRunner = {
+      name: "race-runner",
+      supportsSteer: false,
+      async isAvailable() {
+        return true;
+      },
+      async spawn() {
+        spawnStarted();
+        return await new Promise<{ runId: string }>((resolve) => {
+          resolveSpawn = resolve;
+        });
+      },
+      async status(runId: string) {
+        return { runId, state: "stopped" as const };
+      },
+      async steer() {},
+      async stop(runId: string) {
+        stoppedRunIds.push(runId);
+      },
+      onEvent() {
+        return () => {};
+      },
+    };
+
+    const abortController = new AbortController();
+    const scoutPromise = executeTroopScout(
+      {
+        queries: [{ id: "q-race", topic: "Race", question: "Test abort race" }],
+        includeRepoContext: false,
+      },
+      {
+        repoRoot,
+        cwd: repoRoot,
+        runner: raceRunner,
+        signal: abortController.signal,
+      },
+    );
+
+    // Wait until runner.spawn() is in flight, then abort BEFORE spawn() resolves
+    await spawnStartedPromise;
+    abortController.abort();
+    // Now resolve spawn() after onAbort already settled the waiter
+    resolveSpawn({ runId: "scout-run-in-flight-1" });
+
+    const res = await scoutPromise;
+    assert.equal(res.aborted, true);
+    assert.equal(res.ok, false);
+    assert.deepEqual(stoppedRunIds, ["scout-run-in-flight-1"]);
+  });
+
+  it("short-circuits remaining troop_scout queries on maxBudgetUsd and meters mid-wave scout spend via recordExternalBudget", async () => {
+    const repoRoot = makeTempDir("pi-troop-scout-budget-");
+    initGitRepo(repoRoot);
+    const globalCfgPath = process.env.PI_TROOP_GLOBAL_CONFIG!;
+    const userConfigOpts = { env: { PI_TROOP_GLOBAL_CONFIG: globalCfgPath } };
+    saveGlobalConfig(
+      { maxConcurrency: 1, maxBudgetUsd: 1.0 },
+      userConfigOpts,
+    );
+
+    const spawnedTopics: string[] = [];
+    const runner = new FakeRunnerAdapter({
+      onSpawn: async (req, handle) => {
+        spawnedTopics.push(req.label ?? req.nodeId);
+        handle.complete({
+          output: `Findings for ${req.nodeId}`,
+          usage: { inputTokens: 100, outputTokens: 50, costUsd: 0.5 },
+        });
+      },
+    });
+
+    // Direct executeTroopScout short-circuit with currentRunCostUsd = 0.6 and maxBudgetUsd = 1.0
+    const scoutRes = await executeTroopScout(
+      {
+        queries: [
+          { id: "q1", topic: "Area 1", question: "Inspect 1" },
+          { id: "q2", topic: "Area 2", question: "Inspect 2" },
+          { id: "q3", topic: "Area 3", question: "Inspect 3" },
+        ],
+        includeRepoContext: false,
+      },
+      {
+        repoRoot,
+        cwd: repoRoot,
+        runner,
+        currentRunCostUsd: 0.6,
+        userConfigOpts,
+      },
+    );
+
+    // Query 1 launches (0.6 -> 1.1 >= 1.0), queries 2 and 3 are skipped without spawning!
+    assert.equal(spawnedTopics.length, 1);
+    assert.equal(scoutRes.ok, true);
+    assert.equal(scoutRes.results[0]?.ok, true);
+    assert.equal(scoutRes.results[1]?.ok, false);
+    assert.equal(scoutRes.results[1]?.skippedReason, "maxBudgetUsd");
+    assert.equal(scoutRes.results[2]?.ok, false);
+    assert.equal(scoutRes.results[2]?.skippedReason, "maxBudgetUsd");
+    assert.match(scoutRes.text, /SKIPPED — maxBudgetUsd/);
+
+    // Mid-wave scout usage is metered directly into controller.recordExternalBudget("troop-scout", delta)
+    const metered: Array<{ role: string; delta: BudgetState }> = [];
+    const activeRun: SwarmRun = {
+      schemaVersion: 1,
+      id: "run-midwave-scout",
+      goal: "Mid-wave scout",
+      baseCommit: "11111111",
+      integrationBranch: "troop/run-midwave-scout/integration",
+      expectedIntegrationSha: "11111111",
+      contractVersion: 1,
+      contractSha256: "abc",
+      status: "running",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      config: resolveRunConfig({ maxBudgetUsd: 10 }),
+      budget: { spawnsUsed: 1, inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0.2 },
+    };
+
+    const fakePi = makeFakePi();
+    const ext = createPiTroopExtension({
+      resolveRepoRoot: () => repoRoot,
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (id) => new FleetRunsPublisher(id),
+      createRunner: () => runner,
+      createFromPlan: async () => {
+        throw new Error("unused");
+      },
+      openActive: async () => ({
+        waitUntilSettled: async () => activeRun,
+        pause: async () => {},
+        resume: async () => {},
+        recordExternalBudget: (role, delta) => {
+          metered.push({ role, delta });
+        },
+        diff: async () => ({ stat: "", patch: "", truncated: false }),
+        apply: async () => ({ ok: true, mode: "auto" }),
+        abort: async () => {},
+        clean: async () => {},
+        getSnapshot: () => ({
+          run: activeRun,
+          tasks: [],
+          blackboardCount: 0,
+          contractsMarkdown: "# C",
+          activeWorkers: 1,
+          mergeQueueDepth: 0,
+        }),
+        inspectTask: () => {
+          throw new Error("none");
+        },
+        getRecentAuditEvents: () => [],
+        getLastDiagnostic: () => undefined,
+        shutdown: async () => {},
+      }),
+      openLatestRun: async () => null,
+      userConfigOpts,
+    });
+    ext(fakePi.pi);
+
+    const { ctx } = makeFakeCtx({ cwd: repoRoot, hasUI: true });
+    await fakePi.emitEvent("session_start", {}, ctx);
+    await fakePi.callTool(
+      "troop_scout",
+      { queries: [{ id: "mw", topic: "Mid-wave", question: "Check callers" }] },
+      ctx,
+    );
+    assert.equal(metered.length, 1);
+    assert.equal(metered[0]?.role, "troop-scout");
+    assert.equal(metered[0]?.delta.spawnsUsed, 1);
+    assert.equal(metered[0]?.delta.estimatedCostUsd, 0.5);
+  });
+
+  it("sets planBeforeDispatch: false for thorough profile in headless mode (!ctx.hasUI) and true in interactive UI", async () => {
+    const repoRoot = makeTempDir("pi-troop-thorough-headless-");
+    initGitRepo(repoRoot);
+    const globalCfgPath = process.env.PI_TROOP_GLOBAL_CONFIG!;
+    const userConfigOpts = { env: { PI_TROOP_GLOBAL_CONFIG: globalCfgPath } };
+    saveGlobalConfig({ profile: "thorough" }, userConfigOpts);
+
+    const runner = new FakeRunnerAdapter({
+      onSpawn: async (_req, handle) => {
+        handle.complete({ output: "ok" });
+      },
+    });
+
+    const fakePi = makeFakePi();
+    const ext = createPiTroopExtension({
+      resolveRepoRoot: () => repoRoot,
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (id) => new FleetRunsPublisher(id),
+      createRunner: () => runner,
+      createFromPlan: async () => {
+        throw new Error("unused");
+      },
+      openActive: async () => null,
+      openLatestRun: async () => null,
+      userConfigOpts,
+    });
+    ext(fakePi.pi);
+
+    const { ctx: uiCtx } = makeFakeCtx({ cwd: repoRoot, hasUI: true });
+    const uiRes = await fakePi.callTool(
+      "troop_scout",
+      { queries: [{ topic: "UI check", question: "Check" }] },
+      uiCtx,
+    );
+    assert.match(uiRes.text, /Profile: thorough \(planBeforeDispatch: true\)/);
+
+    const { ctx: headlessCtx } = makeFakeCtx({ cwd: repoRoot, hasUI: false });
+    const headlessRes = await fakePi.callTool(
+      "troop_scout",
+      { queries: [{ topic: "Headless check", question: "Check" }] },
+      headlessCtx,
+    );
+    assert.match(
+      headlessRes.text,
+      /Profile: thorough \(planBeforeDispatch: false\)/,
+    );
+  });
+
+  it("pre-suppresses wakeups and awaits handleTerminal on synchronous settlement in troop_control(resume), troop_update, and wait:false dispatchFromPlan", async () => {
+    const repoRoot = makeTempDir("pi-troop-wait-races-");
+    initGitRepo(repoRoot);
+
+    // Part A: troop_control(resume, wait: true) synchronously completes during ctrl.resume()
+    {
+      const run: SwarmRun = {
+        schemaVersion: 1,
+        id: "run-sync-resume",
+        goal: "Sync resume",
+        baseCommit: "11111111",
+        integrationBranch: "troop/run-sync-resume/integration",
+        expectedIntegrationSha: "22222222",
+        contractVersion: 1,
+        contractSha256: "abc",
+        status: "paused",
+        pauseReason: "user",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        config: resolveRunConfig({ autoApply: true }),
+        budget: { spawnsUsed: 1, inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 },
+      };
+
+      let applyFinished = false;
+      let onStateChangeCb: ((snap: TroopStatusSnapshot) => void) | undefined;
+
+      const makeSnap = (): TroopStatusSnapshot => ({
+        run: { ...run },
+        tasks: [],
+        blackboardCount: 0,
+        contractsMarkdown: "# C",
+        activeWorkers: 0,
+        mergeQueueDepth: 0,
+      });
+
+      const fakePi = makeFakePi();
+      const ext = createPiTroopExtension({
+        resolveRepoRoot: () => repoRoot,
+        registerRoles: () => ({ ok: true, dispose() {} }),
+        createFleetPublisher: (id) => new FleetRunsPublisher(id),
+        createRunner: () => new FakeRunnerAdapter(),
+        createFromPlan: async () => {
+          throw new Error("unused");
+        },
+        openActive: async (opts) => {
+          onStateChangeCb = opts.onStateChange;
+          return {
+            waitUntilSettled: async () => run,
+            pause: async () => {},
+            resume: async () => {
+              // Synchronously settles during resume() AND emits onStateChange!
+              run.status = "completed";
+              run.pauseReason = undefined;
+              onStateChangeCb?.(makeSnap());
+            },
+            diff: async () => ({ stat: "", patch: "", truncated: false }),
+            apply: async () => {
+              await new Promise((r) => setTimeout(r, 15));
+              applyFinished = true;
+              return {
+                ok: true,
+                mode: "auto",
+                strategyUsed: "ff",
+                targetBranch: "main",
+                preApplyHeadSha: "11111111",
+                appliedHeadSha: "22222222",
+              };
+            },
+            abort: async () => {},
+            clean: async () => {},
+            getSnapshot: makeSnap,
+            inspectTask: () => {
+              throw new Error("none");
+            },
+            getRecentAuditEvents: () => [],
+            getLastDiagnostic: () => undefined,
+            shutdown: async () => {},
+          };
+        },
+        openLatestRun: async () => null,
+      });
+      ext(fakePi.pi);
+
+      const { ctx } = makeFakeCtx({ cwd: repoRoot, hasUI: true });
+      await fakePi.emitEvent("session_start", {}, ctx);
+      const res = await fakePi.callTool(
+        "troop_control",
+        { action: "resume", wait: true },
+        ctx,
+      );
+      // handleTerminal was awaited before returning, landing is reported, and ZERO duplicate wakeups fired!
+      assert.equal(applyFinished, true);
+      const details = res.details as {
+        status: string;
+        landing?: { status: string };
+      };
+      assert.equal(details.status, "completed");
+      assert.equal(details.landing?.status, "applied");
+      assert.equal(fakePi.sentMessages.length, 0);
+    }
+
+    // Part B: troop_update(wait: true) synchronously completes during ctrl.mutateDag()
+    {
+      const run: SwarmRun = {
+        schemaVersion: 1,
+        id: "run-sync-update",
+        goal: "Sync update",
+        baseCommit: "11111111",
+        integrationBranch: "troop/run-sync-update/integration",
+        expectedIntegrationSha: "33333333",
+        contractVersion: 1,
+        contractSha256: "abc",
+        status: "paused",
+        pauseReason: "final_verify_failed",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        config: resolveRunConfig({ autoApply: true }),
+        budget: { spawnsUsed: 1, inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 },
+      };
+
+      let applyFinished = false;
+      let onStateChangeCb: ((snap: TroopStatusSnapshot) => void) | undefined;
+      const makeSnap = (): TroopStatusSnapshot => ({
+        run: { ...run },
+        tasks: [],
+        blackboardCount: 0,
+        contractsMarkdown: "# C",
+        activeWorkers: 0,
+        mergeQueueDepth: 0,
+      });
+
+      const fakePi = makeFakePi();
+      const ext = createPiTroopExtension({
+        resolveRepoRoot: () => repoRoot,
+        registerRoles: () => ({ ok: true, dispose() {} }),
+        createFleetPublisher: (id) => new FleetRunsPublisher(id),
+        createRunner: () => new FakeRunnerAdapter(),
+        createFromPlan: async () => {
+          throw new Error("unused");
+        },
+        openActive: async (opts) => {
+          onStateChangeCb = opts.onStateChange;
+          return {
+            waitUntilSettled: async () => run,
+            pause: async () => {},
+            resume: async () => {},
+            mutateDag: async () => {
+              run.status = "completed";
+              run.pauseReason = undefined;
+              onStateChangeCb?.(makeSnap());
+              return { ok: true, resumed: true };
+            },
+            diff: async () => ({ stat: "", patch: "", truncated: false }),
+            apply: async () => {
+              await new Promise((r) => setTimeout(r, 15));
+              applyFinished = true;
+              return {
+                ok: true,
+                mode: "auto",
+                strategyUsed: "ff",
+                targetBranch: "main",
+                preApplyHeadSha: "11111111",
+                appliedHeadSha: "33333333",
+              };
+            },
+            abort: async () => {},
+            clean: async () => {},
+            getSnapshot: makeSnap,
+            inspectTask: () => {
+              throw new Error("none");
+            },
+            getRecentAuditEvents: () => [],
+            getLastDiagnostic: () => undefined,
+            shutdown: async () => {},
+          };
+        },
+        openLatestRun: async () => null,
+      });
+      ext(fakePi.pi);
+
+      const { ctx } = makeFakeCtx({ cwd: repoRoot, hasUI: false });
+      await fakePi.emitEvent("session_start", {}, ctx);
+      const res = await fakePi.callTool(
+        "troop_update",
+        { resume: true },
+        ctx,
+      );
+      assert.equal(applyFinished, true);
+      const details = res.details as {
+        status: string;
+        landing?: { status: string };
+      };
+      assert.equal(details.status, "completed");
+      assert.equal(details.landing?.status, "applied");
+      assert.equal(fakePi.sentMessages.length, 0);
+    }
+
+    // Part C: dispatchFromPlan with wait: false where createFromPlan immediately pauses on budget_exceeded
+    {
+      const pausedRun: SwarmRun = {
+        schemaVersion: 1,
+        id: "run-immediate-pause",
+        goal: "Immediate pause",
+        baseCommit: "11111111",
+        integrationBranch: "troop/run-immediate-pause/integration",
+        expectedIntegrationSha: "11111111",
+        contractVersion: 1,
+        contractSha256: "abc",
+        status: "paused",
+        pauseReason: "budget_exceeded",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        config: resolveRunConfig({ maxBudgetUsd: 1 }),
+        budget: { spawnsUsed: 1, inputTokens: 0, outputTokens: 0, estimatedCostUsd: 1.5 },
+      };
+      const pausedSnap: TroopStatusSnapshot = {
+        run: pausedRun,
+        tasks: [],
+        blackboardCount: 0,
+        contractsMarkdown: "# C",
+        activeWorkers: 0,
+        mergeQueueDepth: 0,
+      };
+
+      const fakePi = makeFakePi();
+      const ext = createPiTroopExtension({
+        resolveRepoRoot: () => repoRoot,
+        registerRoles: () => ({ ok: true, dispose() {} }),
+        createFleetPublisher: (id) => new FleetRunsPublisher(id),
+        createRunner: () => new FakeRunnerAdapter(),
+        createFromPlan: async (_plan, opts) => {
+          // Fires onStateChange while controller is still null inside createFromPlan
+          opts.onStateChange?.(pausedSnap);
+          return {
+            waitUntilSettled: async () => pausedRun,
+            pause: async () => {},
+            resume: async () => {},
+            diff: async () => ({ stat: "", patch: "", truncated: false }),
+            apply: async () => ({ ok: true, mode: "auto" }),
+            abort: async () => {},
+            clean: async () => {},
+            getSnapshot: () => pausedSnap,
+            inspectTask: () => {
+              throw new Error("none");
+            },
+            getRecentAuditEvents: () => [],
+            getLastDiagnostic: () => undefined,
+            shutdown: async () => {},
+          };
+        },
+        openActive: async () => null,
+        openLatestRun: async () => null,
+      });
+      ext(fakePi.pi);
+
+      const { ctx } = makeFakeCtx({ cwd: repoRoot, hasUI: true });
+      await fakePi.emitEvent("session_start", {}, ctx);
+      const dispRes = await fakePi.callTool(
+        "troop_dispatch",
+        {
+          goal: "Immediate pause",
+          contracts: "# C",
+          wait: false,
+          tasks: [
+            {
+              id: "t1",
+              title: "Task 1",
+              description: "Do work",
+              ownedPaths: ["src/a.ts"],
+              acceptanceCriteria: ["Done"],
+            },
+          ],
+        },
+        ctx,
+      );
+      assert.equal(
+        (dispRes.details as { pauseReason?: string }).pauseReason,
+        "budget_exceeded",
+      );
+      // Allow emitPauseWakeup microtask to flush
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(fakePi.sentMessages.length, 1);
+      assert.equal(
+        (fakePi.sentMessages[0]?.message as { customType?: string }).customType,
+        TROOP_WAKEUP_MESSAGE_TYPE,
+      );
+    }
+  });
+
+  it("allows troop_update steerTasks to target a task added in the same addTasks batch", async () => {
+    const repoRoot = makeTempDir("pi-troop-add-and-steer-");
+    initGitRepo(repoRoot);
+
+    const run: SwarmRun = {
+      schemaVersion: 1,
+      id: "run-add-steer",
+      goal: "Add and steer",
+      baseCommit: "11111111",
+      integrationBranch: "troop/run-add-steer/integration",
+      expectedIntegrationSha: "11111111",
+      contractVersion: 1,
+      contractSha256: "abc",
+      status: "running",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      config: resolveRunConfig(),
+      budget: { spawnsUsed: 1, inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 },
+    };
+
+    let capturedMutation: Record<string, unknown> | undefined;
+    const fakePi = makeFakePi();
+    const ext = createPiTroopExtension({
+      resolveRepoRoot: () => repoRoot,
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (id) => new FleetRunsPublisher(id),
+      createRunner: () => new FakeRunnerAdapter(),
+      createFromPlan: async () => {
+        throw new Error("unused");
+      },
+      openActive: async () => ({
+        waitUntilSettled: async () => run,
+        pause: async () => {},
+        resume: async () => {},
+        mutateDag: async (mutation) => {
+          capturedMutation = mutation as unknown as Record<string, unknown>;
+          return {
+            ok: true,
+            addedTasks: [
+              {
+                id: "new-helper",
+                title: "Add helper",
+                description: "Helper",
+                dependsOn: [],
+                ownedPaths: ["src/helper.ts"],
+                acceptanceCriteria: ["Works"],
+                leaseHeld: false,
+                status: "pending",
+                attempts: [],
+              },
+            ],
+            steeredResults: [
+              {
+                mode: "queued_note",
+                taskId: "new-helper",
+                message: "Watch out for edge cases",
+              },
+            ],
+          };
+        },
+        diff: async () => ({ stat: "", patch: "", truncated: false }),
+        apply: async () => ({ ok: true, mode: "auto" }),
+        abort: async () => {},
+        clean: async () => {},
+        getSnapshot: () => ({
+          run,
+          tasks: [
+            {
+              id: "existing-task",
+              title: "Existing",
+              description: "Existing",
+              dependsOn: [],
+              ownedPaths: ["src/base.ts"],
+              acceptanceCriteria: ["Done"],
+              leaseHeld: true,
+              status: "running",
+              attempts: [],
+            },
+          ],
+          blackboardCount: 0,
+          contractsMarkdown: "# C",
+          activeWorkers: 1,
+          mergeQueueDepth: 0,
+        }),
+        inspectTask: () => {
+          throw new Error("none");
+        },
+        getRecentAuditEvents: () => [],
+        getLastDiagnostic: () => undefined,
+        shutdown: async () => {},
+      }),
+      openLatestRun: async () => null,
+    });
+    ext(fakePi.pi);
+
+    const { ctx } = makeFakeCtx({ cwd: repoRoot, hasUI: true });
+    await fakePi.emitEvent("session_start", {}, ctx);
+    const res = await fakePi.callTool(
+      "troop_update",
+      {
+        addTasks: [
+          {
+            id: "new-helper",
+            title: "Add helper",
+            description: "Write helper",
+            ownedPaths: ["src/helper.ts"],
+            acceptanceCriteria: ["Helper works"],
+          },
+        ],
+        steerTasks: [
+          {
+            taskId: "new-helper",
+            message: "Watch out for edge cases",
+          },
+        ],
+      },
+      ctx,
+    );
+    assert.equal((res.details as { ok: boolean }).ok, true);
+    assert.deepEqual(capturedMutation?.steerTasks, [
+      { taskId: "new-helper", message: "Watch out for edge cases" },
+    ]);
   });
 });

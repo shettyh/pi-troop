@@ -121,7 +121,7 @@ export function assertWizardScopeAllowed(
 }
 
 export interface ResolveRunEffectiveOverridesOptions {
-  /** CLI `--trust-project-commands`: honor untrusted project shell commands for this run. */
+  /** Honor untrusted project shell commands for this run (e.g. via PI_TROOP_TRUST_PROJECT_COMMANDS=1). */
   trustProjectCommands?: boolean;
 }
 
@@ -138,7 +138,8 @@ export interface ResolveRunEffectiveOverridesResult {
  * untrusted project shell commands were explicitly declined.
  *
  * Headless sessions (`!ctx.hasUI`) fail loudly when `.pi/troop.json` contains
- * untrusted shell commands unless `--trust-project-commands` is passed.
+ * untrusted shell commands unless `PI_TROOP_TRUST_PROJECT_COMMANDS=1` (or
+ * `opts.trustProjectCommands`) is set.
  */
 export async function resolveRunEffectiveOverridesWithTrust(
   ctx: ExtensionContext,
@@ -212,7 +213,8 @@ export async function resolveRunEffectiveOverridesWithTrust(
  * JSON / CLI keys always win over profile defaults).
  *
  * Headless sessions (`!ctx.hasUI`) fail loudly when `.pi/troop.json` contains
- * untrusted shell commands unless `--trust-project-commands` is passed.
+ * untrusted shell commands unless `PI_TROOP_TRUST_PROJECT_COMMANDS=1` (or
+ * `opts.trustProjectCommands`) is set.
  */
 export async function resolveRunEffectiveOverrides(
   ctx: ExtensionContext,

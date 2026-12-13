@@ -697,9 +697,6 @@ export async function runCli(
           ...(parsed.values.get("--pi-subagents")
             ? { piSubagentsPath: parsed.values.get("--pi-subagents") }
             : {}),
-          ...(parsed.values.get("--pi-subagents")
-            ? { piSubagentsPath: parsed.values.get("--pi-subagents") }
-            : {}),
           forceSwarm: parsed.booleans.has("--force-swarm"),
           checkFalsePositives: parsed.booleans.has("--check-fp"),
           keepRepos: parsed.booleans.has("--keep-repos"),

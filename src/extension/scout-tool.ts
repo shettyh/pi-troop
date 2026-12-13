@@ -42,6 +42,7 @@ export interface TroopScoutQueryOutcome {
   ok: boolean;
   findings?: string;
   error?: string;
+  skippedReason?: "maxBudgetUsd";
   usage?: RunUsage;
   runId?: string;
 }
@@ -63,6 +64,9 @@ export interface ExecuteTroopScoutOptions {
   runner: RunnerAdapter;
   activeRunId?: string;
   activeGoal?: string;
+  hasUI?: boolean;
+  currentRunCostUsd?: number;
+  maxBudgetUsd?: number;
   userConfigOpts?: UserConfigOptions;
   signal?: AbortSignal;
   onUpdate?: (update: TroopScoutProgressUpdate) => void;
@@ -127,11 +131,12 @@ function readGitDirtyStatus(repoRoot: string): {
 export function buildTroopRepoContextFooter(
   repoRoot: string,
   effective: EffectiveConfigResult,
-  opts?: { userConfigOpts?: UserConfigOptions },
+  opts?: { userConfigOpts?: UserConfigOptions; hasUI?: boolean },
 ): string {
   const env = opts?.userConfigOpts?.env ?? process.env;
   const trustedViaEnv = env.PI_TROOP_TRUST_PROJECT_COMMANDS === "1";
-  const planBeforeDispatch = profilePlansByDefault(effective.profile);
+  const planBeforeDispatch =
+    opts?.hasUI !== false && profilePlansByDefault(effective.profile);
   const cfg = effective.config;
 
   const lines: string[] = [
@@ -277,6 +282,10 @@ function formatScoutFindingsReport(
     if (item.ok) {
       const body = item.findings?.trim() || "(no output returned)";
       sections.push(`## [${item.id}] ${item.topic}\n${body}`);
+    } else if (item.skippedReason === "maxBudgetUsd") {
+      sections.push(
+        `## [${item.id}] ${item.topic} (SKIPPED — maxBudgetUsd)\n${item.error ?? "Skipped: maxBudgetUsd ceiling reached."}`,
+      );
     } else {
       sections.push(
         `## [${item.id}] ${item.topic} (FAILED)\nError: ${item.error ?? "unknown error"}`,
@@ -372,10 +381,24 @@ export async function executeTroopScout(
   const repoContext = includeRepoContext
     ? buildTroopRepoContextFooter(opts.repoRoot, effective, {
         userConfigOpts: opts.userConfigOpts,
+        hasUI: opts.hasUI,
       })
     : undefined;
 
   const usageDelta = emptyBudgetState();
+  const effectiveMaxBudgetUsd =
+    opts.maxBudgetUsd !== undefined
+      ? opts.maxBudgetUsd
+      : effective.config.maxBudgetUsd;
+  const baseCostUsd =
+    typeof opts.currentRunCostUsd === "number" &&
+    Number.isFinite(opts.currentRunCostUsd) &&
+    opts.currentRunCostUsd > 0
+      ? opts.currentRunCostUsd
+      : 0;
+  const isBudgetExceeded = (): boolean =>
+    effectiveMaxBudgetUsd !== undefined &&
+    baseCostUsd + usageDelta.estimatedCostUsd >= effectiveMaxBudgetUsd;
 
   if (opts.signal?.aborted) {
     const outcomes: TroopScoutQueryOutcome[] = normalizedQueries.map((q) => ({
@@ -520,6 +543,19 @@ export async function executeTroopScout(
       };
     }
 
+    if (isBudgetExceeded()) {
+      const spent = baseCostUsd + usageDelta.estimatedCostUsd;
+      failedCount++;
+      emitProgress(`${query.id}: skipped (maxBudgetUsd)`);
+      return {
+        id: query.id,
+        topic: query.topic,
+        ok: false,
+        skippedReason: "maxBudgetUsd",
+        error: `Skipped due to maxBudgetUsd (${formatUsd(effectiveMaxBudgetUsd!)}) reached (spent ${formatUsd(spent)}).`,
+      };
+    }
+
     const requestId = `scout-${randomBytes(6).toString("hex")}`;
     const taskPrompt = buildScoutResearchPrompt({
       topic: query.topic,
@@ -571,13 +607,10 @@ export async function executeTroopScout(
     try {
       const { runId } = await opts.runner.spawn(spawnReq);
       usageDelta.spawnsUsed += 1;
-      if (!waiter.settled) {
-        waiter.runId = runId;
-        waitersByRunId.set(runId, waiter);
-        activeRunIds.add(runId);
-        if (aborted || opts.signal?.aborted) {
-          aborted = true;
-          void opts.runner.stop(runId).catch(() => {});
+      if (aborted || opts.signal?.aborted) {
+        aborted = true;
+        void opts.runner.stop(runId).catch(() => {});
+        if (!waiter.settled) {
           settleWaiter(waiter, {
             id: query.id,
             topic: query.topic,
@@ -586,6 +619,10 @@ export async function executeTroopScout(
             runId,
           });
         }
+      } else if (!waiter.settled) {
+        waiter.runId = runId;
+        waitersByRunId.set(runId, waiter);
+        activeRunIds.add(runId);
       }
     } catch (err) {
       settleWaiter(waiter, {

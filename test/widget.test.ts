@@ -301,7 +301,8 @@ describe("below-editor Troop widget renderer", () => {
       { width: 100 },
     );
     assert.equal(review.length, 2);
-    assert.match(review[0], /plan ready \(5 tasks\) — \/troop to review/);
+    assert.match(review[0], /plan ready \(5 tasks\)/);
+    assert.doesNotMatch(review[0], /\/troop to review/);
 
     const finalVerify = renderTroopWidgetLines(
       makeSnapshot({

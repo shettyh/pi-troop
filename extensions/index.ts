@@ -563,6 +563,7 @@ export function createPiTroopExtension(
         config: Partial<RunConfig>;
         baseRef?: string;
         autoApplyOverride?: boolean;
+        wait?: boolean;
       },
     ): Promise<TroopControllerLike> {
       activeCtx = ctx;
@@ -636,6 +637,14 @@ export function createPiTroopExtension(
       );
       lifecycle.notifyPlanStarted(startedSnap);
       refreshWidget(ctx, startedSnap);
+      if (
+        opts.wait === false &&
+        (startedSnap.run.status === "paused" ||
+          startedSnap.run.status === "completed" ||
+          startedSnap.run.status === "failed")
+      ) {
+        lifecycle.handleStateChange(startedCtrl, startedSnap, ctx);
+      }
       return startedCtrl;
     }
 
@@ -729,15 +738,22 @@ export function createPiTroopExtension(
         return ensureController(ctx, { ...opts, silent: true });
       },
       dispatchFromPlan,
+      getPreDispatchScoutCostUsd: () =>
+        preDispatchScoutBudget?.estimatedCostUsd ?? 0,
       recordScoutUsage: (delta) => {
         // Pre-dispatch scout usage is accumulated and seeded into the next createFromPlan call.
+        // Mid-wave scout usage is metered directly into the active controller.
         const activeSnap = controller?.getSnapshot();
         const hasActiveWave =
           activeSnap &&
           activeSnap.run.status !== "completed" &&
           activeSnap.run.status !== "failed" &&
           activeSnap.run.status !== "aborted";
-        if (!hasActiveWave) {
+        if (hasActiveWave && controller) {
+          void Promise.resolve(
+            controller.recordExternalBudget?.("troop-scout", delta),
+          ).catch(() => {});
+        } else {
           preDispatchScoutBudget = mergeBudgetState(
             preDispatchScoutBudget,
             delta,

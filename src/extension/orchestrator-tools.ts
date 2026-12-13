@@ -45,6 +45,7 @@ import {
 } from "./completion.ts";
 import { resolveRunEffectiveOverridesWithTrust } from "./configure-ui.ts";
 import { executeTroopScout } from "./scout-tool.ts";
+import { TROOP_WAKEUP_MESSAGE_TYPE } from "./scrollback.ts";
 import {
   formatError,
   type ApplyIntegrationResultLike,
@@ -75,8 +76,10 @@ export interface TroopOrchestratorHost {
       config: Partial<RunConfig>;
       baseRef?: string;
       autoApplyOverride?: boolean;
+      wait?: boolean;
     },
   ): Promise<TroopControllerLike>;
+  getPreDispatchScoutCostUsd?(): number;
   recordScoutUsage(delta: BudgetState): void;
   suppressWakeupForRunId(runId: string): () => void;
   handleTerminal(
@@ -129,6 +132,14 @@ const UNAPPLIED_LANDING_STATUSES = new Set([
   "fallback_branch",
   "skipped",
   "failed",
+]);
+
+const HUMAN_CHECKPOINT_PAUSE_REASONS: ReadonlySet<string> = new Set([
+  "budget_exceeded",
+  "spawn_ceiling",
+  "setup_required",
+  "proposal_review",
+  "integrity_error",
 ]);
 
 export function resolveEffectiveLandingState(
@@ -671,8 +682,19 @@ export function registerTroopOrchestratorHooksAndTools(
   // 1. Dynamic system prompt context injection (zero overhead when idle, zero tool locking)
   if (typeof pi.on === "function") {
     pi.on("before_agent_start", (event, ctx) => {
-      const msgType = (event as { messageType?: string }).messageType;
-      host.recordTurnOrigin(msgType, ctx);
+      const rawEv = event as {
+        messageType?: string;
+        message?: { customType?: string };
+      };
+      if (rawEv.messageType === "user") {
+        host.recordTurnOrigin("user", ctx);
+      } else if (
+        rawEv.messageType === "custom" &&
+        (rawEv.message?.customType === undefined ||
+          rawEv.message.customType === TROOP_WAKEUP_MESSAGE_TYPE)
+      ) {
+        host.recordTurnOrigin("custom", ctx);
+      }
 
       const block = buildTroopOrchestratorContext(
         host.getActiveOrWarmSnapshot(),
@@ -682,6 +704,23 @@ export function registerTroopOrchestratorHooksAndTools(
       return {
         systemPrompt: `${event.systemPrompt}\n\n${block}`,
       };
+    });
+
+    // Track turn origin for queued followUp/steer messages delivered mid-stream
+    // (where before_agent_start does not re-fire).
+    pi.on("message_start", (event, ctx) => {
+      const msg = (event as {
+        message?: { role?: string; customType?: string };
+      }).message;
+      if (!msg) return;
+      if (msg.role === "user") {
+        host.recordTurnOrigin("user", ctx);
+      } else if (
+        msg.role === "custom" &&
+        msg.customType === TROOP_WAKEUP_MESSAGE_TYPE
+      ) {
+        host.recordTurnOrigin("custom", ctx);
+      }
     });
   }
 
@@ -751,14 +790,16 @@ export function registerTroopOrchestratorHooksAndTools(
       }
 
       const activeSnap = host.getActiveOrWarmSnapshot();
-      const activeRunId =
-        activeSnap && isTroopActiveStatus(activeSnap.run.status)
-          ? activeSnap.run.id
-          : undefined;
-      const activeGoal =
-        activeSnap && isTroopActiveStatus(activeSnap.run.status)
-          ? activeSnap.run.goal
-          : undefined;
+      const isWaveActive =
+        activeSnap !== null && isTroopActiveStatus(activeSnap.run.status);
+      const activeRunId = isWaveActive ? activeSnap.run.id : undefined;
+      const activeGoal = isWaveActive ? activeSnap.run.goal : undefined;
+      const currentRunCostUsd = isWaveActive
+        ? activeSnap.run.budget.estimatedCostUsd
+        : (host.getPreDispatchScoutCostUsd?.() ?? 0);
+      const activeMaxBudgetUsd = isWaveActive
+        ? activeSnap.run.config.maxBudgetUsd
+        : undefined;
 
       const res = await executeTroopScout(
         {
@@ -771,6 +812,11 @@ export function registerTroopOrchestratorHooksAndTools(
           runner,
           activeRunId,
           activeGoal,
+          hasUI: ctx.hasUI,
+          currentRunCostUsd,
+          ...(activeMaxBudgetUsd !== undefined
+            ? { maxBudgetUsd: activeMaxBudgetUsd }
+            : {}),
           userConfigOpts: host.getUserConfigOpts(),
           signal,
           onUpdate: onUpdate
@@ -794,6 +840,7 @@ export function registerTroopOrchestratorHooksAndTools(
           id: r.id,
           topic: r.topic,
           ok: r.ok,
+          ...(r.skippedReason ? { skippedReason: r.skippedReason } : {}),
           ...(r.error ? { error: r.error } : {}),
         })),
       });
@@ -990,6 +1037,8 @@ export function registerTroopOrchestratorHooksAndTools(
         }
       }
 
+      const shouldWait = params.wait ?? !ctx.hasUI;
+
       const ctrl = await host.dispatchFromPlan(
         ctx,
         {
@@ -1001,22 +1050,29 @@ export function registerTroopOrchestratorHooksAndTools(
           config: mergedConfig,
           baseRef: params.baseRef?.trim() || undefined,
           autoApplyOverride: mergedConfig.autoApply,
+          wait: shouldWait,
         },
       );
 
       const startedSnap = ctrl.getSnapshot();
       const phases = collectPhases(startedSnap.tasks);
-      const shouldWait = params.wait ?? !ctx.hasUI;
 
       if (!shouldWait) {
         const phaseNote =
           phases.length > 0 ? ` | phases: ${phases.join(", ")}` : "";
+        const statusLabel =
+          startedSnap.run.status === "paused" && startedSnap.run.pauseReason
+            ? `${startedSnap.run.status} (${startedSnap.run.pauseReason})`
+            : startedSnap.run.status;
         return textResult(
-          `Dispatched wave ${startedSnap.run.id} (${startedSnap.tasks.length} task${startedSnap.tasks.length === 1 ? "" : "s"}, status: ${startedSnap.run.status}, branch: ${startedSnap.run.integrationBranch}${phaseNote}). Progress will stream as scrollback milestones; you will be woken on completion or if triage/decision is needed.`,
+          `Dispatched wave ${startedSnap.run.id} (${startedSnap.tasks.length} task${startedSnap.tasks.length === 1 ? "" : "s"}, status: ${statusLabel}, branch: ${startedSnap.run.integrationBranch}${phaseNote}). Progress will stream as scrollback milestones; you will be woken on completion or if triage/decision is needed.`,
           {
             ok: true,
             runId: startedSnap.run.id,
             status: startedSnap.run.status,
+            ...(startedSnap.run.pauseReason
+              ? { pauseReason: startedSnap.run.pauseReason }
+              : {}),
             integrationBranch: startedSnap.run.integrationBranch,
             taskCount: startedSnap.tasks.length,
             phases,
@@ -1228,14 +1284,25 @@ export function registerTroopOrchestratorHooksAndTools(
       const tasks = beforeSnap.tasks;
 
       // Resolve flexible task references (exact ID, unique prefix, or unique title keyword) cleanly up front.
+      const addedTaskIds = new Set(
+        (params.addTasks ?? [])
+          .map((t) => (typeof t.id === "string" ? t.id.trim() : ""))
+          .filter((id) => id.length > 0),
+      );
       const resolvedUpdateTasks = params.updateTasks?.map((u) => ({
         ...u,
         taskId: resolveTaskIdOrThrow(tasks, u.taskId),
       }));
-      const resolvedSteerTasks = params.steerTasks?.map((s) => ({
-        ...s,
-        taskId: resolveTaskIdOrThrow(tasks, s.taskId),
-      }));
+      const resolvedSteerTasks = params.steerTasks?.map((s) => {
+        const trimmedRef = s.taskId.trim();
+        if (addedTaskIds.has(trimmedRef)) {
+          return { ...s, taskId: trimmedRef };
+        }
+        return {
+          ...s,
+          taskId: resolveTaskIdOrThrow(tasks, s.taskId),
+        };
+      });
       const resolvedRetryTasks = params.retryTasks?.map((r) => ({
         ...r,
         taskId: resolveTaskIdOrThrow(tasks, r.taskId),
@@ -1279,89 +1346,97 @@ export function registerTroopOrchestratorHooksAndTools(
         isAutonomousTurn: host.isAutonomousTurn(ctx),
       };
 
-      const res = await ctrl.mutateDag(mutationInput);
+      const preSuppressWait = params.wait ?? (!ctx.hasUI && effectiveResume);
+      const releaseWakeup = preSuppressWait
+        ? host.suppressWakeupForRunId(beforeSnap.run.id)
+        : null;
 
-      if (!res.ok) {
-        if (res.requiresConfirmation) {
-          const affected =
-            res.affectedIntegratedTasks && res.affectedIntegratedTasks.length > 0
-              ? res.affectedIntegratedTasks.join(", ")
-              : "(none)";
-          const diffBlock = res.contractsUnifiedDiff
-            ? `\n\nContracts diff:\n\`\`\`diff\n${res.contractsUnifiedDiff.slice(0, 4000)}\n\`\`\``
-            : "";
+      try {
+        const res = await ctrl.mutateDag(mutationInput);
+
+        if (!res.ok) {
+          if (res.requiresConfirmation) {
+            const affected =
+              res.affectedIntegratedTasks &&
+              res.affectedIntegratedTasks.length > 0
+                ? res.affectedIntegratedTasks.join(", ")
+                : "(none)";
+            const diffBlock = res.contractsUnifiedDiff
+              ? `\n\nContracts diff:\n\`\`\`diff\n${res.contractsUnifiedDiff.slice(0, 4000)}\n\`\`\``
+              : "";
+            return textResult(
+              `Breaking contract amendment requires user confirmation (already-integrated tasks: ${affected}). Confirm with the user, then re-call troop_update with allowBreaking: true and any reconciliation addTasks.${diffBlock}`,
+              {
+                ...res,
+              },
+            );
+          }
+          if (res.humanDecisionRequired) {
+            return textResult(
+              `Autonomous update halted (humanDecisionRequired: true): ${res.reason ?? "Human decision required."} Present the root cause and options to the user and wait for their reply.`,
+              {
+                ...res,
+              },
+            );
+          }
           return textResult(
-            `Breaking contract amendment requires user confirmation (already-integrated tasks: ${affected}). Confirm with the user, then re-call troop_update with allowBreaking: true and any reconciliation addTasks.${diffBlock}`,
-            {
-              ...res,
-            },
+            `Update rejected: ${res.reason ?? "unknown reason"}`,
+            { ...res },
           );
         }
-        if (res.humanDecisionRequired) {
-          return textResult(
-            `Autonomous update halted (humanDecisionRequired: true): ${res.reason ?? "Human decision required."} Present the root cause and options to the user and wait for their reply.`,
-            {
-              ...res,
-            },
-          );
+
+        const afterSnap = ctrl.getSnapshot();
+        if (res.resumed || afterSnap.run.status !== "paused") {
+          host.clearHandledPauseKey();
         }
-        return textResult(
-          `Update rejected: ${res.reason ?? "unknown reason"}`,
-          { ...res },
+
+        const milestone = summarizeMutationForMilestone(res);
+        const integrated = afterSnap.tasks.filter(
+          (t) => t.status === "integrated",
+        ).length;
+        host.emitPlanUpdatedMilestone(
+          afterSnap.run.id,
+          milestone.title,
+          milestone.detail,
+          { integrated, total: afterSnap.tasks.length },
         );
-      }
+        host.syncAndRefresh(ctx, afterSnap);
 
-      const afterSnap = ctrl.getSnapshot();
-      if (res.resumed || afterSnap.run.status !== "paused") {
-        host.clearHandledPauseKey();
-      }
+        const shouldWait =
+          params.wait ?? (!ctx.hasUI && Boolean(res.resumed));
 
-      const milestone = summarizeMutationForMilestone(res);
-      const integrated = afterSnap.tasks.filter(
-        (t) => t.status === "integrated",
-      ).length;
-      host.emitPlanUpdatedMilestone(
-        afterSnap.run.id,
-        milestone.title,
-        milestone.detail,
-        { integrated, total: afterSnap.tasks.length },
-      );
-      host.syncAndRefresh(ctx, afterSnap);
+        if (shouldWait) {
+          const settled = await awaitSettledAndFormat(host, ctx, ctrl, signal);
+          const prefix = milestone.detail
+            ? `Updated wave ${afterSnap.run.id} (${milestone.detail}).\n\n`
+            : `Updated wave ${afterSnap.run.id}.\n\n`;
+          return textResult(`${prefix}${settled.text}`, {
+            ...res,
+            runId: settled.snapshot.run.id,
+            detached: settled.detached,
+            status: settled.snapshot.run.status,
+            ...(settled.snapshot.run.pauseReason
+              ? { pauseReason: settled.snapshot.run.pauseReason }
+              : {}),
+            ...(settled.landing ? { landing: settled.landing } : {}),
+            ...(settled.summary ? { summary: settled.summary } : {}),
+            ...(settled.snapshot.triageContext
+              ? { triageContext: settled.snapshot.triageContext }
+              : {}),
+          });
+        }
 
-      const isActiveExecution =
-        afterSnap.run.status === "running" ||
-        afterSnap.run.status === "verifying_final";
-      const shouldWait =
-        params.wait ?? (!ctx.hasUI && Boolean(res.resumed) && isActiveExecution);
-
-      if (shouldWait && isActiveExecution) {
-        const settled = await awaitSettledAndFormat(host, ctx, ctrl, signal);
-        const prefix = milestone.detail
-          ? `Updated wave ${afterSnap.run.id} (${milestone.detail}).\n\n`
-          : `Updated wave ${afterSnap.run.id}.\n\n`;
-        return textResult(`${prefix}${settled.text}`, {
+        const summaryLine = milestone.detail
+          ? `Updated wave ${afterSnap.run.id} (${milestone.detail}). Run status: ${afterSnap.run.status}.`
+          : `Updated wave ${afterSnap.run.id}. Run status: ${afterSnap.run.status}.`;
+        return textResult(summaryLine, {
           ...res,
-          detached: settled.detached,
-          status: settled.snapshot.run.status,
-          ...(settled.snapshot.run.pauseReason
-            ? { pauseReason: settled.snapshot.run.pauseReason }
-            : {}),
-          ...(settled.landing ? { landing: settled.landing } : {}),
-          ...(settled.summary ? { summary: settled.summary } : {}),
-          ...(settled.snapshot.triageContext
-            ? { triageContext: settled.snapshot.triageContext }
-            : {}),
+          runId: afterSnap.run.id,
+          status: afterSnap.run.status,
         });
+      } finally {
+        releaseWakeup?.();
       }
-
-      const summaryLine = milestone.detail
-        ? `Updated wave ${afterSnap.run.id} (${milestone.detail}). Run status: ${afterSnap.run.status}.`
-        : `Updated wave ${afterSnap.run.id}. Run status: ${afterSnap.run.status}.`;
-      return textResult(summaryLine, {
-        ...res,
-        runId: afterSnap.run.id,
-        status: afterSnap.run.status,
-      });
     },
   });
 
@@ -1519,7 +1594,7 @@ export function registerTroopOrchestratorHooksAndTools(
     name: "troop_control",
     label: "Troop Control",
     description:
-      "Execute run-level pi-troop lifecycle switches: pause, resume (optionally raising maxBudgetUsd or reloading trusted worktreeSetupCommand after setup_required), apply, undo, or stop.",
+      "Execute run-level pi-troop lifecycle switches: pause, resume (optionally raising maxBudgetUsd, raising/uncapping maxTotalSpawns, or reloading trusted worktreeSetupCommand after setup_required), apply, undo, or stop.",
     promptSnippet:
       "Control the active/recent pi-troop wave lifecycle (pause, resume, apply, undo, stop).",
     parameters: Type.Object({
@@ -1529,7 +1604,14 @@ export function registerTroopOrchestratorHooksAndTools(
       maxBudgetUsd: Type.Optional(
         Type.Number({
           exclusiveMinimum: 0,
-          description: "Optional new USD budget cap (for resume).",
+          description:
+            "Optional new USD budget cap (for operator-directed resume only; rejected on autonomous turns).",
+        }),
+      ),
+      maxTotalSpawns: Type.Optional(
+        Type.Union([Type.Integer({ minimum: 1 }), Type.Null()], {
+          description:
+            "Optional new spawn ceiling (positive integer, or null to uncap) for operator-directed resume only (rejected on autonomous turns).",
         }),
       ),
       stopActive: Type.Optional(
@@ -1585,10 +1667,51 @@ export function registerTroopOrchestratorHooksAndTools(
 
         case "resume": {
           const beforeSnap = ctrl.getSnapshot();
+          const isAutonomous = host.isAutonomousTurn(ctx);
+          const pauseReason = beforeSnap.run.pauseReason;
+
+          if (isAutonomous) {
+            if (
+              params.maxBudgetUsd !== undefined ||
+              params.maxTotalSpawns !== undefined
+            ) {
+              return textResult(
+                `Autonomous resume halted (humanDecisionRequired: true): raising or modifying maxBudgetUsd/maxTotalSpawns requires explicit user approval. Present the current budget/spawn state (${formatPauseReasonMessage(pauseReason, beforeSnap)}) to the user and wait for their reply.`,
+                {
+                  ok: false,
+                  humanDecisionRequired: true,
+                  action: "resume",
+                  pauseReason,
+                },
+              );
+            }
+
+            const isHumanCheckpoint =
+              beforeSnap.run.status === "paused" &&
+              ((pauseReason !== undefined &&
+                HUMAN_CHECKPOINT_PAUSE_REASONS.has(pauseReason)) ||
+                beforeSnap.triageContext?.humanDecisionRequired !== false);
+            if (isHumanCheckpoint) {
+              return textResult(
+                `Autonomous resume halted (humanDecisionRequired: true): wave ${beforeSnap.run.id} is paused on a human checkpoint (${pauseReason ?? "paused"}). ${formatPauseReasonMessage(pauseReason, beforeSnap)} — ask the user how to proceed and wait for their reply.`,
+                {
+                  ok: false,
+                  humanDecisionRequired: true,
+                  action: "resume",
+                  pauseReason,
+                },
+              );
+            }
+          }
+
           const resumeOpts: {
             maxBudgetUsd?: number;
+            maxTotalSpawns?: number | null;
             worktreeSetupCommand?: string;
-          } = {};
+            isAutonomousTurn?: boolean;
+          } = {
+            isAutonomousTurn: isAutonomous,
+          };
           if (params.maxBudgetUsd !== undefined) {
             if (
               !Number.isFinite(params.maxBudgetUsd) ||
@@ -1598,9 +1721,21 @@ export function registerTroopOrchestratorHooksAndTools(
             }
             resumeOpts.maxBudgetUsd = params.maxBudgetUsd;
           }
+          if (params.maxTotalSpawns !== undefined) {
+            if (
+              params.maxTotalSpawns !== null &&
+              (!Number.isInteger(params.maxTotalSpawns) ||
+                params.maxTotalSpawns < 1)
+            ) {
+              throw new Error(
+                "maxTotalSpawns must be a positive integer or null.",
+              );
+            }
+            resumeOpts.maxTotalSpawns = params.maxTotalSpawns;
+          }
 
           // setup_required recovery: reload effective trusted project config and forward newly configured worktreeSetupCommand.
-          if (beforeSnap.run.pauseReason === "setup_required") {
+          if (pauseReason === "setup_required") {
             const repoRoot = host.resolveRepoRoot(ctx.cwd);
             if (repoRoot) {
               const { overrides } = await resolveRunEffectiveOverridesWithTrust(
@@ -1616,65 +1751,91 @@ export function registerTroopOrchestratorHooksAndTools(
             }
           }
 
-          await ctrl.resume(resumeOpts);
-          host.clearHandledPauseKey();
-          const snap = ctrl.getSnapshot();
-          host.syncAndRefresh(ctx, snap);
+          const shouldWait = params.wait ?? !ctx.hasUI;
+          const releaseWakeup = shouldWait
+            ? host.suppressWakeupForRunId(beforeSnap.run.id)
+            : null;
 
-          const isActiveExecution =
-            snap.run.status === "running" ||
-            snap.run.status === "verifying_final";
-          const shouldWait = params.wait ?? (!ctx.hasUI && isActiveExecution);
+          try {
+            host.clearHandledPauseKey();
+            await ctrl.resume(resumeOpts);
+            const snap = ctrl.getSnapshot();
+            host.syncAndRefresh(ctx, snap);
 
-          if (shouldWait && isActiveExecution) {
-            const settled = await awaitSettledAndFormat(host, ctx, ctrl, signal);
+            if (shouldWait) {
+              const settled = await awaitSettledAndFormat(
+                host,
+                ctx,
+                ctrl,
+                signal,
+              );
+              return textResult(
+                `Resumed wave ${snap.run.id}.\n\n${settled.text}`,
+                {
+                  ok: true,
+                  action: "resume",
+                  runId: settled.snapshot.run.id,
+                  detached: settled.detached,
+                  status: settled.snapshot.run.status,
+                  ...(settled.snapshot.run.pauseReason
+                    ? { pauseReason: settled.snapshot.run.pauseReason }
+                    : {}),
+                  ...(settled.landing ? { landing: settled.landing } : {}),
+                  ...(settled.summary ? { summary: settled.summary } : {}),
+                  ...(settled.snapshot.triageContext
+                    ? { triageContext: settled.snapshot.triageContext }
+                    : {}),
+                  ...(resumeOpts.maxBudgetUsd !== undefined
+                    ? { maxBudgetUsd: resumeOpts.maxBudgetUsd }
+                    : {}),
+                  ...(resumeOpts.maxTotalSpawns !== undefined
+                    ? { maxTotalSpawns: resumeOpts.maxTotalSpawns }
+                    : {}),
+                  ...(resumeOpts.worktreeSetupCommand
+                    ? { worktreeSetupCommand: resumeOpts.worktreeSetupCommand }
+                    : {}),
+                },
+              );
+            }
+
+            const extras: string[] = [];
+            if (resumeOpts.maxBudgetUsd !== undefined) {
+              extras.push(`maxBudgetUsd=${formatUsd(resumeOpts.maxBudgetUsd)}`);
+            }
+            if (resumeOpts.maxTotalSpawns !== undefined) {
+              extras.push(
+                `maxTotalSpawns=${resumeOpts.maxTotalSpawns === null ? "unlimited" : resumeOpts.maxTotalSpawns}`,
+              );
+            }
+            if (resumeOpts.worktreeSetupCommand) {
+              extras.push(
+                `worktreeSetupCommand="${resumeOpts.worktreeSetupCommand}"`,
+              );
+            }
             return textResult(
-              `Resumed wave ${snap.run.id}.\n\n${settled.text}`,
+              `Resumed wave ${snap.run.id}${extras.length > 0 ? ` (${extras.join(", ")})` : ""}.`,
               {
                 ok: true,
                 action: "resume",
-                runId: settled.snapshot.run.id,
-                detached: settled.detached,
-                status: settled.snapshot.run.status,
-                ...(settled.snapshot.run.pauseReason
-                  ? { pauseReason: settled.snapshot.run.pauseReason }
-                  : {}),
-                ...(settled.landing ? { landing: settled.landing } : {}),
-                ...(settled.summary ? { summary: settled.summary } : {}),
-                ...(settled.snapshot.triageContext
-                  ? { triageContext: settled.snapshot.triageContext }
+                runId: snap.run.id,
+                status: snap.run.status,
+                ...(snap.run.pauseReason
+                  ? { pauseReason: snap.run.pauseReason }
                   : {}),
                 ...(resumeOpts.maxBudgetUsd !== undefined
                   ? { maxBudgetUsd: resumeOpts.maxBudgetUsd }
+                  : {}),
+                ...(resumeOpts.maxTotalSpawns !== undefined
+                  ? { maxTotalSpawns: resumeOpts.maxTotalSpawns }
                   : {}),
                 ...(resumeOpts.worktreeSetupCommand
                   ? { worktreeSetupCommand: resumeOpts.worktreeSetupCommand }
                   : {}),
               },
             );
+          } finally {
+            releaseWakeup?.();
           }
-
-          const extras: string[] = [];
-          if (resumeOpts.maxBudgetUsd !== undefined) {
-            extras.push(`maxBudgetUsd=${formatUsd(resumeOpts.maxBudgetUsd)}`);
-          }
-          if (resumeOpts.worktreeSetupCommand) {
-            extras.push(`worktreeSetupCommand="${resumeOpts.worktreeSetupCommand}"`);
-          }
-          return textResult(
-            `Resumed wave ${snap.run.id}${extras.length > 0 ? ` (${extras.join(", ")})` : ""}.`,
-            {
-              ok: true,
-              action: "resume",
-              runId: snap.run.id,
-              ...(resumeOpts.maxBudgetUsd !== undefined
-                ? { maxBudgetUsd: resumeOpts.maxBudgetUsd }
-                : {}),
-              ...(resumeOpts.worktreeSetupCommand
-                ? { worktreeSetupCommand: resumeOpts.worktreeSetupCommand }
-                : {}),
-            },
-          );
         }
 
         case "apply": {

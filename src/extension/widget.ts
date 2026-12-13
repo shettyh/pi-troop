@@ -473,10 +473,7 @@ function buildSummarySegments(
         snapshot.draftTaskCount > 0
           ? ` (${pluralize(snapshot.draftTaskCount, "task")})`
           : "";
-      return [
-        { text: `plan ready${taskHint}`, tone: "warning" },
-        { text: " — /troop to review", tone: "muted" },
-      ];
+      return [{ text: `plan ready${taskHint}`, tone: "warning" }];
     }
 
     case "running": {

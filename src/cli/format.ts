@@ -174,7 +174,7 @@ export function formatPauseReasonMessage(
     case "budget_exceeded":
       return 'paused (budget_exceeded) — ask Pi to raise budget and resume via troop_control(action="resume", maxBudgetUsd=...) or /troop stop';
     case "spawn_ceiling":
-      return 'paused (spawn_ceiling) — spawns are unlimited by default; resume via troop_control(action="resume") or /troop stop';
+      return 'paused (spawn_ceiling) — spawns are unlimited by default; ask Pi to raise or uncap maxTotalSpawns via troop_control(action="resume", maxTotalSpawns=...) or /troop stop';
     case "final_verify_failed":
       return "paused (final_verify_failed) — inspect via troop_inspect and remediate via troop_update, or /troop stop";
     case "verifier_escalation":
@@ -236,7 +236,10 @@ function buildNextCommandHints(snapshot: TroopStatusSnapshotLike): string[] {
         );
         break;
       case "spawn_ceiling":
-        hints.push('troop_control(action="resume")', "/troop stop");
+        hints.push(
+          'troop_control(action="resume", maxTotalSpawns=...)',
+          "/troop stop",
+        );
         break;
       case "setup_required":
         hints.push(
@@ -919,7 +922,7 @@ export function formatProposalsList(
         .map((t) => `${t.taskId} (${t.status}${t.leaseHeld ? ", leased" : ""})`)
         .join(", ");
       lines.push(
-        `    [WARNING] Non-spliceable blocks: ${formatted} — override with --blocks/--deps when approving`,
+        `    [WARNING] Non-spliceable blocks: ${formatted} — override blocks/dependsOn via troop_update(approveProposals) when approving`,
       );
     }
     if (diag.missingBlocks && diag.missingBlocks.length > 0) {
@@ -942,7 +945,7 @@ export function formatProposalsList(
   if (pendingCount > 0) {
     lines.push(
       "",
-      "Actions: run bare /troop to review pending proposals, or ask Pi to approve/reject them (e.g. \"approve proposal <id>\")",
+      'Actions: ask Pi to approve/reject pending proposals via troop_update (e.g. "approve proposal <id>")',
     );
   }
 
@@ -1022,7 +1025,7 @@ export function formatAmendmentApplied(result: ApplyAmendmentResult): string {
     `Added reconciliation tasks (${result.addedTasks.length}): ${result.addedTasks.length > 0 ? result.addedTasks.map((t) => `${t.id} (${t.title})`).join(", ") : "(none)"}`,
     `Whitelisted stale tasks (${result.whitelistedTaskIds.length}): ${result.whitelistedTaskIds.length > 0 ? result.whitelistedTaskIds.join(", ") : "(none)"}`,
     `Reset stale tasks (${result.resetTaskIds.length}): ${result.resetTaskIds.length > 0 ? result.resetTaskIds.join(", ") : "(none)"}`,
-    "Next: /troop status  |  /troop resume",
+    'Next: /troop status  |  troop_control(action="resume") or troop_update(resume: true)',
   ];
   return lines.join("\n");
 }
@@ -1177,7 +1180,7 @@ export function formatEffectiveConfig(effective: EffectiveConfigResult): string 
       formatUntrustedProjectCommandsDetails(
         effective.untrustedProjectShellCommands,
       ),
-      'Interactive runs prompt once to trust them; headless runs fail unless /troop "<goal>" --trust-project-commands is passed.',
+      "Interactive runs prompt once to trust them; headless runs fail unless PI_TROOP_TRUST_PROJECT_COMMANDS=1 is set.",
     );
   }
 

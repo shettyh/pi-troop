@@ -62,7 +62,7 @@ Validates a main-window-authored wave plan fail-fast, freezes `contracts.md` (v1
 | `goal` | `string` | Yes | Concise wave goal statement. |
 | `contracts` | `string` | Yes | Full markdown content for `contracts.md` (v1). |
 | `tasks` | `Array<DispatchTask>` | Yes | Non-empty task DAG (must be acyclic with disjoint concurrent `ownedPaths`). |
-| `tasks[].id` | `string` | Yes | Short semantic slug (`[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}`, e.g. `"auth-types"`). |
+| `tasks[].id` | `string` | Yes | Short semantic slug (`^[a-z0-9][a-z0-9_-]*$`, e.g. `"auth-types"`). |
 | `tasks[].title` | `string` | Yes | Short imperative task title. |
 | `tasks[].phase` | `string` | No | Optional phase label for widget/status grouping (e.g. `"Phase 1: Interfaces"`). |
 | `tasks[].description` | `string` | Yes | Complete worker instructions. |
@@ -101,7 +101,7 @@ Read-only inspection of the active or latest wave.
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `action` | `"status" \| "task" \| "diff" \| "logs" \| "contracts" \| "blackboard"` | Yes | What to inspect (`blackboard` exposes committed and provisional worker discoveries, decisions, warnings, and contract blockers). |
-| `taskId` | `string` | No | Exact ID, case-insensitive ID, unique prefix, or unique title keyword (for `"task"` or single-task `"diff"`). |
+| `taskId` | `string` | No | Exact ID, case-insensitive ID, unique prefix, or unique title keyword (required for `"task"`, optional for single-task `"diff"` or `"blackboard"`). |
 | `limit` | `number` | No | Max entries for `"logs"` or `"blackboard"` (default `20`, max `200`). |
 
 ### 5. `troop_control` (Sync Lifecycle)
@@ -111,7 +111,8 @@ Run-level lifecycle switches.
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `action` | `"pause" \| "resume" \| "apply" \| "undo" \| "stop"` | Yes | Lifecycle operation. |
-| `maxBudgetUsd` | `number` | No | Optional new USD budget ceiling when calling `"resume"` (e.g. to recover from `budget_exceeded`). |
+| `maxBudgetUsd` | `number` | No | Optional new USD budget ceiling when calling `"resume"` (operator-directed only; rejected on autonomous turns; e.g. to recover from `budget_exceeded`). |
+| `maxTotalSpawns` | `number \| null` | No | Optional new spawn ceiling (positive integer, or `null` to uncap) when calling `"resume"` (operator-directed only; rejected on autonomous turns; e.g. to recover from `spawn_ceiling`). |
 | `stopActive` | `boolean` | No | Stop active workers immediately on `"pause"`. |
 | `force` | `boolean` | No | On `"stop"`, also delete worktrees and temporary branches. |
 | `wait` | `boolean` | No | On `"resume"`, wait for settlement (defaults to `true` when `!ctx.hasUI`). |

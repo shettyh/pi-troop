@@ -535,7 +535,7 @@ describe("Phase 2 pure formatters: proposals list & amendment draft/applied/edit
       /Rejection reason: Protected path overlap: \.github\/ci\.yml/,
     );
     assert.match(out, /Discard reason: Attempt failed/);
-    assert.match(out, /Actions: run bare \/troop to review pending proposals/);
+    assert.match(out, /Actions: ask Pi to approve\/reject pending proposals via troop_update/);
 
     // No Actions footer when zero pending proposals
     const resolvedOnly = formatProposalsList([diagnostics[1]]);
@@ -603,7 +603,10 @@ describe("Phase 2 pure formatters: proposals list & amendment draft/applied/edit
     assert.match(out, /Added reconciliation tasks \(1\): t-recon-1 \(Propagate tenantId\)/);
     assert.match(out, /Whitelisted stale tasks \(1\): t2/);
     assert.match(out, /Reset stale tasks \(2\): t3, t4/);
-    assert.match(out, /Next: \/troop status  \|  \/troop resume/);
+    assert.match(
+      out,
+      /Next: \/troop status  \|  troop_control\(action="resume"\) or troop_update\(resume: true\)/,
+    );
 
     const emptyResult: ApplyAmendmentResult = {
       run: makeRun({ contractVersion: 3, contractSha256: "11223344" }),

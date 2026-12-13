@@ -13,11 +13,13 @@ import type {
 } from "../runner/pi-subagents.ts";
 import type {
   BlackboardEntry,
+  BudgetState,
   PauseReason,
   RunnerAdapter,
   SwarmRun,
   TaskInspection,
   TroopEvent,
+  TroopRole,
 } from "../types.ts";
 import type { UserConfigOptions } from "../user-config.ts";
 import type {
@@ -115,7 +117,12 @@ export interface TroopControllerLike {
     maxBudgetUsd?: number | null;
     maxTotalSpawns?: number | null;
     worktreeSetupCommand?: string;
+    isAutonomousTurn?: boolean;
   }): Promise<unknown>;
+  recordExternalBudget?(
+    role: TroopRole,
+    delta: BudgetState,
+  ): Promise<void> | void;
   mutateDag?(mutation: MutateDagInput): Promise<MutateDagResult>;
   getBlackboard?(opts?: {
     taskId?: string;
