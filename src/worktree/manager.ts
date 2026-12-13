@@ -749,9 +749,14 @@ export class WorktreeManager {
     if (!trimmed) {
       throw new Error("baseRef must be a non-empty git ref");
     }
+    if (trimmed.startsWith("-") || /[\r\n\0]/.test(trimmed)) {
+      throw new Error(
+        `Invalid baseRef "${trimmed.replace(/[\r\n\0]/g, " ")}": must not start with "-" or contain control characters`,
+      );
+    }
     const res = await gitExec(
       this.repoRoot,
-      ["rev-parse", "--verify", `${trimmed}^{commit}`],
+      ["rev-parse", "--verify", "--end-of-options", `${trimmed}^{commit}`],
       { allowFailure: true },
     );
     if (res.code !== 0 || !res.stdout.trim()) {

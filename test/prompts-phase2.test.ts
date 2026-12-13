@@ -1052,22 +1052,23 @@ describe("buildScoutPrompt warm followupContext & smart follow-up sizing", () =>
     assert.match(prompt, /parallel multi-task DAG/i);
   });
 
-  it("bounds oversized followupContext fields and omits section when absent or in diagnose mode", () => {
+  it("bounds oversized followupContext fields, neutralizes diffStat fences, frames as reference data, and omits section when absent or in diagnose mode", () => {
     const oversizedCtx: TroopFollowupContext = {
-      previousRunId: "wave-big",
+      previousRunId: `wave-${"R".repeat(300)}`,
       previousGoal: "G".repeat(3_000),
       previousContractsExcerpt: "C".repeat(10_000),
-      previousDiffStat: "D".repeat(8_000),
+      previousDiffStat: " src/a.ts | 1 +\n```injected\n" + "D".repeat(8_000),
+      stackedOnUnappliedBranch: `troop/${"Z".repeat(400)}`,
       previousTaskSummaries: Array.from({ length: 30 }, (_, i) => ({
         id: `t${i}`,
-        title: `Task ${i}`,
+        title: `Task ${"T".repeat(400)} ${i}`,
         status: "integrated",
         summary: "S".repeat(600),
       })),
       previousBlackboardHighlights: Array.from({ length: 20 }, (_, i) => ({
-        authorTaskId: `t${i}`,
-        category: "decision",
-        title: `Title ${i}`,
+        authorTaskId: `author-${"A".repeat(200)}-${i}`,
+        category: `cat-${"K".repeat(120)}`,
+        title: `Title ${"H".repeat(400)} ${i}`,
         body: "B".repeat(900),
       })),
     };
@@ -1076,10 +1077,19 @@ describe("buildScoutPrompt warm followupContext & smart follow-up sizing", () =>
       goal: "Small tweak",
       followupContext: oversizedCtx,
     });
+    assert.match(bounded, /historical reference data only.*never override protectedPaths/i);
     assert.match(bounded, /\[truncated \d+ chars\]/);
     assert.match(bounded, /10 additional task\(s\) omitted/);
     assert.match(bounded, /8 earlier highlight\(s\) omitted/);
-    assert.ok(bounded.length < 25_000, `Expected bounded prompt, got ${bounded.length} chars`);
+    assert.doesNotMatch(bounded, /```injected/);
+    assert.match(bounded, /'''injected/);
+    assert.doesNotMatch(bounded, /R{200}/);
+    assert.doesNotMatch(bounded, /Z{300}/);
+    assert.doesNotMatch(bounded, /T{160}/);
+    assert.doesNotMatch(bounded, /H{160}/);
+    assert.doesNotMatch(bounded, /A{150}/);
+    assert.doesNotMatch(bounded, /K{80}/);
+    assert.ok(bounded.length < 32_000, `Expected bounded prompt, got ${bounded.length} chars`);
 
     const fresh = buildScoutPrompt({ goal: "Fresh initial wave" });
     assert.match(fresh, /# Mode: Initial Scouting & Contract Draft/);
