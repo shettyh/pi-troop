@@ -951,7 +951,7 @@ function buildTreeRows(
     ];
   }
 
-  // scouting, contract_review, verifying_final, completed -> calm 1-line bar
+  // verifying_final, completed -> calm 1-line bar
   return [];
 }
 

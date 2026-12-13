@@ -70,7 +70,7 @@ export function findAttemptProvisionalContractBlockers(
 
 /**
  * Resets a stale-contract task inside the caller's active SQLite transaction.
- * Shared by merge-lane pre-Step-0 checks and mid-run `applyAmendment`.
+ * Shared by merge-lane pre-Step-0 checks and mid-run `mutateDag({ amendContracts })`.
  */
 export function resetStaleContractTaskInTx(
   store: TroopStore,

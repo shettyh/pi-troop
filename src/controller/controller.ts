@@ -1557,10 +1557,7 @@ export class TroopController {
     return this.bridgeHost.getSocketPath();
   }
 
-  private async terminateRun(
-    targetStatus: "failed" | "aborted",
-    reason: string,
-  ): Promise<SwarmRun> {
+  async abort(): Promise<SwarmRun> {
     const extraRunIds = this.store
       .listTasks()
       .filter((t) => t.status === "running" && t.activeRunId)
@@ -1573,23 +1570,19 @@ export class TroopController {
       this.sessions.stopAllTimers();
       await this.bridgeHost.uninstall();
       const updated = this.store.updateRun({
-        status: targetStatus,
+        status: "aborted",
         pauseReason: null,
       });
       this.appendAudit({
         type: "run_status_changed",
         from: run.status,
-        to: targetStatus,
-        reason,
+        to: "aborted",
+        reason: "Aborted by operator",
       });
       this.emitStateChange();
       this.maybeResolveSettled(updated);
       return updated;
     });
-  }
-
-  abort(): Promise<SwarmRun> {
-    return this.terminateRun("aborted", "Aborted by operator");
   }
 
   async clean(opts?: CleanOptions): Promise<void> {

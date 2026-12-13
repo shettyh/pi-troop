@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { getRunBridge, readWorkerBinding } from "../src/bridge.ts";
 import {
   TroopController,
@@ -20,6 +21,7 @@ import {
 import { checkCeilingsLocked } from "../src/controller/worker-lifecycle.ts";
 import { countFailedAttempts, countInterruptedAttempts } from "../src/dag.ts";
 import { FakeRunnerAdapter } from "../src/runner/fake.ts";
+import { TroopStore, findActiveRun } from "../src/store.ts";
 import type { SpawnRequest, VerifierVerdict } from "../src/types.ts";
 import {
   WorktreeManager,
@@ -2491,5 +2493,232 @@ describe("TroopController end-to-end & fault-injection suite", () => {
       readFileSync(path.join(repoRoot, ".gitignore"), "utf8"),
       "dist/\n",
     );
+  });
+
+  it("25. auto-aborts persisted legacy scouting and contract_review runs on open so new waves are unblocked", async () => {
+    for (const legacyStatus of ["scouting", "contract_review"] as const) {
+      const { repoRoot, cacheRoot, baseCommit } = initTempGitRepo();
+      const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+      const legacyRunId = `legacy-${legacyStatus}-1`;
+      const store = new TroopStore(repoRoot, legacyRunId);
+      store.createRun({
+        goal: `Legacy ${legacyStatus} run`,
+        baseCommit,
+        status: "running",
+        contractVersion: 0,
+        contractSha256: "",
+      });
+      const dbPath = store.dbPath;
+      store.close();
+
+      // Simulate a pre-PR #27 SQLite row persisted in the retired status.
+      const rawDb = new DatabaseSync(dbPath);
+      rawDb
+        .prepare("UPDATE runs SET status = ? WHERE id = ?")
+        .run(legacyStatus, legacyRunId);
+      rawDb.close();
+
+      // Pre-recovery, findActiveRun discovers the legacy row.
+      assert.equal(findActiveRun(repoRoot)?.id, legacyRunId);
+
+      // Opening via openActive invokes reconcileRunOnOpen -> auto-aborts cleanly.
+      const opened = await TroopController.openActive({
+        repoRoot,
+        runner: new FakeRunnerAdapter(),
+        worktreeManager: wm,
+      });
+      assert.ok(opened, `expected openActive to recover legacy ${legacyStatus} run`);
+      controllersToClose.push(opened);
+
+      const snap = opened.getSnapshot();
+      assert.equal(snap.run.status, "aborted");
+      assert.equal(snap.run.pauseReason, undefined);
+      assert.equal(findActiveRun(repoRoot), undefined);
+
+      const events = opened.store.readEvents();
+      assert.ok(
+        events.some(
+          (e) =>
+            e.type === "run_status_changed" &&
+            (e.from as string) === legacyStatus &&
+            e.to === "aborted",
+        ),
+        `expected run_status_changed audit event from ${legacyStatus} to aborted`,
+      );
+      await opened.shutdown();
+
+      // Creating a brand-new wave in the same repo now succeeds cleanly.
+      const freshRunner = new FakeRunnerAdapter({
+        onSpawn: (req, handle) => {
+          if (req.agent === "troop-worker") {
+            writeRelFile(req.cwd, "src/fresh.ts", "export const ok = true;\n");
+            handle.complete({ output: "done" });
+          } else if (req.agent === "troop-verifier") {
+            handle.complete({ structuredOutput: passVerdict() });
+          }
+        },
+      });
+      const fresh = await startPlan(
+        {
+          goal: `Fresh wave after ${legacyStatus}`,
+          contractsMarkdown: "# Contracts v1\n",
+          tasks: [
+            {
+              id: "t1",
+              title: "Fresh task",
+              description: "Create src/fresh.ts",
+              dependsOn: [],
+              ownedPaths: ["src/fresh.ts"],
+              acceptanceCriteria: ["src/fresh.ts exists"],
+            },
+          ],
+        },
+        {
+          repoRoot,
+          runner: freshRunner,
+          worktreeManager: wm,
+          config: { requireFreshVerifier: false },
+        },
+      );
+      const settled = await fresh.waitUntilSettled();
+      assert.equal(settled.status, "completed");
+    }
+  });
+
+  it("26. runVerifierRetryLoop checks ceilings before verifyPinnedContractsLocked for both per-task and final verifiers", async () => {
+    // Part A: per-task verifier (runFreshVerifierStep) hits spawn ceiling on retry 1
+    // after contracts.md is tampered during retry 0 -> pauses with spawn_ceiling (not verifier_error).
+    {
+      const { repoRoot, cacheRoot } = initTempGitRepo();
+      const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+      const runner = new FakeRunnerAdapter({
+        onSpawn: (req, handle) => {
+          if (req.agent === "troop-worker") {
+            writeRelFile(req.cwd, "src/a.ts", "export const a = 1;\n");
+            handle.complete({ output: "worker done" });
+            return;
+          }
+          if (req.agent === "troop-verifier") {
+            // Alter contracts.md before retry 1 enters preCheck; spawn cap (2) is already reached
+            // (1 worker + 1 verifier retry 0), so retry 1 must pause on spawn_ceiling instead of
+            // throwing contracts.md SHA-256 mismatch into verifier_error.
+            const contractsPath = path.join(
+              repoRoot,
+              ".pi",
+              "troop",
+              req.ownerRunId,
+              "contracts.md",
+            );
+            writeFileSync(contractsPath, "# Tampered on disk\n", "utf8");
+            handle.fail("transient verifier failure");
+          }
+        },
+      });
+
+      const controller = await startPlan(
+        {
+          goal: "Per-task ceiling before contract check",
+          contractsMarkdown: "# Contracts v1\n",
+          tasks: [
+            {
+              id: "t1",
+              title: "Task 1",
+              description: "Create src/a.ts",
+              dependsOn: [],
+              ownedPaths: ["src/a.ts"],
+              acceptanceCriteria: ["src/a.ts exists"],
+            },
+          ],
+        },
+        {
+          repoRoot,
+          runner,
+          worktreeManager: wm,
+          verifierRetryBackoffMs: 0,
+          config: {
+            verifierPolicy: "always",
+            maxVerifierRetries: 2,
+            maxTotalSpawns: 2,
+          },
+        },
+      );
+
+      const settled = await controller.waitUntilSettled();
+      assert.equal(settled.status, "paused");
+      assert.equal(settled.pauseReason, "spawn_ceiling");
+      assert.ok(
+        (controller.getLastDiagnostic() ?? "").includes("Spawn ceiling reached"),
+      );
+    }
+
+    // Part B: final verifier (runFinalVerifierStep) hits budget ceiling on retry 1
+    // after contracts.md is deleted during retry 0 -> pauses with budget_exceeded (not final_verify_failed).
+    {
+      const { repoRoot, cacheRoot } = initTempGitRepo();
+      const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+      const runner = new FakeRunnerAdapter({
+        onSpawn: (req, handle) => {
+          if (req.agent === "troop-worker") {
+            writeRelFile(req.cwd, "src/b.ts", "export const b = 1;\n");
+            handle.complete({ output: "worker done" });
+            return;
+          }
+          if (req.agent === "troop-verifier") {
+            // Delete contracts.md during final verifier retry 0 and report usage exceeding maxBudgetUsd.
+            const contractsPath = path.join(
+              repoRoot,
+              ".pi",
+              "troop",
+              req.ownerRunId,
+              "contracts.md",
+            );
+            rmSync(contractsPath, { force: true });
+            handle.complete({
+              structuredOutput: { invalid: true },
+              usage: { inputTokens: 100, outputTokens: 50, costUsd: 1.0 },
+            });
+          }
+        },
+      });
+
+      const controller = await startPlan(
+        {
+          goal: "Final verifier ceiling before contract check",
+          contractsMarkdown: "# Contracts v1\n",
+          tasks: [
+            {
+              id: "t1",
+              title: "Task 1",
+              description: "Create src/b.ts",
+              dependsOn: [],
+              ownedPaths: ["src/b.ts"],
+              acceptanceCriteria: ["src/b.ts exists"],
+            },
+          ],
+        },
+        {
+          repoRoot,
+          runner,
+          worktreeManager: wm,
+          verifierRetryBackoffMs: 0,
+          config: {
+            verifierPolicy: "off",
+            finalAdversarialReview: true,
+            maxVerifierRetries: 2,
+            maxBudgetUsd: 0.5,
+          },
+        },
+      );
+
+      const settled = await controller.waitUntilSettled();
+      assert.equal(settled.status, "paused");
+      assert.equal(settled.pauseReason, "budget_exceeded");
+      assert.ok(
+        (controller.getLastDiagnostic() ?? "").includes("Budget ceiling reached"),
+      );
+    }
   });
 });

@@ -18,6 +18,7 @@ import {
   type CreateFromPlanOptions,
   type CreateFromPlanTaskInput,
 } from "../src/controller.ts";
+import { countFailedAttempts } from "../src/dag.ts";
 import { UnixSocketBridgeClient } from "../src/ipc-bridge.ts";
 import { FakeRunnerAdapter } from "../src/runner/fake.ts";
 import type {
@@ -706,6 +707,389 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     assert.ok(reopened.store.getTask("t2")!.dependsOn.includes("t_prop_1"));
     assert.equal(reopened.store.getTask("t2")?.status, "pending");
     assert.deepEqual([...reopened.store.listHeldTaskIds()], []);
+  });
+
+  it("4. mid-run contract amendment via mutateDag: contract_blocker cleanup, breaking amendContracts whitelist vs reset (queued_for_merge & leased ready), and stale failed retryTasks", async () => {
+    const { repoRoot, cacheRoot } = initTempGitRepo();
+    const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+    const initialPlan: CreateFromPlanInput = {
+      goal: "Amend flow",
+      contractsMarkdown:
+        "# Contracts v1\n\n## Types\n`export interface User { id: string }`\n",
+      tasks: [
+        {
+          id: "t1",
+          title: "Integrated foundation",
+          description: "Lands v1 types",
+          dependsOn: [],
+          ownedPaths: ["src/types.ts"],
+          acceptanceCriteria: ["src/types.ts exports User"],
+        },
+        {
+          id: "t2",
+          title: "Blocker discoverer",
+          description: "Finds missing email field on User",
+          dependsOn: ["t1"],
+          ownedPaths: ["src/auth.ts"],
+          acceptanceCriteria: ["src/auth.ts uses User.email"],
+        },
+        {
+          id: "t3",
+          title: "Unaffected queued task",
+          description: "Logger unrelated to User",
+          dependsOn: ["t1"],
+          ownedPaths: ["src/logger.ts"],
+          acceptanceCriteria: ["src/logger.ts exports log"],
+        },
+        {
+          id: "t4",
+          title: "Affected queued task",
+          description: "Profile uses User",
+          dependsOn: ["t1"],
+          ownedPaths: ["src/profile.ts"],
+          acceptanceCriteria: ["src/profile.ts uses User.email"],
+        },
+        {
+          id: "t5",
+          title: "Leased retrying ready task",
+          description: "Settings uses User",
+          dependsOn: ["t1"],
+          ownedPaths: ["src/settings.ts"],
+          acceptanceCriteria: ["src/settings.ts uses User.email"],
+        },
+        {
+          id: "t6",
+          title: "Stale failed task",
+          description: "Admin uses User",
+          dependsOn: ["t1"],
+          ownedPaths: ["src/admin.ts"],
+          acceptanceCriteria: ["src/admin.ts uses User.email"],
+        },
+      ],
+    };
+
+    const amendedContractsMarkdown =
+      "# Contracts v2\n\n## Types\n`export interface User { id: string; email: string }`\n";
+
+    const seenPromptsByTask = new Map<string, string[]>();
+
+    const runner = new FakeRunnerAdapter({
+      onSpawn: async (req, handle) => {
+        if (req.agent === "troop-verifier") {
+          handle.complete({ structuredOutput: passVerdict() });
+          return;
+        }
+
+        const taskId = req.nodeId.split(":")[0];
+        const list = seenPromptsByTask.get(taskId) ?? [];
+        list.push(req.task);
+        seenPromptsByTask.set(taskId, list);
+
+        if (taskId === "t1") {
+          writeRelFile(
+            req.cwd,
+            "src/types.ts",
+            "export interface User { id: string }\n",
+          );
+          handle.complete({ output: "t1 v1 done" });
+          return;
+        }
+
+        if (taskId === "t2" && list.length === 1) {
+          const binding = readWorkerBinding(req.cwd);
+          const bridge = getRunBridge(binding.runId)!;
+          await bridge.postBlackboard(binding.token, {
+            kind: "discovery",
+            summary: "Ephemeral note that should be discarded",
+          });
+          await bridge.proposeTask!(binding.token, {
+            title: "Discarded proposal",
+            description: "Should be discarded on contract_blocked",
+            dependsOn: ["t2"],
+            ownedPaths: ["src/discarded.ts"],
+            acceptanceCriteria: ["x"],
+            rationale: "discard",
+          });
+          await bridge.postBlackboard(binding.token, {
+            kind: "contract_blocker",
+            summary: "User interface missing email field required by auth",
+            paths: ["src/types.ts", "src/auth.ts"],
+          });
+          handle.complete({ output: "blocked on contract" });
+          return;
+        }
+
+        // Write valid v2 implementations for all remaining tasks after amendment
+        const fileByTask: Record<string, [string, string]> = {
+          t_rec_1: [
+            "src/types.ts",
+            "export interface User { id: string; email: string }\n",
+          ],
+          t2: ["src/auth.ts", "export const auth = 'v2';\n"],
+          t3: ["src/logger.ts", "export const log = () => {};\n"],
+          t4: ["src/profile.ts", "export const profile = 'v2';\n"],
+          t5: ["src/settings.ts", "export const settings = 'v2';\n"],
+          t6: ["src/admin.ts", "export const admin = 'v2';\n"],
+        };
+        const target = fileByTask[taskId];
+        if (target) {
+          writeRelFile(req.cwd, target[0], target[1]);
+          handle.complete({ output: `${taskId} done` });
+        }
+      },
+    });
+
+    const controller = await startPlan(initialPlan, {
+      repoRoot,
+      worktreeManager: wm,
+      runner,
+      config: { maxConcurrency: 1 },
+    });
+
+    const paused = await controller.waitUntilSettled();
+    assert.equal(paused.status, "paused");
+    assert.equal(paused.pauseReason, "contract_amendment");
+    assert.equal(controller.store.getTask("t1")?.integratedContractVersion, 1);
+
+    // Verify t2 contract_blocked exit cleaned non-blocker provisional note & proposal,
+    // preserved contract_blocker, released leaseHeld, and did NOT consume retries.
+    const t2 = controller.store.getTask("t2")!;
+    assert.equal(t2.status, "ready");
+    assert.equal(t2.leaseHeld, false);
+    assert.equal(countFailedAttempts(t2), 0);
+    assert.equal(t2.attempts[0]?.outcome, "contract_blocked");
+    assert.equal(controller.store.listPendingContractBlockers().length, 1);
+    assert.equal(controller.listProposals("discarded").length, 1);
+    assert.equal(
+      controller
+        .store.readBlackboard({ includeProvisional: true })
+        .filter((e) => e.kind === "discovery").length,
+      0,
+    );
+
+    // Seed realistic stale v1 in-progress & failed tasks before breaking amendContracts:
+    // - t3: queued_for_merge (v1, will be whitelisted)
+    // - t4: queued_for_merge (v1, will be reset) with a pending proposal & provisional note
+    // - t5: leased retrying ready (v1, had verify_cmd_failed retryContext, will be reset)
+    // - t6: failed (v1, will be retried via mutateDag({ retryTasks }) after amendment)
+    const intSha = controller.store.getRun()!.expectedIntegrationSha;
+    for (const id of ["t3", "t4", "t5", "t6"] as const) {
+      const wt = await wm.ensureWorkerWorktree(controller.runId, id, intSha);
+      writeRelFile(wt, `src/${id}_stale.ts`, `export const ${id} = "v1";\n`);
+      if (id === "t3") {
+        rmSync(path.join(wt, `src/${id}_stale.ts`));
+        writeRelFile(wt, "src/logger.ts", "export const log = () => 'v1-ok';\n");
+        git(wt, ["add", "."]);
+        git(wt, ["commit", "-m", "t3 logger"]);
+      }
+    }
+
+    controller.store.updateTask("t3", {
+      status: "queued_for_merge",
+      leaseHeld: true,
+      activeContractVersion: 1,
+      attemptBaseSha: intSha,
+    });
+    controller.store.updateTask("t4", {
+      status: "queued_for_merge",
+      leaseHeld: true,
+      activeContractVersion: 1,
+      attemptBaseSha: intSha,
+    });
+    controller.store.postBlackboardEntry({
+      taskId: "t4",
+      attempt: 1,
+      kind: "interface_note",
+      summary: "t4 stale v1 note",
+    });
+    controller.store.createProposal({
+      proposedByTaskId: "t4",
+      proposedByAttempt: 1,
+      title: "t4 stale proposal",
+      description: "Must be discarded on reset",
+      dependsOn: ["t4"],
+      ownedPaths: ["src/t4_extra.ts"],
+      acceptanceCriteria: ["x"],
+      rationale: "stale",
+    });
+
+    controller.store.recordAttempt("t5", {
+      attempt: 1,
+      contractVersion: 1,
+      baseIntegrationSha: intSha,
+      attemptBaseSha: intSha,
+      outcome: "verify_cmd_failed",
+      summary: "STALE_V1_FAILURE_MARKER_T5",
+      startedAt: new Date().toISOString(),
+      endedAt: new Date().toISOString(),
+    });
+    controller.store.setTaskRetryContext("t5", {
+      failedCommand: "npm test",
+      exitCode: 1,
+      commandOutput: "STALE_V1_FAILURE_MARKER_T5",
+    });
+    controller.store.updateTask("t5", {
+      status: "ready",
+      leaseHeld: true,
+      activeContractVersion: 1,
+      attemptBaseSha: intSha,
+    });
+
+    controller.store.recordAttempt("t6", {
+      attempt: 1,
+      contractVersion: 1,
+      baseIntegrationSha: intSha,
+      attemptBaseSha: intSha,
+      outcome: "verifier_rejected",
+      summary: "STALE_V1_FAILURE_MARKER_T6",
+      startedAt: new Date().toISOString(),
+      endedAt: new Date().toISOString(),
+    });
+    controller.store.updateTask("t6", {
+      status: "failed",
+      leaseHeld: false,
+      activeContractVersion: 1,
+      attemptBaseSha: intSha,
+    });
+
+    // 1. Breaking amendment without allowBreaking returns requiresConfirmation + unified diff
+    const preview = await controller.mutateDag({
+      amendContracts: {
+        contracts: amendedContractsMarkdown,
+        summary: "Add email: string to User interface",
+        whitelistedTaskIds: ["t3"],
+      },
+    });
+    assert.equal(preview.ok, false);
+    assert.equal(preview.requiresConfirmation, true);
+    assert.deepEqual(preview.affectedIntegratedTasks, ["t1"]);
+    assert.ok(
+      preview.contractsUnifiedDiff?.includes(
+        "-`export interface User { id: string }`",
+      ),
+    );
+    assert.ok(
+      preview.contractsUnifiedDiff?.includes(
+        "+`export interface User { id: string; email: string }`",
+      ),
+    );
+
+    // 2. Apply breaking amendment atomically via mutateDag (whitelisting t3, resetting t4 & t5)
+    const applied = await controller.mutateDag({
+      amendContracts: {
+        contracts: amendedContractsMarkdown,
+        summary: "Add email: string to User interface",
+        allowBreaking: true,
+        whitelistedTaskIds: ["t3"],
+      },
+      addTasks: [
+        {
+          id: "t_rec_1",
+          title: "Update User interface in src/types.ts",
+          description: "Add email: string to User",
+          dependsOn: ["t1"],
+          ownedPaths: ["src/types.ts"],
+          acceptanceCriteria: ["User has email: string"],
+        },
+      ],
+    });
+    assert.equal(applied.ok, true);
+    assert.equal(applied.contractVersion, 2);
+    assert.deepEqual(applied.whitelistedTaskIds, ["t3"]);
+    assert.deepEqual(applied.resetTaskIds, ["t4", "t5"]);
+    assert.equal(applied.addedTasks?.map((t) => t.id).join(","), "t_rec_1");
+    assert.equal(applied.resolvedBlockersCount, 1);
+
+    // Contract blockers resolved to discarded; committed controller decision entry appended
+    assert.equal(controller.store.listPendingContractBlockers().length, 0);
+    const committedNotes = controller.store.readBlackboard({
+      includeProvisional: false,
+    });
+    assert.ok(
+      committedNotes.some(
+        (e) =>
+          e.taskId === "controller" &&
+          e.status === "committed" &&
+          e.summary.includes("v1 -> v2"),
+      ),
+    );
+
+    // Whitelisted t3 kept queued_for_merge with bumped activeContractVersion = 2
+    const t3After = controller.store.getTask("t3")!;
+    assert.equal(t3After.status, "queued_for_merge");
+    assert.equal(t3After.activeContractVersion, 2);
+    assert.equal(t3After.leaseHeld, true);
+
+    // Non-whitelisted t4 (queued_for_merge) & t5 (leased ready) settled via contract_blocked:
+    // ready, leaseHeld=false, provisional entries & proposals discarded, worktrees rolled back clean
+    for (const id of ["t4", "t5"] as const) {
+      const task = controller.store.getTask(id)!;
+      assert.equal(task.status, "ready");
+      assert.equal(task.leaseHeld, false);
+      assert.equal(task.activeContractVersion, undefined);
+      assert.equal(task.attemptBaseSha, intSha);
+      assert.equal(
+        task.attempts[task.attempts.length - 1]?.outcome,
+        "contract_blocked",
+      );
+      const wtPath = wm.workerWorktreePath(controller.runId, id);
+      assert.equal(git(wtPath, ["status", "--porcelain"]), "");
+    }
+    assert.equal(countFailedAttempts(controller.store.getTask("t5")!), 1);
+    assert.equal(
+      controller.store.listProposals({ taskId: "t4", status: "discarded" }).length,
+      1,
+    );
+    assert.equal(
+      controller
+        .store.readBlackboard({ includeProvisional: true })
+        .filter((e) => e.taskId === "t4" && e.kind === "interface_note").length,
+      0,
+    );
+
+    // 3. Retry stale pre-amendment failed task t6 via mutateDag({ retryTasks })
+    // Exercises r.staleContract path: sets contractAmendedNote, clears activeContractVersion,
+    // rolls back dirty worktree, and strips stale v1 failure packet from v2 worker prompt.
+    const retried = await controller.mutateDag({
+      retryTasks: [{ taskId: "t6" }],
+    });
+    assert.equal(retried.ok, true);
+    assert.deepEqual(retried.retriedTaskIds, ["t6"]);
+    const t6After = controller.store.getTask("t6")!;
+    assert.equal(t6After.status, "ready");
+    assert.equal(t6After.activeContractVersion, undefined);
+    assert.equal(t6After.attemptBaseSha, intSha);
+    assert.ok(
+      controller.store
+        .getTaskRetryContext("t6")
+        ?.contractAmendedNote?.includes("v2"),
+    );
+    assert.equal(
+      git(wm.workerWorktreePath(controller.runId, "t6"), ["status", "--porcelain"]),
+      "",
+    );
+
+    // 4. Resume and finish entire run under v2
+    await controller.resume();
+    const completed = await controller.waitUntilSettled();
+    assert.equal(completed.status, "completed");
+    assert.equal(completed.contractVersion, 2);
+
+    // Verify reset/retried tasks (t4, t5, t6) received contract amendment update & ZERO stale v1 failure markers
+    for (const id of ["t4", "t5", "t6"] as const) {
+      const prompt = seenPromptsByTask.get(id)?.[0] ?? "";
+      assert.ok(prompt.includes("# Frozen Contract (v2)"), `${id} prompt missing v2`);
+      assert.ok(
+        prompt.includes("Contract Amendment Update"),
+        `${id} prompt missing amendment update`,
+      );
+      assert.equal(
+        prompt.includes("STALE_V1_FAILURE_MARKER"),
+        false,
+        `${id} prompt leaked stale v1 failure packet`,
+      );
+    }
   });
 
   it("5. rpc_detached lifecycle: UDS IPC bridge, steerTask, stall lastActivityAt probe, and /reload bridge-before-status reconciliation", async () => {

@@ -17,6 +17,12 @@ import {
   recordWorkerInterruptedLocked,
 } from "./worker-lifecycle.ts";
 
+const LIVE_ACTIVE_RUN_STATUSES: ReadonlySet<string> = new Set([
+  "running",
+  "verifying_final",
+  "paused",
+]);
+
 /**
  * Cold-start recovery & integrity reconciliation executed when opening an
  * existing run (e.g., after `/reload` or process restart).
@@ -27,6 +33,21 @@ export async function reconcileRunOnOpen(host: ControllerHost): Promise<void> {
 
   const run = host.requireRun();
   if (isRunTerminal(run.status)) {
+    host.emitStateChange();
+    return;
+  }
+
+  // Upgrade recovery: auto-abort persisted runs left in retired pre-freeze
+  // statuses (e.g. legacy "scouting" or "contract_review") so they cannot
+  // remain stuck as zombie active runs blocking new waves.
+  if (!LIVE_ACTIVE_RUN_STATUSES.has(run.status)) {
+    host.store.updateRun({ status: "aborted", pauseReason: null });
+    host.appendAudit({
+      type: "run_status_changed",
+      from: run.status,
+      to: "aborted",
+      reason: `Auto-aborted retired legacy run status "${run.status}" during recovery`,
+    });
     host.emitStateChange();
     return;
   }

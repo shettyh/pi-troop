@@ -76,7 +76,6 @@ async function resetStaleVerifyingTaskLocked(
     task: TaskNode;
     attemptNum: number;
     staleFromVersion: number;
-    liveVersion: number;
     expectedIntegrationSha: string;
     summary: string;
     note: string;
@@ -122,7 +121,7 @@ async function resetStaleVerifyingTaskLocked(
 function formatFinalReviewFailureDiagnostic(
   verdict: VerifierVerdict,
   lenses: readonly ReviewLens[],
-): { diagnostic: string; errorText: string } {
+): string {
   const lines: string[] = [];
   if (verdict.blockers.length > 0) {
     for (const b of verdict.blockers) {
@@ -149,8 +148,7 @@ function formatFinalReviewFailureDiagnostic(
   const errorText =
     lines.join("\n") || "Final adversarial review rejected the integrated diff.";
   const lensTag = lenses.length > 0 ? ` (lenses: ${lenses.join(", ")})` : "";
-  const diagnostic = `Final adversarial review failed${lensTag}:\n${errorText}`;
-  return { diagnostic, errorText };
+  return `Final adversarial review failed${lensTag}:\n${errorText}`;
 }
 
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
@@ -477,7 +475,6 @@ export async function runMergeLane(
         task,
         attemptNum,
         staleFromVersion: meta.contractVersion,
-        liveVersion: run.contractVersion,
         expectedIntegrationSha,
         summary: `Stale contractVersion v${task.activeContractVersion} < v${run.contractVersion}`,
         note: `Contract amended to v${run.contractVersion}; prior work under v${task.activeContractVersion} was reset cleanly.`,
@@ -893,7 +890,6 @@ export async function runMergeLane(
           task: live,
           attemptNum,
           staleFromVersion,
-          liveVersion,
           expectedIntegrationSha,
           summary: `Stale contractVersion v${staleFromVersion} < v${liveVersion} at Step 5 commit`,
           note: `Contract amended to v${liveVersion}; prior work under v${staleFromVersion} was reset cleanly before integration.`,
@@ -985,9 +981,8 @@ async function runVerifierRetryLoop<TContext>(
     stepAbortSignal: AbortSignal;
     labelPrefix: string;
     isInterrupted: () => boolean;
-    loadContextLocked: (
-      run: RunConfig extends never ? never : ReturnType<ControllerHost["requireRun"]>,
-    ) => TContext | null;
+    isRunEligibleLocked?: (run: SwarmRun) => boolean;
+    loadContextLocked: (run: SwarmRun) => TContext;
     buildPrompt: (ctx: TContext, schemaFeedback: string | undefined) => string;
     nodeId: (retry: number) => string;
     spawnLabel: (retry: number) => string;
@@ -1031,8 +1026,7 @@ async function runVerifierRetryLoop<TContext>(
 
     const preCheck = await host.withLock(async () => {
       const currentRun = host.requireRun();
-      const ctx = spec.loadContextLocked(currentRun);
-      if (ctx === null) {
+      if (spec.isRunEligibleLocked && !spec.isRunEligibleLocked(currentRun)) {
         return { aborted: true as const };
       }
       const ceiling = checkCeilingsLocked(currentRun);
@@ -1043,6 +1037,7 @@ async function runVerifierRetryLoop<TContext>(
           effectiveMaxSpawns: currentRun.config.maxTotalSpawns,
         };
       }
+      const ctx = spec.loadContextLocked(currentRun);
       host.store.addBudgetUsage(undefined, true);
       return {
         aborted: false as const,
@@ -1381,17 +1376,15 @@ async function runFinalVerifierStep(
     labelPrefix: "Final troop-verifier",
     isInterrupted,
     checkInterruptedAfterSpawn: true,
-    loadContextLocked: (currentRun) => {
-      if (currentRun.status !== "verifying_final") return null;
-      return {
-        run: currentRun,
-        contractsMarkdown: verifyPinnedContractsLocked(host),
-        allTasks: host.store.listTasks(),
-        blackboardEntries: host.store.readBlackboard({
-          includeProvisional: false,
-        }),
-      };
-    },
+    isRunEligibleLocked: (currentRun) => currentRun.status === "verifying_final",
+    loadContextLocked: (currentRun) => ({
+      run: currentRun,
+      contractsMarkdown: verifyPinnedContractsLocked(host),
+      allTasks: host.store.listTasks(),
+      blackboardEntries: host.store.readBlackboard({
+        includeProvisional: false,
+      }),
+    }),
     buildPrompt: (ctx, schemaFeedback) =>
       buildFinalVerifierPrompt({
         run: ctx.run,
@@ -1638,7 +1631,7 @@ export async function runFinalVerification(
       }
 
       if (finalOutcome.kind === "rejected") {
-        const { diagnostic } = formatFinalReviewFailureDiagnostic(
+        const diagnostic = formatFinalReviewFailureDiagnostic(
           finalOutcome.verdict,
           lenses,
         );

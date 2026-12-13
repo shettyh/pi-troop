@@ -1582,7 +1582,17 @@ export class TroopStore {
         events.push(JSON.parse(trimmed) as TroopEvent);
       }
     }
-    return opts?.limit !== undefined ? events.slice(-opts.limit) : events;
+    if (opts?.limit !== undefined) {
+      if (
+        typeof opts.limit !== "number" ||
+        !Number.isFinite(opts.limit) ||
+        opts.limit <= 0
+      ) {
+        return [];
+      }
+      return events.slice(-Math.floor(opts.limit));
+    }
+    return events;
   }
 
   close(): void {
