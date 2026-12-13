@@ -384,6 +384,26 @@ export interface TroopCompletionSummary {
   appliedHeadSha?: string;
 }
 
+export interface TroopFollowupContext {
+  previousRunId: string;
+  previousGoal: string;
+  previousContractsExcerpt?: string;
+  previousDiffStat?: string;
+  previousBlackboardHighlights?: Array<{
+    authorTaskId?: string;
+    category?: string;
+    title?: string;
+    body?: string;
+  }>;
+  previousTaskSummaries?: Array<{
+    id: string;
+    title: string;
+    status: string;
+    summary?: string;
+  }>;
+  stackedOnUnappliedBranch?: string;
+}
+
 export interface ScoutTaskDraft {
   id: string;
   title: string;

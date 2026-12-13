@@ -3074,4 +3074,102 @@ describe("TroopController end-to-end & fault-injection suite", () => {
       assert.equal(req.timeoutMs, 420_000);
     }
   });
+
+  it("validates baseRef, preserves followupContext on rescout, and permits .github/workflows/** & .gitignore edits under default config", async () => {
+    const { repoRoot, cacheRoot } = initTempGitRepo();
+    const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+    // 1. Invalid baseRef rejects cleanly without creating an active run
+    const invalidRunner = new FakeRunnerAdapter();
+    await assert.rejects(
+      () =>
+        TroopController.startScout("Bad baseRef", {
+          repoRoot,
+          runner: invalidRunner,
+          worktreeManager: wm,
+          baseRef: "refs/heads/does-not-exist",
+        }),
+      /Invalid baseRef "refs\/heads\/does-not-exist"/,
+    );
+    assert.equal(await TroopController.openActive({ repoRoot, runner: invalidRunner, worktreeManager: wm }), null);
+
+    // 2. Follow-up wave with rescout preserves [PRIOR WAVE CONTEXT] and allows .github/workflows/ci.yml + .gitignore
+    const scoutPrompts: string[] = [];
+    const draft: ScoutDraft = {
+      swarmRecommendation: { recommended: true, rationale: "Lean 1-task follow-up" },
+      contractsMarkdown: "# Follow-up Contract\n- Add CI workflow and update .gitignore.\n",
+      tasks: [
+        {
+          id: "t1",
+          title: "Add CI workflow and gitignore entry",
+          description: "Create .github/workflows/ci.yml and .gitignore",
+          dependsOn: [],
+          ownedPaths: [".github/workflows/ci.yml", ".gitignore"],
+          acceptanceCriteria: ["CI workflow and .gitignore created"],
+        },
+      ],
+      suggestedPerMergeVerifyCommands: [],
+      suggestedFinalVerifyCommands: [],
+      assumptions: [],
+      risks: [],
+    };
+
+    const runner = new FakeRunnerAdapter({
+      onSpawn: async (req, handle) => {
+        if (req.agent === "troop-scout") {
+          scoutPrompts.push(req.task);
+          handle.complete({ structuredOutput: draft });
+          return;
+        }
+        if (req.agent === "troop-worker") {
+          writeRelFile(req.cwd, ".github/workflows/ci.yml", "name: CI\non: [push]\n");
+          writeRelFile(req.cwd, ".gitignore", "dist/\n");
+          handle.complete({ output: "Added CI workflow and .gitignore" });
+          return;
+        }
+        if (req.agent === "troop-verifier") {
+          handle.complete({ structuredOutput: passVerdict() });
+        }
+      },
+    });
+
+    const { controller } = await TroopController.startScout(
+      "Add CI workflow and update gitignore",
+      {
+        repoRoot,
+        runner,
+        worktreeManager: wm,
+        followupContext: {
+          previousRunId: "prev-run-123",
+          previousGoal: "Initial scaffolding",
+          previousContractsExcerpt: "# Initial Contract",
+        },
+      },
+    );
+    controllersToClose.push(controller);
+
+    // Rescout during contract_review MUST retain [PRIOR WAVE CONTEXT]
+    await controller.rescout("Keep it as a single lean task");
+    assert.equal(scoutPrompts.length, 2);
+    for (const p of scoutPrompts) {
+      assert.match(p, /\[PRIOR WAVE CONTEXT\]/);
+      assert.match(p, /prev-run-123/);
+      assert.match(p, /Follow-up Wave Sizing Guidance/);
+    }
+
+    await controller.approveAndFreeze(draft);
+    const settled = await controller.waitUntilSettled();
+    assert.equal(settled.status, "completed");
+
+    const applyRes = await controller.apply("auto");
+    assert.equal(applyRes.ok, true);
+    assert.equal(
+      readFileSync(path.join(repoRoot, ".github/workflows/ci.yml"), "utf8"),
+      "name: CI\non: [push]\n",
+    );
+    assert.equal(
+      readFileSync(path.join(repoRoot, ".gitignore"), "utf8"),
+      "dist/\n",
+    );
+  });
 });

@@ -614,19 +614,38 @@ describe("Step 1: checkScope, attempt ref pinning & in-scope pre-restoration", (
       assert.equal(subScope.violations[0].path, "src/submod");
 
       // 4. Protected path rejection even if ownedPaths hypothetically included it
+      //    (.githooks/**, .husky/**, .pi/**, .git/** stay protected; .github/workflows/** & .gitignore are editable by default)
       await wm.rollbackWorkerWorktree("r-s1", "t1", repo.baseCommit);
-      await fs.writeFile(path.join(wt, ".gitignore"), "*.log\n");
-      await git(wt, ["add", ".gitignore"]);
-      await git(wt, ["commit", "-m", "edit gitignore"]);
+      await fs.mkdir(path.join(wt, ".githooks"), { recursive: true });
+      await fs.writeFile(path.join(wt, ".githooks/pre-commit"), "#!/bin/sh\n");
+      await git(wt, ["add", ".githooks/pre-commit"]);
+      await git(wt, ["commit", "-m", "edit githooks"]);
       const protSha = (await git(wt, ["rev-parse", "HEAD"])).trim();
       const protScope = await wm.checkScope(
         repo.baseCommit,
         protSha,
-        [".gitignore"],
+        [".githooks/pre-commit"],
         DEFAULT_PROTECTED_PATHS,
       );
       assert.equal(protScope.ok, false);
       assert.equal(protScope.violations[0].reason, "protected_path");
+
+      await wm.rollbackWorkerWorktree("r-s1", "t1", repo.baseCommit);
+      await fs.mkdir(path.join(wt, ".github/workflows"), { recursive: true });
+      await fs.writeFile(path.join(wt, ".github/workflows/ci.yml"), "name: CI\n");
+      await fs.writeFile(path.join(wt, ".gitignore"), "*.log\n");
+      await git(wt, ["add", ".github/workflows/ci.yml", ".gitignore"]);
+      await git(wt, ["commit", "-m", "edit workflow and gitignore"]);
+      const editableSha = (await git(wt, ["rev-parse", "HEAD"])).trim();
+      const editableScope = await wm.checkScope(
+        repo.baseCommit,
+        editableSha,
+        [".github/workflows/ci.yml", ".gitignore"],
+        DEFAULT_PROTECTED_PATHS,
+      );
+      assert.equal(editableScope.ok, true);
+      assert.equal(editableScope.violations.length, 0);
+      assert.equal(editableScope.inScopeEntries.length, 2);
 
       await wm.cleanupRunWorktrees("r-s1", true);
     } finally {
@@ -1509,8 +1528,9 @@ describe("Dependency provisioning, traps & applyIntegration", () => {
       assert.ok(diffInfo.stat.includes("src/a.ts"));
       assert.equal(diffInfo.truncated, true);
 
-      // Dirty ctx.cwd: ff / merge / cherry-pick MUST refuse, while branch MUST succeed
-      await fs.writeFile(path.join(repo.root, "dirty.txt"), "user wip\n");
+      // Dirty ctx.cwd (tracked modification): ff / merge / cherry-pick MUST refuse, while branch MUST succeed
+      const origB = await fs.readFile(path.join(repo.root, "src/b.ts"), "utf8");
+      await fs.writeFile(path.join(repo.root, "src/b.ts"), "export const b = 999; // user wip\n");
       const intRefName = integrationRef("r-apply");
 
       for (const mode of ["ff", "merge", "cherry-pick"] as const) {
@@ -1535,7 +1555,7 @@ describe("Dependency provisioning, traps & applyIntegration", () => {
       assert.equal((await git(repo.root, ["rev-parse", "HEAD"])).trim(), repo.baseCommit);
 
       // Clean tree: ff succeeds
-      await fs.rm(path.join(repo.root, "dirty.txt"));
+      await fs.writeFile(path.join(repo.root, "src/b.ts"), origB);
       const ffRes = await wm.applyIntegration(intRefName, "ff");
       assert.equal(ffRes.ok, true);
       assert.equal(ffRes.headSha, cand.candidateCommitSha);
@@ -1569,6 +1589,186 @@ describe("Dependency provisioning, traps & applyIntegration", () => {
       );
 
       await wm.cleanupRunWorktrees("r-apply", true);
+    } finally {
+      await repo.cleanup();
+    }
+  });
+
+  it("allows apply('auto') with unrelated untracked files, falls back cleanly on colliding untracked files, and still guards tracked/staged edits", async () => {
+    const repo = await createTempRepo();
+    try {
+      const wm = await WorktreeManager.create(repo.root, {
+        cacheRoot: repo.cacheRoot,
+      });
+      const config = resolveRunConfig();
+
+      // Build an integration branch that modifies src/a.ts AND adds src/added-by-troop.ts
+      await wm.initIntegrationBranch("r-untracked", repo.baseCommit);
+      const wt = await wm.ensureWorkerWorktree("r-untracked", "t1", repo.baseCommit);
+      await fs.writeFile(path.join(wt, "src/a.ts"), "export const a = 505;\n");
+      await fs.writeFile(
+        path.join(wt, "src/added-by-troop.ts"),
+        "export const added = 'from-troop';\n",
+      );
+      await git(wt, ["add", "src/a.ts", "src/added-by-troop.ts"]);
+      await git(wt, ["commit", "-m", "feat: update a and add file"]);
+      const cand = await wm.createCandidateCommit({
+        runId: "r-untracked",
+        taskId: "t1",
+        workerHeadSha: (await git(wt, ["rev-parse", "HEAD"])).trim(),
+        expectedIntegrationSha: repo.baseCommit,
+        ownedPaths: ["src/**"],
+        protectedPaths: config.protectedPaths,
+        config,
+      });
+      assert.equal(cand.status, "ok");
+      if (cand.status !== "ok") throw new Error("expected ok");
+      await wm.advanceIntegrationRefCas(
+        "r-untracked",
+        cand.candidateCommitSha,
+        repo.baseCommit,
+      );
+      const intRefName = integrationRef("r-untracked");
+
+      // 1. Unrelated untracked files (e.g. android/local.properties, scratch.txt) MUST NOT block ff or merge
+      await fs.mkdir(path.join(repo.root, "android"), { recursive: true });
+      await fs.writeFile(
+        path.join(repo.root, "android/local.properties"),
+        "sdk.dir=/Users/dev/Android/sdk\n",
+      );
+      await fs.writeFile(path.join(repo.root, "scratch.txt"), "local notes\n");
+      assert.equal(await wm.isWorkingTreeClean(), true);
+
+      const ffRes = await wm.applyIntegration(intRefName, "auto");
+      assert.equal(ffRes.ok, true);
+      assert.equal(ffRes.strategyUsed, "ff");
+      assert.equal(ffRes.appliedHeadSha, cand.candidateCommitSha);
+      assert.equal(
+        await fs.readFile(path.join(repo.root, "src/a.ts"), "utf8"),
+        "export const a = 505;\n",
+      );
+      assert.equal(
+        await fs.readFile(path.join(repo.root, "android/local.properties"), "utf8"),
+        "sdk.dir=/Users/dev/Android/sdk\n",
+      );
+      assert.equal(
+        await fs.readFile(path.join(repo.root, "scratch.txt"), "utf8"),
+        "local notes\n",
+      );
+
+      // Diverged branch with unrelated untracked files -> apply("auto") succeeds via merge and preserves untracked files
+      await git(repo.root, ["checkout", "-b", "diverged-untracked", repo.baseCommit]);
+      await fs.writeFile(path.join(repo.root, "README.md"), "# User diverged commit\n");
+      await git(repo.root, ["add", "README.md"]);
+      await git(repo.root, ["commit", "-m", "diverged readme"]);
+      assert.equal(await wm.isWorkingTreeClean(), true);
+
+      const mergeRes = await wm.applyIntegration(intRefName, "auto");
+      assert.equal(mergeRes.ok, true);
+      assert.equal(mergeRes.strategyUsed, "merge");
+      assert.equal(
+        await fs.readFile(path.join(repo.root, "src/added-by-troop.ts"), "utf8"),
+        "export const added = 'from-troop';\n",
+      );
+      assert.equal(
+        await fs.readFile(path.join(repo.root, "android/local.properties"), "utf8"),
+        "sdk.dir=/Users/dev/Android/sdk\n",
+      );
+      assert.equal(
+        await fs.readFile(path.join(repo.root, "scratch.txt"), "utf8"),
+        "local notes\n",
+      );
+
+      // 2. Colliding untracked file (same path as added file on integration branch):
+      //    2a. Fast-forwardable branch: apply("auto") MUST NOT overwrite and MUST fall back to troop/result-...
+      await git(repo.root, ["checkout", "-b", "collide-ff", repo.baseCommit]);
+      await fs.writeFile(
+        path.join(repo.root, "src/added-by-troop.ts"),
+        "user precious untracked content\n",
+      );
+      const collideFfAuto = await wm.applyIntegration(intRefName, "auto");
+      assert.equal(collideFfAuto.ok, true);
+      assert.equal(collideFfAuto.strategyUsed, "branch");
+      assert.equal(collideFfAuto.branchName, "troop/result-r-untracked");
+      assert.match(
+        collideFfAuto.fallbackReason ?? "",
+        /untracked.*overwritten.*src\/added-by-troop\.ts/i,
+      );
+      assert.equal(
+        await fs.readFile(path.join(repo.root, "src/added-by-troop.ts"), "utf8"),
+        "user precious untracked content\n",
+      );
+      assert.equal(
+        (await git(repo.root, ["rev-parse", "HEAD"])).trim(),
+        repo.baseCommit,
+      );
+
+      // Explicit ff / merge / cherry-pick return { ok: false, error } without data loss
+      for (const mode of ["ff", "merge", "cherry-pick"] as const) {
+        const res = await wm.applyIntegration(intRefName, mode);
+        assert.equal(res.ok, false, `expected explicit ${mode} to fail on colliding untracked file`);
+        assert.match(res.error ?? "", /untracked|overwritten/i);
+        assert.equal(
+          await fs.readFile(path.join(repo.root, "src/added-by-troop.ts"), "utf8"),
+          "user precious untracked content\n",
+        );
+        assert.equal(
+          (await git(repo.root, ["rev-parse", "HEAD"])).trim(),
+          repo.baseCommit,
+        );
+      }
+
+      //    2b. Diverged branch (3-way merge path) with colliding untracked file: falls back cleanly without MERGE_HEAD
+      await git(repo.root, ["checkout", "-b", "collide-merge", repo.baseCommit]);
+      await fs.writeFile(path.join(repo.root, "README.md"), "# Diverged collide\n");
+      await git(repo.root, ["add", "README.md"]);
+      await git(repo.root, ["commit", "-m", "diverged before collide"]);
+      const collideHead = (await git(repo.root, ["rev-parse", "HEAD"])).trim();
+      const collideMergeAuto = await wm.applyIntegration(intRefName, "auto");
+      assert.equal(collideMergeAuto.ok, true);
+      assert.equal(collideMergeAuto.strategyUsed, "branch");
+      assert.equal(collideMergeAuto.branchName, "troop/result-r-untracked");
+      assert.match(
+        collideMergeAuto.fallbackReason ?? "",
+        /untracked.*overwritten.*src\/added-by-troop\.ts/i,
+      );
+      assert.equal(
+        await fs.readFile(path.join(repo.root, "src/added-by-troop.ts"), "utf8"),
+        "user precious untracked content\n",
+      );
+      assert.equal((await git(repo.root, ["rev-parse", "HEAD"])).trim(), collideHead);
+      await assert.rejects(fs.stat(path.join(repo.root, ".git", "MERGE_HEAD")));
+      await fs.rm(path.join(repo.root, "src/added-by-troop.ts"));
+
+      // 3. Tracked modified and staged files still refuse direct mutation and fall back cleanly
+      await git(repo.root, ["checkout", "-b", "dirty-tracked", repo.baseCommit]);
+      await fs.writeFile(path.join(repo.root, "src/b.ts"), "export const b = 1234;\n");
+      assert.equal(await wm.isWorkingTreeClean(), false);
+      const dirtyAuto = await wm.applyIntegration(intRefName, "auto");
+      assert.equal(dirtyAuto.ok, true);
+      assert.equal(dirtyAuto.strategyUsed, "branch");
+      assert.match(dirtyAuto.fallbackReason ?? "", /uncommitted/i);
+      assert.equal(
+        await fs.readFile(path.join(repo.root, "src/b.ts"), "utf8"),
+        "export const b = 1234;\n",
+      );
+      assert.equal((await git(repo.root, ["rev-parse", "HEAD"])).trim(), repo.baseCommit);
+
+      // Staged new file is also treated as dirty
+      await git(repo.root, ["checkout", "--", "src/b.ts"]);
+      await fs.writeFile(path.join(repo.root, "staged-new.ts"), "export const s = 1;\n");
+      await git(repo.root, ["add", "staged-new.ts"]);
+      assert.equal(await wm.isWorkingTreeClean(), false);
+      const stagedAuto = await wm.applyIntegration(intRefName, "auto");
+      assert.equal(stagedAuto.ok, true);
+      assert.equal(stagedAuto.strategyUsed, "branch");
+      assert.match(stagedAuto.fallbackReason ?? "", /uncommitted/i);
+      assert.equal(
+        await fs.readFile(path.join(repo.root, "staged-new.ts"), "utf8"),
+        "export const s = 1;\n",
+      );
+
+      await wm.cleanupRunWorktrees("r-untracked", true);
     } finally {
       await repo.cleanup();
     }

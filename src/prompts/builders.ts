@@ -7,6 +7,7 @@ import type {
   SwarmRun,
   TaskAttempt,
   TaskNode,
+  TroopFollowupContext,
   VerifierVerdict,
   WorkerRetryContext,
 } from "../types.ts";
@@ -15,6 +16,13 @@ const MAX_PROMPT_BLACKBOARD_ENTRIES = 20;
 const MAX_PROMPT_DIFF_CHARS = 64_000;
 const MAX_PROMPT_SNIPPET_CHARS = 8_000;
 const MAX_PROPOSALS_PER_ATTEMPT = 4;
+const MAX_FOLLOWUP_GOAL_CHARS = 1_000;
+const MAX_FOLLOWUP_CONTRACTS_CHARS = 4_000;
+const MAX_FOLLOWUP_DIFF_STAT_CHARS = 3_000;
+const MAX_FOLLOWUP_TASK_SUMMARIES = 20;
+const MAX_FOLLOWUP_TASK_SUMMARY_CHARS = 300;
+const MAX_FOLLOWUP_BLACKBOARD_HIGHLIGHTS = 12;
+const MAX_FOLLOWUP_BLACKBOARD_BODY_CHARS = 400;
 
 function truncateText(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
@@ -85,6 +93,89 @@ export interface ScoutPromptInput {
     "id" | "title" | "status" | "ownedPaths" | "dependsOn"
   >[];
   protectedPaths?: readonly string[];
+  followupContext?: TroopFollowupContext;
+}
+
+function formatFollowupContextSection(ctx: TroopFollowupContext): string {
+  const lines: string[] = [
+    `## [PRIOR WAVE CONTEXT]`,
+    `- Previous run: \`${ctx.previousRunId}\``,
+    `- Previous goal: ${truncateText(ctx.previousGoal.trim(), MAX_FOLLOWUP_GOAL_CHARS)}`,
+  ];
+
+  const stackedBranch = ctx.stackedOnUnappliedBranch?.trim();
+  if (stackedBranch) {
+    lines.push(
+      `- Stacked on unapplied review branch: \`${stackedBranch}\` (this scout worktree already includes the prior wave's commits; landing this follow-up wave will apply both waves together onto the target branch).`,
+    );
+  }
+
+  const taskSummaries = ctx.previousTaskSummaries ?? [];
+  if (taskSummaries.length > 0) {
+    const shown = taskSummaries.slice(0, MAX_FOLLOWUP_TASK_SUMMARIES);
+    const taskLines = shown.map((t) => {
+      const summaryText = t.summary?.trim()
+        ? `: ${truncateText(t.summary.trim(), MAX_FOLLOWUP_TASK_SUMMARY_CHARS)}`
+        : "";
+      return `  - ${t.id} [${t.status}] "${t.title}"${summaryText}`;
+    });
+    if (taskSummaries.length > shown.length) {
+      taskLines.push(
+        `  - ... (${taskSummaries.length - shown.length} additional task(s) omitted)`,
+      );
+    }
+    lines.push(`### Prior Wave Tasks\n${taskLines.join("\n")}`);
+  }
+
+  const diffStat = ctx.previousDiffStat?.trim();
+  if (diffStat) {
+    lines.push(
+      `### Prior Wave Diff Stat\n\`\`\`\n${truncateText(diffStat, MAX_FOLLOWUP_DIFF_STAT_CHARS)}\n\`\`\``,
+    );
+  }
+
+  const highlights = ctx.previousBlackboardHighlights ?? [];
+  if (highlights.length > 0) {
+    const shown = highlights.slice(-MAX_FOLLOWUP_BLACKBOARD_HIGHLIGHTS);
+    const bbLines = shown.map((h) => {
+      const cat = h.category?.trim() ? `(${h.category.trim()}) ` : "";
+      const author = h.authorTaskId?.trim() ? `${h.authorTaskId.trim()}: ` : "";
+      const title = h.title?.trim() ? `${h.title.trim()}` : "";
+      const body = h.body?.trim()
+        ? truncateText(h.body.trim(), MAX_FOLLOWUP_BLACKBOARD_BODY_CHARS)
+        : "";
+      const detail =
+        title && body && title !== body
+          ? `${title} — ${body}`
+          : body || title || "(note)";
+      return `- ${cat}${author}${detail}`;
+    });
+    if (highlights.length > shown.length) {
+      bbLines.unshift(
+        `- ... (${highlights.length - shown.length} earlier highlight(s) omitted)`,
+      );
+    }
+    lines.push(`### Prior Wave Blackboard Highlights\n${bbLines.join("\n")}`);
+  }
+
+  const contractsExcerpt = ctx.previousContractsExcerpt?.trim();
+  if (contractsExcerpt) {
+    lines.push(
+      `### Prior Wave contracts.md Excerpt\n${truncateText(contractsExcerpt, MAX_FOLLOWUP_CONTRACTS_CHARS)}`,
+    );
+  }
+
+  return lines.join("\n\n");
+}
+
+function formatFollowupSizingGuidance(): string {
+  return [
+    `## Follow-up Wave Sizing Guidance`,
+    `- Size the task DAG to the actual scope of this follow-up request rather than over-splitting or rejecting the wave:`,
+    `  - **Small, localized follow-up (1-2 files)**: emit a lean **1-task** plan with fast, targeted verification commands and set \`swarmRecommendation.recommended = true\`. In follow-up mode, a single-task wave is explicitly valid and desired so the change still runs through isolated worktree build, verification, and safe landing.`,
+    `  - **Multi-file or cross-cutting follow-up**: emit a parallel multi-task DAG with disjoint \`ownedPaths\` (and a Wave-0 foundation task if shared types or interfaces change).`,
+    `- Build directly on the prior wave's architecture and contracts without re-exploring unrelated parts of the repository.`,
+  ].join("\n");
 }
 
 export function buildScoutPrompt(input: ScoutPromptInput): string {
@@ -96,6 +187,10 @@ export function buildScoutPrompt(input: ScoutPromptInput): string {
     sections.push(
       `# Mode: Diagnose & Draft Remediation Tasks\nYou are inspecting the current integration branch to diagnose a task failure, verification failure, or escalation and draft minimal remediation TaskNode(s). Remediation tasks MUST respect protectedPaths and MUST NOT set skipVerifier or skipPerMergeVerify.`,
     );
+  } else if (input.followupContext) {
+    sections.push(
+      `# Mode: Follow-up Wave Scouting & Contract Draft\nInspect the repository at the pinned base commit (with prior wave context below) and produce a right-sized contract plus an acyclic task DAG for this follow-up wave.`,
+    );
   } else {
     sections.push(
       `# Mode: Initial Scouting & Contract Draft\nInspect the repository at the pinned base commit and produce a frozen contract plus an acyclic task DAG.`,
@@ -103,6 +198,11 @@ export function buildScoutPrompt(input: ScoutPromptInput): string {
   }
 
   sections.push(`## Goal\n${input.goal.trim()}`);
+
+  if (mode === "initial" && input.followupContext) {
+    sections.push(formatFollowupContextSection(input.followupContext));
+    sections.push(formatFollowupSizingGuidance());
+  }
 
   const subdirSection = formatScoutSubdirSection(input.subdirPrefix);
   if (subdirSection) sections.push(subdirSection);
