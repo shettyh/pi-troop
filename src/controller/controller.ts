@@ -37,6 +37,7 @@ import type {
   TaskNode,
   TroopCompletionSummary,
   TroopEvent,
+  TroopFollowupContext,
   TroopStatusSnapshot,
   UndoApplyResult,
 } from "../types.ts";
@@ -131,6 +132,7 @@ export class TroopController {
   private lockChain: Promise<void> = Promise.resolve();
   private pinned?: PinnedRunIntegrity;
   private currentDraft?: ScoutDraft;
+  private readonly followupContext?: TroopFollowupContext;
   private lastDiagnostic?: string;
   private lastEscalation?: EscalationContext;
   private readonly remediatedKeys = new Set<string>();
@@ -150,6 +152,7 @@ export class TroopController {
     store: TroopStore,
     worktree: WorktreeManager,
     opts: TroopControllerOptions,
+    followupContext?: TroopFollowupContext,
   ) {
     this.runId = runId;
     this.repoRoot = worktree.repoRoot;
@@ -158,6 +161,7 @@ export class TroopController {
     this.runner = opts.runner;
     this.onStateChange = opts.onStateChange;
     this.onAlert = opts.onAlert;
+    this.followupContext = followupContext;
     this.verifierRetryBackoffMs =
       typeof opts.verifierRetryBackoffMs === "number" &&
       Number.isFinite(opts.verifierRetryBackoffMs) &&
@@ -289,6 +293,7 @@ export class TroopController {
       setCurrentDraft: (draft) => {
         this.currentDraft = draft;
       },
+      getFollowupContext: () => this.followupContext,
       getLastDiagnostic: () => this.lastDiagnostic,
       setLastDiagnostic: (diag) => this.setLastDiagnostic(diag),
       loadPersistedDiagnostic: () => this.loadPersistedDiagnostic(),
@@ -352,10 +357,18 @@ export class TroopController {
       );
     }
 
+    const baseCommit = await worktree.resolveCommitRef(opts.baseRef ?? "HEAD");
+
     await worktree.ensureGitExclude();
     const runId = generateRunId();
     const store = new TroopStore(worktree.repoRoot, runId);
-    const controller = new TroopController(runId, store, worktree, opts);
+    const controller = new TroopController(
+      runId,
+      store,
+      worktree,
+      opts,
+      opts.followupContext,
+    );
 
     const targetBranch = await worktree.getCurrentBranch();
     const runnerWithCaps = opts.runner as RunnerAdapter & {
@@ -374,7 +387,7 @@ export class TroopController {
 
     const run = store.createRun({
       goal: trimmedGoal,
-      baseCommit: worktree.headCommit,
+      baseCommit,
       targetBranch,
       config: effectiveConfig,
       status: "scouting",
@@ -393,6 +406,7 @@ export class TroopController {
         goal: trimmedGoal,
         mode: "initial",
         sessionContext: opts.sessionContext,
+        followupContext: opts.followupContext,
       });
       persistDraft(controller.host, draft);
       store.writeContracts(draft.contractsMarkdown);
@@ -1310,7 +1324,14 @@ export class TroopController {
         };
       }
 
-      await this.worktree.resetHard(resolvedPre);
+      const resetRes = await this.worktree.resetMerge(resolvedPre);
+      if (!resetRes.ok) {
+        return {
+          ok: false,
+          error: `Cannot undo safely without overwriting working tree files: ${resetRes.error}`,
+          manualCommand,
+        };
+      }
       this.store.updateRun({ appliedHeadSha: null });
       this.appendAudit({
         type: "run_undone",

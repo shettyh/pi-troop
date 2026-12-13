@@ -478,8 +478,64 @@ export async function getCurrentBranch(
 }
 
 export async function isWorkingTreeClean(repoRoot: string): Promise<boolean> {
-  const res = await gitExec(repoRoot, ["status", "--porcelain=v1"]);
+  const res = await gitExec(repoRoot, ["status", "--porcelain=v1", "-uno"]);
   return res.stdout.trim().length === 0;
+}
+
+function detectUntrackedOverwriteCollision(
+  stderr: string,
+  stdout: string,
+): { colliding: boolean; files: string[] } {
+  const combined = `${stderr}\n${stdout}`;
+  if (
+    !/untracked working tree files?.*would be overwritten|would lose untracked files in/i.test(
+      combined,
+    )
+  ) {
+    return { colliding: false, files: [] };
+  }
+
+  const files: string[] = [];
+  const singleMatch = /Untracked working tree file '([^']+)' would be overwritten/i.exec(
+    combined,
+  );
+  if (singleMatch?.[1]) {
+    files.push(singleMatch[1].trim());
+  }
+
+  const lines = combined.split(/\r?\n/);
+  let inList = false;
+  for (const line of lines) {
+    if (
+      /The following untracked working tree files would be overwritten|Updating the following directories would lose untracked files in them/i.test(
+        line,
+      )
+    ) {
+      inList = true;
+      continue;
+    }
+    if (inList) {
+      if (/^\t/.test(line)) {
+        const file = line.trim();
+        if (file && !files.includes(file)) files.push(file);
+      } else {
+        inList = false;
+      }
+    }
+  }
+
+  return { colliding: true, files };
+}
+
+function formatUntrackedCollisionFallbackReason(files: readonly string[]): string {
+  if (files.length === 0) {
+    return "Untracked working tree file(s) would be overwritten; created review branch without modifying working files";
+  }
+  const preview =
+    files.length <= 5
+      ? files.join(", ")
+      : `${files.slice(0, 5).join(", ")} (+${files.length - 5} more)`;
+  return `Untracked working tree file(s) would be overwritten (${preview}); created review branch without modifying working files`;
 }
 
 function inferAutoFallbackBranchName(
@@ -679,6 +735,34 @@ export async function applyIntegration(
       };
     }
 
+    const ffUntrackedCollision = detectUntrackedOverwriteCollision(
+      ffRes.stderr,
+      ffRes.stdout,
+    );
+    if (ffUntrackedCollision.colliding) {
+      await gitExec(repoRoot, ["merge", "--abort"], { allowFailure: true });
+      await gitExec(repoRoot, ["reset", "--merge"], { allowFailure: true });
+      const created = await createNonDestructiveFallbackBranch(
+        repoRoot,
+        targetSha,
+        fallbackName,
+      );
+      if (!created.ok) {
+        return { ok: false, mode: "auto", error: created.error };
+      }
+      return {
+        ok: true,
+        mode: "auto",
+        strategyUsed: "branch",
+        branchName: created.branchName,
+        headSha: targetSha,
+        ...(currentBranch ? { targetBranch: currentBranch } : {}),
+        fallbackReason: formatUntrackedCollisionFallbackReason(
+          ffUntrackedCollision.files,
+        ),
+      };
+    }
+
     // Step 2: Clean tree, cannot fast-forward -> try clean merge --no-edit.
     const mergeRes = await gitExec(
       repoRoot,
@@ -711,7 +795,7 @@ export async function applyIntegration(
     await gitExec(repoRoot, ["merge", "--abort"], { allowFailure: true });
     await gitExec(repoRoot, ["reset", "--merge"], { allowFailure: true });
 
-    // Step 3: Merge conflicts -> non-destructive review branch.
+    // Step 3: Untracked collision or merge conflicts -> non-destructive review branch.
     const created = await createNonDestructiveFallbackBranch(
       repoRoot,
       targetSha,
@@ -719,6 +803,23 @@ export async function applyIntegration(
     );
     if (!created.ok) {
       return { ok: false, mode: "auto", error: created.error };
+    }
+    const mergeUntrackedCollision = detectUntrackedOverwriteCollision(
+      mergeRes.stderr,
+      mergeRes.stdout,
+    );
+    if (mergeUntrackedCollision.colliding) {
+      return {
+        ok: true,
+        mode: "auto",
+        strategyUsed: "branch",
+        branchName: created.branchName,
+        headSha: targetSha,
+        ...(currentBranch ? { targetBranch: currentBranch } : {}),
+        fallbackReason: formatUntrackedCollisionFallbackReason(
+          mergeUntrackedCollision.files,
+        ),
+      };
     }
     const firstErrLine = (mergeRes.stderr.trim() || mergeRes.stdout.trim())
       .split(/\r?\n/)
@@ -789,6 +890,7 @@ export async function applyIntegration(
     );
     if (res.code !== 0) {
       await gitExec(repoRoot, ["merge", "--abort"], { allowFailure: true });
+      await gitExec(repoRoot, ["reset", "--merge"], { allowFailure: true });
       return {
         ok: false,
         mode,

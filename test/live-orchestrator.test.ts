@@ -31,10 +31,15 @@ import {
   type TroopMilestoneData,
   type TroopWakeupDetails,
 } from "../src/extension/scrollback.ts";
+import {
+  buildFollowupContext,
+  buildTroopOrchestratorContext,
+} from "../src/extension/orchestrator-tools.ts";
 import type {
   ApplyIntegrationResultLike,
   SteerTaskResultLike,
   TroopCompletionSummaryLike,
+  TroopFollowupContextLike,
   UndoIntegrationResultLike,
 } from "../src/extension/types.ts";
 import { buildCleanGitEnv } from "../src/io.ts";
@@ -157,7 +162,10 @@ function makeDraft(): ScoutDraft {
   };
 }
 
-function makeRichFakePi() {
+function makeRichFakePi(opts?: {
+  initialActiveTools?: string[];
+  throwOnSetActiveTools?: boolean;
+}) {
   const events = new Map<
     string,
     Array<(ev: unknown, ctx: ExtensionContext) => unknown>
@@ -190,6 +198,23 @@ function makeRichFakePi() {
     };
     options?: { triggerTurn?: boolean; deliverAs?: string };
   }> = [];
+  let activeTools: string[] = [
+    ...(opts?.initialActiveTools ?? [
+      "read",
+      "bash",
+      "powershell",
+      "edit",
+      "write",
+      "grep",
+      "find",
+      "ls",
+      "troop_inspect",
+      "troop_steer",
+      "troop_control",
+    ]),
+  ];
+  const setActiveToolsCalls: string[][] = [];
+  let getActiveToolsCount = 0;
 
   const pi = {
     on(name: string, handler: (ev: unknown, ctx: ExtensionContext) => unknown) {
@@ -218,6 +243,17 @@ function makeRichFakePi() {
     },
     sendMessage(message: any, options?: any) {
       sentMessages.push({ message, options });
+    },
+    getActiveTools() {
+      getActiveToolsCount++;
+      return [...activeTools];
+    },
+    setActiveTools(toolNames: string[]) {
+      setActiveToolsCalls.push([...toolNames]);
+      if (opts?.throwOnSetActiveTools) {
+        throw new Error("setActiveTools failed");
+      }
+      activeTools = [...toolNames];
     },
     events: {
       emit(channel: string, data?: unknown) {
@@ -254,6 +290,9 @@ function makeRichFakePi() {
     messageRenderers,
     appendedEntries,
     sentMessages,
+    getActiveTools: () => [...activeTools],
+    getActiveToolsCount: () => getActiveToolsCount,
+    setActiveToolsCalls,
     fireEvent,
   };
 }
@@ -1732,5 +1771,1119 @@ describe("Live Pi Orchestrator UX & Controller-Level Completion", () => {
         (n) => n.type === "warning" && /boom inside apply/.test(n.message),
       ),
     );
+  });
+
+  it("locks active mutating tools via setActiveTools + tool_call guardrail across start, warm completion, follow-up waves, and session_start recovery, and restores cleanly on stop/abort/clean/shutdown", async () => {
+    const initialTools = [
+      "read",
+      "bash",
+      "powershell",
+      "edit",
+      "write",
+      "multi_edit",
+      "notebook_edit",
+      "apply_patch",
+      "grep",
+      "find",
+      "ls",
+      "custom_read_mcp",
+      "troop_inspect",
+      "troop_steer",
+      "troop_control",
+    ];
+    const expectedLocked = [
+      "read",
+      "grep",
+      "find",
+      "ls",
+      "custom_read_mcp",
+      "troop_inspect",
+      "troop_steer",
+      "troop_control",
+    ];
+
+    // 1. Start wave 1 -> stays locked through completion -> nested wave 2 doesn't clobber snapshot -> /troop stop restores exact original list
+    const rich = makeRichFakePi({ initialActiveTools: initialTools });
+    const wave1 = makeLiveController(
+      makeSnapshot({ run: makeRun({ id: "wave-1", status: "contract_review" }) }),
+    );
+    const wave2 = makeLiveController(
+      makeSnapshot({ run: makeRun({ id: "wave-2", status: "contract_review" }) }),
+    );
+    let scoutCall = 0;
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => null,
+      openLatestRun: async () => null,
+      startScout: async (_goal, opts) => {
+        scoutCall++;
+        const target = scoutCall === 1 ? wave1 : wave2;
+        target.bindCallbacks(opts.onStateChange);
+        return { controller: target.ctrl, draft: makeDraft() };
+      },
+    })(rich.pi);
+
+    const ui = makeFakeCtx({ hasUI: true });
+    // Idle: never mutates tools or blocks tool_call
+    assert.equal(rich.setActiveToolsCalls.length, 0);
+    assert.equal(
+      await rich.fireEvent(
+        "tool_call",
+        { type: "tool_call", toolCallId: "tc0", toolName: "bash", input: { command: "ls" } },
+        ui.ctx,
+      ),
+      undefined,
+    );
+
+    // Start wave 1
+    await rich.commands.get("troop")!.handler('"Ship feature"', ui.ctx);
+    assert.deepEqual(rich.getActiveTools(), expectedLocked);
+    assert.equal(rich.setActiveToolsCalls.length, 1);
+
+    // Complete wave 1 -> lock MUST remain engaged in warm completed state!
+    wave1.setState(makeSnapshot({ run: makeRun({ id: "wave-1", status: "completed" }) }));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(rich.getActiveTools(), expectedLocked);
+    assert.equal(rich.setActiveToolsCalls.length, 1);
+
+    // Defense-in-depth tool_call guardrail blocks all mutating tools while allowing read-only & troop tools
+    for (const blocked of [
+      "edit",
+      "write",
+      "bash",
+      "powershell",
+      "multi_edit",
+      "notebook_edit",
+      "apply_patch",
+    ]) {
+      const res = (await rich.fireEvent(
+        "tool_call",
+        { type: "tool_call", toolCallId: `tc-${blocked}`, toolName: blocked, input: {} },
+        ui.ctx,
+      )) as { block?: boolean; reason?: string } | undefined;
+      assert.equal(res?.block, true, `expected ${blocked} to be blocked`);
+      assert.match(res?.reason ?? "", /troop_control/);
+      assert.match(res?.reason ?? "", /troop_steer/);
+      assert.match(res?.reason ?? "", /troop_inspect/);
+      assert.match(res?.reason ?? "", /\/troop stop/);
+    }
+    for (const allowed of [
+      "read",
+      "grep",
+      "find",
+      "ls",
+      "troop_inspect",
+      "troop_steer",
+      "troop_control",
+    ]) {
+      const res = await rich.fireEvent(
+        "tool_call",
+        { type: "tool_call", toolCallId: `tc-${allowed}`, toolName: allowed, input: {} },
+        ui.ctx,
+      );
+      assert.equal(res, undefined, `expected ${allowed} to be allowed`);
+    }
+
+    // Launch nested follow-up wave 2 -> must NOT overwrite saved original tool list
+    const steerTool = rich.tools.get("troop_steer")!;
+    await steerTool.execute(
+      "fup-1",
+      { action: "followup", message: "Refine edge cases" },
+      undefined,
+      undefined,
+      ui.ctx as any,
+    );
+    assert.deepEqual(rich.getActiveTools(), expectedLocked);
+    assert.equal(rich.setActiveToolsCalls.length, 1);
+
+    // /troop stop -> restores exact original pre-wave-1 tools & stops blocking
+    await rich.commands.get("troop")!.handler("stop", ui.ctx);
+    assert.deepEqual(rich.getActiveTools(), initialTools);
+    assert.equal(
+      await rich.fireEvent(
+        "tool_call",
+        { type: "tool_call", toolCallId: "tc-after-stop", toolName: "edit", input: {} },
+        ui.ctx,
+      ),
+      undefined,
+    );
+
+    // 2. Verify exact restoration across troop_control(stop), /troop abort, contract-review single-agent exit, /troop clean, and session_shutdown
+    const exitPaths: Array<{
+      name: string;
+      exit: (
+        r: ReturnType<typeof makeRichFakePi>,
+        c: ReturnType<typeof makeFakeCtx>,
+      ) => Promise<void>;
+    }> = [
+      {
+        name: "troop_control(stop)",
+        exit: async (r, c) => {
+          await r.tools
+            .get("troop_control")!
+            .execute("stop-1", { action: "stop" }, undefined, undefined, c.ctx as any);
+        },
+      },
+      {
+        name: "/troop abort",
+        exit: async (r, c) => {
+          await r.commands.get("troop")!.handler("abort", c.ctx);
+        },
+      },
+      {
+        name: "/troop clean",
+        exit: async (r, c) => {
+          await r.commands.get("troop")!.handler("clean", c.ctx);
+        },
+      },
+      {
+        name: "session_shutdown",
+        exit: async (r, c) => {
+          await r.fireEvent(
+            "session_shutdown",
+            { type: "session_shutdown", reason: "quit" },
+            c.ctx,
+          );
+        },
+      },
+    ];
+
+    for (const pathCase of exitPaths) {
+      const r = makeRichFakePi({ initialActiveTools: initialTools });
+      const ctrl = makeLiveController(
+        makeSnapshot({ run: makeRun({ status: "running" }) }),
+      );
+      createPiTroopExtension({
+        resolveRepoRoot: () => "/tmp/fake-repo",
+        registerRoles: () => ({ ok: true, dispose() {} }),
+        createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+        createRunner: () => new FakeRunnerAdapter(),
+        openActive: async (opts) => {
+          ctrl.bindCallbacks(opts.onStateChange);
+          return ctrl.ctrl;
+        },
+        openLatestRun: async () => ctrl.ctrl,
+      })(r.pi);
+      const c = makeFakeCtx({ hasUI: true, confirms: [true] });
+
+      // Recover active run on session_start -> engages lock immediately
+      await r.fireEvent(
+        "session_start",
+        { type: "session_start", reason: "reload" },
+        c.ctx,
+      );
+      assert.deepEqual(
+        r.getActiveTools(),
+        expectedLocked,
+        `${pathCase.name}: expected lock engaged on session_start recovery`,
+      );
+      await pathCase.exit(r, c);
+      assert.deepEqual(
+        r.getActiveTools(),
+        initialTools,
+        `${pathCase.name}: expected exact original tools restored`,
+      );
+      assert.equal(
+        await r.fireEvent(
+          "tool_call",
+          { type: "tool_call", toolCallId: "tc-post", toolName: "bash", input: {} },
+          c.ctx,
+        ),
+        undefined,
+        `${pathCase.name}: expected tool_call unblocked after exit`,
+      );
+    }
+
+    // 3. Contract review exit-to-single-agent restores exact original tools
+    const crPi = makeRichFakePi({ initialActiveTools: initialTools });
+    const crCtrl = makeLiveController(
+      makeSnapshot({ run: makeRun({ status: "contract_review" }) }),
+    );
+    const nonRecDraft: ScoutDraft = {
+      ...makeDraft(),
+      swarmRecommendation: {
+        recommended: false,
+        rationale: "Single small change",
+      },
+    };
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => null,
+      openLatestRun: async () => null,
+      startScout: async (_g, opts) => {
+        crCtrl.bindCallbacks(opts.onStateChange);
+        return { controller: crCtrl.ctrl, draft: nonRecDraft };
+      },
+    })(crPi.pi);
+    const crCtx = makeFakeCtx({
+      hasUI: true,
+      selects: ["Run single-agent instead (abort swarm)"],
+    });
+    await crPi.commands.get("troop")!.handler('"Small fix" --plan', crCtx.ctx);
+    assert.deepEqual(crPi.getActiveTools(), initialTools);
+
+    // 4. Failed startScout after warm run (and during fresh in-flight startScout) locks during scouting and unlocks on rejection
+    const failStartPi = makeRichFakePi({ initialActiveTools: initialTools });
+    const warmCtrl = makeLiveController(
+      makeSnapshot({ run: makeRun({ status: "contract_review" }) }),
+    );
+    let failScoutAttempt = 0;
+    let lockedDuringInFlightScout = false;
+    let blockedToolDuringInFlightScout = false;
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => null,
+      openLatestRun: async () => null,
+      startScout: async (_goal, opts) => {
+        failScoutAttempt++;
+        if (failScoutAttempt === 1) {
+          lockedDuringInFlightScout =
+            !failStartPi.getActiveTools().includes("edit") &&
+            !failStartPi.getActiveTools().includes("bash");
+          const guardRes = (await failStartPi.fireEvent(
+            "tool_call",
+            { type: "tool_call", toolCallId: "tc-scout", toolName: "bash", input: {} },
+            failCtx.ctx,
+          )) as { block?: boolean } | undefined;
+          blockedToolDuringInFlightScout = guardRes?.block === true;
+          warmCtrl.bindCallbacks(opts.onStateChange);
+          return { controller: warmCtrl.ctrl, draft: makeDraft() };
+        }
+        throw new Error("scout failed to launch");
+      },
+    })(failStartPi.pi);
+    const failCtx = makeFakeCtx({ hasUI: true });
+    await failStartPi.commands.get("troop")!.handler('"Warm Wave 1"', failCtx.ctx);
+    assert.equal(lockedDuringInFlightScout, true);
+    assert.equal(blockedToolDuringInFlightScout, true);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(failStartPi.getActiveTools(), expectedLocked);
+    await assert.rejects(
+      () =>
+        failStartPi.tools
+          .get("troop_steer")!
+          .execute(
+            "fup-fail",
+            { action: "followup", message: "Try wave 2" },
+            undefined,
+            undefined,
+            failCtx.ctx as any,
+          ),
+      /scout failed to launch/,
+    );
+    assert.deepEqual(failStartPi.getActiveTools(), initialTools);
+
+    // 4b. Fresh /troop "<goal>" locks during in-flight startScout and restores tools if startScout rejects
+    const freshRejectPi = makeRichFakePi({ initialActiveTools: initialTools });
+    let lockedDuringFreshReject = false;
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => null,
+      openLatestRun: async () => null,
+      startScout: async () => {
+        lockedDuringFreshReject =
+          !freshRejectPi.getActiveTools().includes("edit") &&
+          !freshRejectPi.getActiveTools().includes("bash");
+        throw new Error("initial scout boom");
+      },
+    })(freshRejectPi.pi);
+    const freshRejectCtx = makeFakeCtx({ hasUI: true });
+    await freshRejectPi.commands
+      .get("troop")!
+      .handler('"Rejecting scout"', freshRejectCtx.ctx);
+    assert.equal(lockedDuringFreshReject, true);
+    assert.deepEqual(freshRejectPi.getActiveTools(), initialTools);
+    assert.equal(
+      await freshRejectPi.fireEvent(
+        "tool_call",
+        { type: "tool_call", toolCallId: "tc-post-reject", toolName: "edit", input: {} },
+        freshRejectCtx.ctx,
+      ),
+      undefined,
+    );
+
+    // 4c. Post-/troop stop inspection (/troop diff, /troop status, troop_inspect) & cold failed-run status NEVER re-lock tools
+    const postStopPi = makeRichFakePi({ initialActiveTools: initialTools });
+    const postStopCtrl = makeLiveController(
+      makeSnapshot({ run: makeRun({ id: "post-stop-1", status: "contract_review" }) }),
+    );
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => null,
+      openLatestRun: async () => postStopCtrl.ctrl,
+      startScout: async (_g, opts) => {
+        postStopCtrl.bindCallbacks(opts.onStateChange);
+        return { controller: postStopCtrl.ctrl, draft: makeDraft() };
+      },
+    })(postStopPi.pi);
+    const postStopCtx = makeFakeCtx({ hasUI: true });
+    await postStopPi.commands.get("troop")!.handler('"Wave then stop"', postStopCtx.ctx);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(postStopPi.getActiveTools(), expectedLocked);
+    await postStopPi.commands.get("troop")!.handler("stop", postStopCtx.ctx);
+    assert.deepEqual(postStopPi.getActiveTools(), initialTools);
+    assert.ok(
+      postStopCtrl.calls.some((c) => c.method === "shutdown"),
+      "terminal /troop stop should call ctrl.shutdown()",
+    );
+
+    // Now inspect via /troop diff, /troop status, and troop_inspect -> MUST stay unlocked!
+    await postStopPi.commands.get("troop")!.handler("diff", postStopCtx.ctx);
+    await postStopPi.commands.get("troop")!.handler("status", postStopCtx.ctx);
+    await postStopPi.tools
+      .get("troop_inspect")!
+      .execute("insp-post", { action: "status" }, undefined, undefined, postStopCtx.ctx as any);
+    assert.deepEqual(postStopPi.getActiveTools(), initialTools);
+    assert.equal(
+      await postStopPi.fireEvent(
+        "tool_call",
+        { type: "tool_call", toolCallId: "tc-post-inspect", toolName: "bash", input: {} },
+        postStopCtx.ctx,
+      ),
+      undefined,
+    );
+    const postStopPrompt = (await postStopPi.fireEvent(
+      "before_agent_start",
+      {
+        type: "before_agent_start",
+        messageType: "user",
+        prompt: "explain diff",
+        systemPrompt: "BASE",
+      },
+      postStopCtx.ctx,
+    )) as { systemPrompt?: string } | undefined;
+    assert.ok(postStopPrompt?.systemPrompt);
+    assert.match(postStopPrompt.systemPrompt, /Troop mode is not locked/i);
+    assert.doesNotMatch(postStopPrompt.systemPrompt, /Direct file edits and shell execution.*are locked/i);
+
+    // Cold session inspecting a historical failed run via /troop status stays unlocked
+    const coldFailPi = makeRichFakePi({ initialActiveTools: initialTools });
+    const coldFailCtrl = makeLiveController(
+      makeSnapshot({ run: makeRun({ id: "cold-fail", status: "failed" }) }),
+    );
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => null,
+      openLatestRun: async () => coldFailCtrl.ctrl,
+    })(coldFailPi.pi);
+    const coldFailCtx = makeFakeCtx({ hasUI: true });
+    await coldFailPi.commands.get("troop")!.handler("status", coldFailCtx.ctx);
+    assert.deepEqual(coldFailPi.getActiveTools(), initialTools);
+    assert.equal(coldFailPi.setActiveToolsCalls.length, 0);
+
+    // 5. If setActiveTools throws, defense-in-depth tool_call guardrail still blocks
+    const throwingPi = makeRichFakePi({
+      initialActiveTools: initialTools,
+      throwOnSetActiveTools: true,
+    });
+    const throwingCtrl = makeLiveController(
+      makeSnapshot({ run: makeRun({ status: "running" }) }),
+    );
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => throwingCtrl.ctrl,
+      openLatestRun: async () => null,
+    })(throwingPi.pi);
+    const throwCtx = makeFakeCtx({ hasUI: true });
+    await throwingPi.fireEvent(
+      "session_start",
+      { type: "session_start", reason: "startup" },
+      throwCtx.ctx,
+    );
+    const blockedRes = (await throwingPi.fireEvent(
+      "tool_call",
+      { type: "tool_call", toolCallId: "tc-throw", toolName: "write", input: {} },
+      throwCtx.ctx,
+    )) as { block?: boolean; reason?: string } | undefined;
+    assert.equal(blockedRes?.block, true);
+
+    // 6. PI_SUBAGENT_CHILD=1 never registers tool_call and never touches getActiveTools/setActiveTools
+    process.env.PI_SUBAGENT_CHILD = "1";
+    const childPi = makeRichFakePi({ initialActiveTools: initialTools });
+    createPiTroopExtension()(childPi.pi);
+    assert.equal(childPi.events.has("tool_call"), false);
+    assert.equal(childPi.getActiveToolsCount(), 0);
+    assert.equal(childPi.setActiveToolsCalls.length, 0);
+    assert.deepEqual(childPi.getActiveTools(), initialTools);
+  });
+
+  it("builds Troop-first orchestrator instructions for applied and unapplied (fallback_branch/skipped/failed) completed runs", () => {
+    const appliedSnap = makeSnapshot({
+      run: makeRun({
+        status: "completed",
+        targetBranch: "main",
+        preApplyHeadSha: "1111111111111111111111111111111111111111",
+        appliedHeadSha: "2222222222222222222222222222222222222222",
+      }),
+    });
+    const appliedPrompt = buildTroopOrchestratorContext(appliedSnap, {
+      runId: appliedSnap.run.id,
+      status: "applied",
+      strategyUsed: "ff",
+      targetBranch: "main",
+      preApplyHeadSha: "1111111111111111111111111111111111111111",
+      appliedHeadSha: "2222222222222222222222222222222222222222",
+    });
+    assert.ok(appliedPrompt);
+    assert.match(appliedPrompt, /Troop-locked mode/i);
+    assert.match(appliedPrompt, /Direct file edits and shell execution.*locked/i);
+    assert.match(appliedPrompt, /troop_steer\(action: "followup"\)/);
+    assert.match(appliedPrompt, /troop_control\(action: "undo"\)/);
+    assert.match(appliedPrompt, /troop_control\(action: "stop"\)/);
+    assert.doesNotMatch(appliedPrompt, /handle small single-file tweaks directly/i);
+
+    const unappliedSnap = makeSnapshot({
+      run: makeRun({ status: "completed" }),
+    });
+    for (const status of ["fallback_branch", "skipped", "failed"] as const) {
+      const prompt = buildTroopOrchestratorContext(unappliedSnap, {
+        runId: unappliedSnap.run.id,
+        status,
+        branchName:
+          status === "fallback_branch"
+            ? "troop/result-20261212-120000-live01"
+            : unappliedSnap.run.integrationBranch,
+        ...(status === "failed" ? { error: "merge conflict" } : {}),
+      });
+      assert.ok(prompt, `expected prompt for ${status}`);
+      assert.match(prompt, /troop_control\(action: "apply"\)/);
+      assert.match(prompt, /NEVER run raw `git merge`/);
+      assert.match(prompt, /troop_steer\(action: "followup"\)/);
+      assert.match(prompt, /stack directly on top/i);
+    }
+  });
+
+  it("passes bounded warm followupContext and stacks baseRef on unapplied completed runs (and omits baseRef when applied or undone)", async () => {
+    const longContracts = `# Contracts v1\n${"x".repeat(6000)}`;
+    const capturedOpts: Array<{
+      goal: string;
+      baseRef?: string;
+      followupContext?: TroopFollowupContextLike;
+    }> = [];
+
+    // 1. Unapplied fallback_branch -> passes baseRef + followupContext.stackedOnUnappliedBranch, does NOT delete branch before startScout
+    const rich1 = makeRichFakePi();
+    const wave1Calls: string[] = [];
+    const wave1 = makeLiveController(
+      makeSnapshot({
+        run: makeRun({ id: "run-w1", status: "contract_review" }),
+        contractsMarkdown: longContracts,
+      }),
+      {
+        applyImpl: async () => ({
+          ok: true,
+          mode: "auto",
+          strategyUsed: "branch",
+          branchName: "troop/result-run-w1",
+          fallbackReason: "tracked edits in working tree",
+          appliedHeadSha: "9999999999999999999999999999999999999999",
+        }),
+      },
+    );
+    const wave2 = makeLiveController(
+      makeSnapshot({ run: makeRun({ id: "run-w2", status: "contract_review" }) }),
+    );
+
+    let scoutIdx = 0;
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => null,
+      openLatestRun: async () => null,
+      startScout: async (goal, opts) => {
+        scoutIdx++;
+        if (scoutIdx === 1) {
+          wave1.bindCallbacks(opts.onStateChange);
+          return {
+            controller: wave1.ctrl,
+            draft: { ...makeDraft(), contractsMarkdown: longContracts },
+          };
+        }
+        wave1Calls.push(
+          ...wave1.calls.map((c) => c.method),
+        );
+        capturedOpts.push({
+          goal,
+          baseRef: opts.baseRef,
+          followupContext: opts.followupContext,
+        });
+        wave2.bindCallbacks(opts.onStateChange);
+        return { controller: wave2.ctrl, draft: makeDraft() };
+      },
+    })(rich1.pi);
+
+    const ui1 = makeFakeCtx({ hasUI: true });
+    await rich1.commands.get("troop")!.handler('"Build Wave 1"', ui1.ctx);
+    await new Promise((r) => setTimeout(r, 20));
+
+    // tool_call guardrail while on fallback_branch explicitly mentions troop_control(action: "apply")
+    const blockedBash = (await rich1.fireEvent(
+      "tool_call",
+      { type: "tool_call", toolCallId: "tc-git", toolName: "bash", input: { command: "git merge troop/result-run-w1" } },
+      ui1.ctx,
+    )) as { block?: boolean; reason?: string } | undefined;
+    assert.equal(blockedBash?.block, true);
+    assert.match(blockedBash?.reason ?? "", /troop_control\(action: "apply"\)/);
+
+    const fupRes = await rich1.tools
+      .get("troop_steer")!
+      .execute(
+        "fup-stack",
+        { action: "followup", message: "Add dark mode toggle" },
+        undefined,
+        undefined,
+        ui1.ctx as any,
+      );
+
+    assert.equal(capturedOpts.length, 1);
+    assert.equal(capturedOpts[0].baseRef, "troop/result-run-w1");
+    assert.ok(capturedOpts[0].followupContext);
+    assert.equal(capturedOpts[0].followupContext.previousRunId, "run-w1");
+    assert.equal(
+      capturedOpts[0].followupContext.stackedOnUnappliedBranch,
+      "troop/result-run-w1",
+    );
+    assert.ok(capturedOpts[0].followupContext.previousContractsExcerpt);
+    assert.ok(
+      capturedOpts[0].followupContext.previousContractsExcerpt.length <= 4000,
+    );
+    assert.match(
+      capturedOpts[0].followupContext.previousContractsExcerpt,
+      /\.\.\. \[truncated\]$/,
+    );
+    assert.match(
+      capturedOpts[0].followupContext.previousDiffStat ?? "",
+      /src\/worker\.ts/,
+    );
+    assert.equal(
+      capturedOpts[0].followupContext.previousBlackboardHighlights?.length,
+      1,
+    );
+    assert.equal(
+      capturedOpts[0].followupContext.previousTaskSummaries?.length,
+      3,
+    );
+    assert.equal(
+      wave1Calls.includes("clean"),
+      false,
+      "must not clean/delete fallback branch before Wave 2 resolves baseRef",
+    );
+    assert.match(
+      (fupRes.content[0] as any).text,
+      /Stacked on top of unapplied branch `troop\/result-run-w1`/,
+    );
+
+    // 2. Already applied run -> passes followupContext WITHOUT baseRef or stackedOnUnappliedBranch
+    const rich2 = makeRichFakePi();
+    const appliedWave1 = makeLiveController(
+      makeSnapshot({ run: makeRun({ id: "run-app1", status: "contract_review" }) }),
+    );
+    const appliedWave2 = makeLiveController(
+      makeSnapshot({ run: makeRun({ id: "run-app2", status: "contract_review" }) }),
+    );
+    let capturedApplied: {
+      baseRef?: string;
+      followupContext?: TroopFollowupContextLike;
+    } | null = null;
+    let idx2 = 0;
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => null,
+      openLatestRun: async () => null,
+      startScout: async (_goal, opts) => {
+        idx2++;
+        if (idx2 === 1) {
+          appliedWave1.bindCallbacks(opts.onStateChange);
+          return { controller: appliedWave1.ctrl, draft: makeDraft() };
+        }
+        capturedApplied = {
+          baseRef: opts.baseRef,
+          followupContext: opts.followupContext,
+        };
+        appliedWave2.bindCallbacks(opts.onStateChange);
+        return { controller: appliedWave2.ctrl, draft: makeDraft() };
+      },
+    })(rich2.pi);
+
+    const ui2 = makeFakeCtx({ hasUI: true });
+    await rich2.commands.get("troop")!.handler('"Build Applied Wave"', ui2.ctx);
+    await new Promise((r) => setTimeout(r, 20));
+    const fupApplied = await rich2.tools
+      .get("troop_steer")!
+      .execute(
+        "fup-applied",
+        { action: "followup", message: "Follow up on applied wave" },
+        undefined,
+        undefined,
+        ui2.ctx as any,
+      );
+    assert.ok(capturedApplied);
+    assert.equal((capturedApplied as any).baseRef, undefined);
+    assert.equal(
+      (capturedApplied as any).followupContext?.previousRunId,
+      "run-app1",
+    );
+    assert.equal(
+      (capturedApplied as any).followupContext?.stackedOnUnappliedBranch,
+      undefined,
+    );
+    assert.doesNotMatch(
+      (fupApplied.content[0] as any).text,
+      /Stacked on top of unapplied branch/,
+    );
+
+    // 3. Undone run -> does NOT pass baseRef
+    const rich3 = makeRichFakePi();
+    const undoneWave1 = makeLiveController(
+      makeSnapshot({ run: makeRun({ id: "run-undo1", status: "contract_review" }) }),
+    );
+    const undoneWave2 = makeLiveController(
+      makeSnapshot({ run: makeRun({ id: "run-undo2", status: "contract_review" }) }),
+    );
+    let capturedUndone: {
+      baseRef?: string;
+      followupContext?: TroopFollowupContextLike;
+    } | null = null;
+    let idx3 = 0;
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => null,
+      openLatestRun: async () => null,
+      startScout: async (_goal, opts) => {
+        idx3++;
+        if (idx3 === 1) {
+          undoneWave1.bindCallbacks(opts.onStateChange);
+          return { controller: undoneWave1.ctrl, draft: makeDraft() };
+        }
+        capturedUndone = {
+          baseRef: opts.baseRef,
+          followupContext: opts.followupContext,
+        };
+        undoneWave2.bindCallbacks(opts.onStateChange);
+        return { controller: undoneWave2.ctrl, draft: makeDraft() };
+      },
+    })(rich3.pi);
+
+    const ui3 = makeFakeCtx({ hasUI: true });
+    await rich3.commands.get("troop")!.handler('"Build Then Undo"', ui3.ctx);
+    await new Promise((r) => setTimeout(r, 20));
+    await rich3.commands.get("troop")!.handler("undo", ui3.ctx);
+    await rich3.tools
+      .get("troop_steer")!
+      .execute(
+        "fup-undone",
+        { action: "followup", message: "Retry differently" },
+        undefined,
+        undefined,
+        ui3.ctx as any,
+      );
+    assert.ok(capturedUndone);
+    assert.equal((capturedUndone as any).baseRef, undefined);
+    assert.equal(
+      (capturedUndone as any).followupContext?.stackedOnUnappliedBranch,
+      undefined,
+    );
+
+    // 4. Persisted undone run after /reload (!appliedHeadSha && preApplyHeadSha) hydrates as undone:
+    //    prompt does NOT tell LLM to apply/stack, and followup does NOT pass baseRef.
+    const reloadedUndoneSnap = makeSnapshot({
+      run: makeRun({
+        id: "run-reloaded-undone",
+        status: "completed",
+        targetBranch: "main",
+        preApplyHeadSha: "1111111111111111111111111111111111111111",
+        appliedHeadSha: undefined,
+      }),
+    });
+    const reloadedUndonePrompt = buildTroopOrchestratorContext(
+      reloadedUndoneSnap,
+      null,
+    );
+    assert.ok(reloadedUndonePrompt);
+    assert.match(reloadedUndonePrompt, /Landing: undone on main/);
+    assert.doesNotMatch(reloadedUndonePrompt, /Completed run is NOT yet applied/);
+
+    const richReloadUndone = makeRichFakePi();
+    const reloadUndoneCtrl = makeLiveController(reloadedUndoneSnap);
+    const reloadUndoneW2 = makeLiveController(
+      makeSnapshot({ run: makeRun({ id: "run-reloaded-undone-w2", status: "contract_review" }) }),
+    );
+    let capturedReloadUndoneBaseRef: string | undefined = "sentinel";
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => null,
+      openLatestRun: async () => reloadUndoneCtrl.ctrl,
+      startScout: async (_goal, opts) => {
+        capturedReloadUndoneBaseRef = opts.baseRef;
+        reloadUndoneW2.bindCallbacks(opts.onStateChange);
+        return { controller: reloadUndoneW2.ctrl, draft: makeDraft() };
+      },
+    })(richReloadUndone.pi);
+    const uiReloadUndone = makeFakeCtx({ hasUI: true });
+    await richReloadUndone.commands.get("troop")!.handler("status", uiReloadUndone.ctx);
+    await richReloadUndone.tools
+      .get("troop_steer")!
+      .execute(
+        "fup-reload-undone",
+        { action: "followup", message: "Fresh follow-up after reload" },
+        undefined,
+        undefined,
+        uiReloadUndone.ctx as any,
+      );
+    assert.equal(capturedReloadUndoneBaseRef, undefined);
+
+    // 5. Genuinely unapplied completed run after /reload (!appliedHeadSha && !preApplyHeadSha, landing=null):
+    //    prompt and startFollowupRun BOTH consistently treat run.integrationBranch as unapplied & stackable!
+    const reloadedUnappliedSnap = makeSnapshot({
+      run: makeRun({
+        id: "run-reloaded-unapplied",
+        status: "completed",
+        integrationBranch: "troop/run-reloaded-unapplied/integration",
+        preApplyHeadSha: undefined,
+        appliedHeadSha: undefined,
+      }),
+    });
+    const reloadedUnappliedPrompt = buildTroopOrchestratorContext(
+      reloadedUnappliedSnap,
+      null,
+    );
+    assert.ok(reloadedUnappliedPrompt);
+    assert.match(
+      reloadedUnappliedPrompt,
+      /troop\/run-reloaded-unapplied\/integration/,
+    );
+    const richReloadUnapplied = makeRichFakePi();
+    const reloadUnappliedCtrl = makeLiveController(reloadedUnappliedSnap);
+    const reloadUnappliedW2 = makeLiveController(
+      makeSnapshot({ run: makeRun({ id: "run-reloaded-unapplied-w2", status: "contract_review" }) }),
+    );
+    let capturedReloadUnappliedBaseRef: string | undefined;
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => null,
+      openLatestRun: async () => reloadUnappliedCtrl.ctrl,
+      startScout: async (_goal, opts) => {
+        capturedReloadUnappliedBaseRef = opts.baseRef;
+        reloadUnappliedW2.bindCallbacks(opts.onStateChange);
+        return { controller: reloadUnappliedW2.ctrl, draft: makeDraft() };
+      },
+    })(richReloadUnapplied.pi);
+    const uiReloadUnapplied = makeFakeCtx({ hasUI: true });
+    await richReloadUnapplied.commands
+      .get("troop")!
+      .handler("status", uiReloadUnapplied.ctx);
+    await richReloadUnapplied.tools
+      .get("troop_steer")!
+      .execute(
+        "fup-reload-unapplied",
+        { action: "followup", message: "Stack after reload" },
+        undefined,
+        undefined,
+        uiReloadUnapplied.ctx as any,
+      );
+    assert.equal(
+      capturedReloadUnappliedBaseRef,
+      "troop/run-reloaded-unapplied/integration",
+    );
+
+    // 6. Direct unit check on buildFollowupContext bounds and latest-N highlight slicing
+    const manyHighlights = Array.from({ length: 15 }, (_, i) => ({
+      authorTaskId: `t${i}`,
+      category: "decision",
+      title: `Decision ${i}`,
+      body: `Detail ${i}`,
+    }));
+    const ctxBounded = buildFollowupContext(
+      makeSnapshot({ contractsMarkdown: longContracts }),
+      {
+        runId: "r-many",
+        goal: "Many highlights",
+        status: "completed",
+        blackboardHighlights: manyHighlights,
+      },
+      "troop/result-x",
+    );
+    assert.equal(ctxBounded.stackedOnUnappliedBranch, "troop/result-x");
+    assert.ok((ctxBounded.previousContractsExcerpt?.length ?? 0) <= 4000);
+    assert.equal(ctxBounded.previousBlackboardHighlights?.length, 10);
+    assert.equal(
+      ctxBounded.previousBlackboardHighlights?.[0]?.title,
+      "Decision 5",
+    );
+    assert.equal(
+      ctxBounded.previousBlackboardHighlights?.[9]?.title,
+      "Decision 14",
+    );
+  });
+
+  it("integrates end-to-end with real TroopController: fallback_branch Wave 1 -> stacked Wave 2 with followupContext -> apply with unrelated untracked file -> undo -> stop restores tools", async () => {
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "pi-troop-e2e-stack-"));
+    try {
+      const gitEnv = {
+        ...buildCleanGitEnv(),
+        GIT_AUTHOR_NAME: "Test",
+        GIT_AUTHOR_EMAIL: "test@example.com",
+        GIT_COMMITTER_NAME: "Test",
+        GIT_COMMITTER_EMAIL: "test@example.com",
+      };
+      const git = (...args: string[]) =>
+        execFileSync("git", args, {
+          cwd: tmpRepo,
+          env: gitEnv,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        }).trim();
+
+      git("init", "-b", "main");
+      fs.writeFileSync(path.join(tmpRepo, "README.md"), "# Demo\n", "utf8");
+      git("add", ".");
+      git("commit", "-m", "initial commit");
+      const initialHead = git("rev-parse", "HEAD");
+
+      // Tracked dirty edit forces Wave 1 auto-apply onto a non-destructive fallback branch
+      fs.writeFileSync(path.join(tmpRepo, "README.md"), "# Demo (dirty)\n", "utf8");
+
+      const fakeRunner = new FakeRunnerAdapter();
+      const wave1Draft: ScoutDraft = {
+        swarmRecommendation: { recommended: true, rationale: "Wave 1" },
+        contractsMarkdown: "# Wave 1 Contract\nExport wave1(): string",
+        tasks: [
+          {
+            id: "t1",
+            title: "Add wave1 helper",
+            description: "Create src/wave1.ts",
+            dependsOn: [],
+            ownedPaths: ["src/wave1.ts"],
+            acceptanceCriteria: ["Exports wave1"],
+            skipPerMergeVerify: true,
+            skipVerifier: true,
+          },
+        ],
+        suggestedPerMergeVerifyCommands: [],
+        suggestedFinalVerifyCommands: [],
+        assumptions: [],
+        risks: [],
+      };
+      const wave2Draft: ScoutDraft = {
+        swarmRecommendation: { recommended: true, rationale: "Wave 2 follow-up" },
+        contractsMarkdown: "# Wave 2 Contract\nExport wave2(): string using wave1",
+        tasks: [
+          {
+            id: "t1",
+            title: "Add wave2 helper",
+            description: "Create src/wave2.ts using src/wave1.ts",
+            dependsOn: [],
+            ownedPaths: ["src/wave2.ts"],
+            acceptanceCriteria: ["Exports wave2"],
+            skipPerMergeVerify: true,
+            skipVerifier: true,
+          },
+        ],
+        suggestedPerMergeVerifyCommands: [],
+        suggestedFinalVerifyCommands: [],
+        assumptions: [],
+        risks: [],
+      };
+
+      let wave2ScoutPrompt = "";
+      let wave2WorkerSawWave1 = false;
+
+      // Wave 1 scout & worker
+      fakeRunner.enqueueScript(
+        { kind: "complete", structuredOutput: wave1Draft },
+        "troop-scout",
+      );
+      fakeRunner.enqueueScript(
+        {
+          kind: "custom",
+          run: async (req, handle) => {
+            handle.emitStarted();
+            fs.mkdirSync(path.join(req.cwd, "src"), { recursive: true });
+            fs.writeFileSync(
+              path.join(req.cwd, "src/wave1.ts"),
+              'export const wave1 = () => "w1";\n',
+              "utf8",
+            );
+            handle.complete({ output: "Implemented src/wave1.ts" });
+          },
+        },
+        "troop-worker",
+      );
+
+      // Wave 2 scout & worker
+      fakeRunner.enqueueScript(
+        {
+          kind: "custom",
+          run: async (req, handle) => {
+            handle.emitStarted();
+            wave2ScoutPrompt = req.task;
+            handle.complete({
+              output: "Scouted wave 2",
+              structuredOutput: wave2Draft,
+            });
+          },
+        },
+        "troop-scout",
+      );
+      fakeRunner.enqueueScript(
+        {
+          kind: "custom",
+          run: async (req, handle) => {
+            handle.emitStarted();
+            wave2WorkerSawWave1 = fs.existsSync(
+              path.join(req.cwd, "src/wave1.ts"),
+            );
+            fs.mkdirSync(path.join(req.cwd, "src"), { recursive: true });
+            fs.writeFileSync(
+              path.join(req.cwd, "src/wave2.ts"),
+              'import { wave1 } from "./wave1.ts";\nexport const wave2 = () => `${wave1()}+w2`;\n',
+              "utf8",
+            );
+            handle.complete({ output: "Implemented src/wave2.ts" });
+          },
+        },
+        "troop-worker",
+      );
+
+      const initialTools = [
+        "read",
+        "bash",
+        "edit",
+        "write",
+        "grep",
+        "troop_inspect",
+        "troop_steer",
+        "troop_control",
+      ];
+      const rich = makeRichFakePi({ initialActiveTools: initialTools });
+      const controllers: TroopController[] = [];
+
+      createPiTroopExtension({
+        resolveRepoRoot: () => tmpRepo,
+        registerRoles: () => ({ ok: true, dispose() {} }),
+        createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+        createRunner: () => fakeRunner,
+        startScout: async (goal, opts) => {
+          const res = await TroopController.startScout(goal, {
+            ...opts,
+            config: {
+              ...(opts.config ?? {}),
+              workerExecutionMode: "delegation",
+              requireFreshVerifier: false,
+            },
+          });
+          controllers.push(res.controller);
+          return {
+            controller: res.controller as unknown as TroopControllerLike,
+            draft: res.draft,
+          };
+        },
+        openActive: async () => null,
+        openLatestRun: async () => null,
+      })(rich.pi);
+
+      const ui = makeFakeCtx({ hasUI: true, cwd: tmpRepo });
+      await rich.commands.get("troop")!.handler('"Build Wave 1"', ui.ctx);
+      assert.equal(controllers.length, 1);
+      await controllers[0].waitUntilSettled();
+      const deadline1 = Date.now() + 3000;
+      while (Date.now() < deadline1 && rich.sentMessages.length < 1) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      // Wave 1 landed on fallback branch because README.md had tracked dirty edits; tools remain locked
+      assert.equal(fs.existsSync(path.join(tmpRepo, "src/wave1.ts")), false);
+      assert.match(rich.sentMessages[0].message.content, /SAVED ON REVIEW BRANCH/);
+      assert.equal(rich.getActiveTools().includes("edit"), false);
+      assert.equal(rich.getActiveTools().includes("bash"), false);
+
+      // Revert tracked dirty edit and create an unrelated untracked file
+      git("checkout", "--", "README.md");
+      const untrackedPath = path.join(tmpRepo, "local.properties");
+      fs.writeFileSync(untrackedPath, "sdk.dir=/tmp/sdk\n", "utf8");
+
+      // Launch Wave 2 via troop_steer(followup) -> stacks on Wave 1's fallback branch
+      const fupRes = await rich.tools
+        .get("troop_steer")!
+        .execute(
+          "e2e-fup",
+          { action: "followup", message: "Build Wave 2 on top of Wave 1" },
+          undefined,
+          undefined,
+          ui.ctx as any,
+        );
+      assert.match(
+        (fupRes.content[0] as any).text,
+        /Stacked on top of unapplied branch `troop\/result-/,
+      );
+      assert.equal(controllers.length, 2);
+      await controllers[1].waitUntilSettled();
+      const deadline2 = Date.now() + 3000;
+      while (Date.now() < deadline2 && rich.sentMessages.length < 2) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      // Verify Wave 2 scout received prior wave context and Wave 2 worker saw Wave 1's file!
+      assert.match(wave2ScoutPrompt, /\[PRIOR WAVE CONTEXT\]/);
+      assert.match(wave2ScoutPrompt, /Wave 1 Contract/);
+      assert.equal(wave2WorkerSawWave1, true);
+
+      // Both Wave 1 + Wave 2 auto-applied cleanly onto main despite unrelated untracked file!
+      assert.equal(fs.existsSync(path.join(tmpRepo, "src/wave1.ts")), true);
+      assert.equal(fs.existsSync(path.join(tmpRepo, "src/wave2.ts")), true);
+      assert.equal(fs.readFileSync(untrackedPath, "utf8"), "sdk.dir=/tmp/sdk\n");
+
+      // /troop undo reverts cleanly back to initialHead while preserving unrelated untracked file!
+      await rich.commands.get("troop")!.handler("undo", ui.ctx);
+      assert.equal(git("rev-parse", "HEAD"), initialHead);
+      assert.equal(fs.existsSync(path.join(tmpRepo, "src/wave1.ts")), false);
+      assert.equal(fs.existsSync(path.join(tmpRepo, "src/wave2.ts")), false);
+      assert.equal(fs.readFileSync(untrackedPath, "utf8"), "sdk.dir=/tmp/sdk\n");
+
+      // /troop stop exits Troop mode and restores exact original tools
+      await rich.commands.get("troop")!.handler("stop", ui.ctx);
+      assert.deepEqual(rich.getActiveTools(), initialTools);
+
+      for (const c of controllers) {
+        await c.shutdown();
+      }
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
   });
 });

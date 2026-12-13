@@ -27,6 +27,7 @@ import type {
   ScoutDraft,
   SwarmRun,
   TaskNode,
+  TroopFollowupContext,
 } from "../types.ts";
 import { taskBranch } from "../worktree.ts";
 import { mergeConfigOverrides } from "../user-config.ts";
@@ -181,6 +182,7 @@ export async function runScoutSession(
     existingTasks?: readonly TaskNode[];
     sessionContext?: string;
     label?: string;
+    followupContext?: TroopFollowupContext;
   },
 ): Promise<ScoutDraft> {
   const run = host.requireRun();
@@ -204,6 +206,7 @@ export async function runScoutSession(
     protectedPaths: run.config.protectedPaths,
     sessionContext: args.sessionContext,
     repoMemoryMarkdown,
+    followupContext: args.followupContext,
   });
 
   const scoutLabel =
@@ -265,6 +268,7 @@ export async function rescoutContract(
         priorDraft,
         sessionContext: host.getSessionContext(),
         label: "scout (revise)",
+        followupContext: host.getFollowupContext(),
       });
       persistDraft(host, draft);
       host.store.writeContracts(draft.contractsMarkdown);

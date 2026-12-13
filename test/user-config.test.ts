@@ -273,11 +273,20 @@ describe("loadEffectiveConfig precedence, deep-merge, additive protectedPaths, a
     assert.equal(effective.sources.protectedPaths, "project");
 
     // Even an empty project protectedPaths array keeps all DEFAULT_PROTECTED_PATHS
+    // while leaving .github/** and .gitignore editable unless opted in.
     saveProjectConfig(repoRoot, { protectedPaths: [] });
     const effectiveEmpty = loadEffectiveConfig(repoRoot, opts);
     for (const defPath of DEFAULT_PROTECTED_PATHS) {
       assert.ok(effectiveEmpty.config.protectedPaths.includes(defPath));
     }
+    assert.equal(
+      effectiveEmpty.config.protectedPaths.includes(".github/**"),
+      false,
+    );
+    assert.equal(
+      effectiveEmpty.config.protectedPaths.includes(".gitignore"),
+      false,
+    );
   });
 
   it("enforces two-tier trust for project shell commands and invalidates trust when commands change", () => {

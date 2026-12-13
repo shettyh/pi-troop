@@ -27,15 +27,16 @@ Inside a Pi session in your Git repository, start a swarm with `/troop`:
 /troop "Migrate storage layer to async API"
 ```
 
-From there, the workflow stays completely natural inside your normal Pi chat — no modal lock-in and no subcommand memorization:
+From there, the workflow stays inside a **Troop-locked orchestrator session** until you exit with `/troop stop`:
 
 1. **Watch durable milestones in scrollback** — Compact milestone cards appear directly in Pi's chat scrollback as scouting finishes, tasks integrate, verification runs, and changes land (zero LLM token bloat).
-2. **Steer and inspect by typing naturally** — Pi's own main agent stays alive as the live orchestrator while the swarm runs. Just type normally in Pi:
-   - *"How is task 2 doing?"*
-   - *"Tell the auth worker to keep the cookie fallback"*
-   - *"Raise budget to $15 and continue"* or *"Skip the docs task"*
-3. **Automatic smart landing & completion summary** — When the swarm finishes (including after `--plan` reviews or pause/resume cycles), verified commits automatically land on your branch (`ff` → clean `merge` → non-destructive `troop/result-<runId>` review branch if your tree is dirty or conflicts). Pi wakes up automatically with a concise summary of what changed, what passed, and how it landed.
-4. **Instant zero-LLM safety controls** — Undo a landed run cleanly in one step with `/troop undo`, abort immediately with `/troop stop` (add `--force` to also clean up worktrees and branches), or open the contextual action hub with bare `/troop`.
+2. **Troop-first conversational orchestration** — While a Troop session is active or warm (including after a run completes), direct file editing and shell tools (`edit`, `write`, `bash`, `powershell`) are locked on Pi's main agent while read-only tools and Troop tools (`troop_inspect`, `troop_steer`, `troop_control`) stay available. Just type naturally in Pi:
+   - *"How is task 2 doing?"* or *"Explain the diff"* → answered directly with `troop_inspect` and read-only tools
+   - *"Tell the auth worker to keep the cookie fallback"* → `troop_steer`
+   - *"Raise budget to $15 and continue"*, *"Skip the docs task"*, or *"Apply the review branch"* → `troop_control`
+   - Any follow-up tweak or new work → routed through `troop_steer(action: "followup")` with warm contracts/diff/blackboard context (and stacked directly on an unapplied review branch when needed)
+3. **Automatic smart landing & completion summary** — When the swarm finishes (including after `--plan` reviews or pause/resume cycles), verified commits automatically land on your branch (`ff` → clean `merge` → non-destructive `troop/result-<runId>` review branch if tracked changes or a collision block landing; unrelated untracked files do not block landing). Pi wakes up automatically with a concise summary of what changed, what passed, and how it landed.
+4. **Instant zero-LLM safety controls** — Undo a landed run cleanly in one step with `/troop undo`, exit Troop mode and restore direct editing/shell tools with `/troop stop` (add `--force` to also clean up worktrees and branches), or open the contextual action hub with bare `/troop`.
 
 Want to review the plan first or customize defaults?
 
@@ -65,7 +66,7 @@ For architecture and UX design details, see [RFC-0001](https://github.com/shetty
 | `/troop status [taskRef] [--logs [limit]]` | Run progress, task states with inline failure reasons, and budget; drill into one task (exact ID, prefix, or title keyword) or recent audit logs |
 | `/troop diff [taskRef]` | Inspect the integration branch diff or a single task's diff (accepts exact ID, prefix, or title keyword) |
 | `/troop undo` | Safe 1-step rollback of the last auto-applied run (refuses safely if tree is dirty or `HEAD` moved) |
-| `/troop stop [--force]` | Zero-LLM kill switch to abort the active run immediately (`--force` also cleans worktrees & branches; alias: `exit`) |
+| `/troop stop [--force]` | Zero-LLM kill switch to abort any active run, exit Troop-locked mode, and restore direct editing/shell tools (`--force` also cleans worktrees & branches; alias: `exit`) |
 | `/troop configure [show\|set\|unset\|reset] [--project]` | 6-choice defaults wizard, plus scriptable sub-actions |
 | `/troop help [--all]` | Show primary commands (`--all` also lists headless/scripting aliases) |
 

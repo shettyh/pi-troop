@@ -186,7 +186,7 @@ ownedPaths grammar & decomposition rules:
   3. Single-directory wildcard with at most one "*": "src/auth/*.ts" or "*.ts"
 - Disallowed: leading/trailing "/", "..", ".", "\\", "!", "{...}", "?", "[...]", multiple "*" in a segment, non-terminal "**".
 - Prefer "src/*.ts" or explicit file lists over bare "src/*" (which collides with subdirectories like "src/auth/**").
-- Never overlap protectedPaths (e.g. ".pi/**", ".git/**", ".github/**", ".githooks/**", ".husky/**", ".gitignore", ".gitmodules", ".gitattributes").
+- Never overlap protectedPaths (e.g. ".pi/**", ".git/**", ".githooks/**", ".husky/**").
 - Isolate high-contention wiring files (barrel index.ts, central registries, package.json) into downstream tasks that dependsOn the parallel module tasks.
 - Task IDs: use short, human-readable semantic slugs (1–2 lowercase words, max ~16 chars, e.g., "types", "auth", "storage", "cli", "tests") matching /^[a-z0-9][a-z0-9_-]*$/; avoid generic numbered IDs like "t0", "t1", "t2". Dependencies must exist and be acyclic, and every task must have concrete, observable acceptanceCriteria.
 - Task complexity & risk classification (optional but strongly recommended on every task):

@@ -30,7 +30,14 @@ import {
   resolveRunEffectiveOverrides,
   resolveRunEffectiveOverridesWithTrust,
 } from "../src/extension/configure-ui.ts";
-import { registerTroopOrchestratorHooksAndTools } from "../src/extension/orchestrator-tools.ts";
+import {
+  buildFollowupContext,
+  computeLockedActiveTools,
+  isTroopActiveStatus,
+  isTroopLockableStatus,
+  registerTroopOrchestratorHooksAndTools,
+  resolveUnappliedCompletedBranch,
+} from "../src/extension/orchestrator-tools.ts";
 import {
   runContractAmendmentGate,
   runContractReviewGate,
@@ -54,6 +61,7 @@ import {
   type ApplyIntegrationResultLike,
   type ExtensionFlowHooks,
   type PiTroopExtensionDeps,
+  type TroopCompletionSummaryLike,
   type TroopControllerLike,
 } from "../src/extension/types.ts";
 import { buildCleanGitEnv } from "../src/io.ts";
@@ -249,6 +257,61 @@ export function createPiTroopExtension(
     } | null = null;
     const runAutoApplyOverrides = new Map<string, boolean>();
     const runDeclinedProjectCommands = new Set<string>();
+    let toolLockEngaged = false;
+    let savedOriginalTools: string[] | null = null;
+
+    function engageToolLock(): void {
+      const wasEngaged = toolLockEngaged;
+      toolLockEngaged = true;
+      if (savedOriginalTools !== null) {
+        return;
+      }
+      if (
+        typeof pi.getActiveTools !== "function" ||
+        typeof pi.setActiveTools !== "function"
+      ) {
+        return;
+      }
+      try {
+        const current = pi.getActiveTools();
+        if (!Array.isArray(current)) return;
+        const snapshot = [...current];
+        const locked = computeLockedActiveTools(snapshot);
+        pi.setActiveTools(locked);
+        savedOriginalTools = snapshot;
+      } catch {
+        // Keep toolLockEngaged = true so the tool_call guardrail remains active.
+        if (!wasEngaged) {
+          savedOriginalTools = null;
+        }
+      }
+    }
+
+    function releaseToolLock(): void {
+      const toRestore = savedOriginalTools;
+      toolLockEngaged = false;
+      savedOriginalTools = null;
+      if (toRestore !== null && typeof pi.setActiveTools === "function") {
+        try {
+          pi.setActiveTools([...toRestore]);
+        } catch {
+          // Ignore restore errors during shutdown or mock runtimes.
+        }
+      }
+    }
+
+    function syncToolLockForSnapshot(
+      snapshot: TroopStatusSnapshotLike | null,
+    ): void {
+      if (!snapshot || snapshot.run.status === "aborted") {
+        releaseToolLock();
+      } else if (
+        isTroopActiveStatus(snapshot.run.status) ||
+        (toolLockEngaged && isTroopLockableStatus(snapshot.run.status))
+      ) {
+        engageToolLock();
+      }
+    }
 
     function getRunIdSafe(
       ctrl: TroopControllerLike | null,
@@ -284,6 +347,7 @@ export function createPiTroopExtension(
         }
       }
       lifecycle.clearWarmState();
+      releaseToolLock();
       refreshWidget(ctx, null);
     }
 
@@ -352,6 +416,7 @@ export function createPiTroopExtension(
         } else {
           lifecycle.syncBaseline(snapshot, { markTerminalHandled: false });
         }
+        syncToolLockForSnapshot(snapshot);
         refreshWidget(ctx, snapshot);
       },
       clearController: (ctx, opts) => {
@@ -431,6 +496,15 @@ export function createPiTroopExtension(
     > {
       return {
         onStateChange: (snapshot) => {
+          if (snapshot.run.status === "aborted") {
+            releaseToolLock();
+          } else if (
+            controller &&
+            (isTroopActiveStatus(snapshot.run.status) ||
+              (toolLockEngaged && isTroopLockableStatus(snapshot.run.status)))
+          ) {
+            engageToolLock();
+          }
           lifecycle.handleStateChange(controller, snapshot, activeCtx);
         },
         onAlert: (message, level) => {
@@ -497,6 +571,7 @@ export function createPiTroopExtension(
       runAutoApplyOverrides.clear();
       runDeclinedProjectCommands.clear();
       lifecycle.reset();
+      releaseToolLock();
       activeCtx = null;
     }
 
@@ -523,6 +598,7 @@ export function createPiTroopExtension(
         ...makeControllerCallbacks(),
       };
       let opened = await deps.openActive(openOpts);
+      const openedActive = Boolean(opened);
       if (!opened && opts?.allowTerminal) {
         opened = await deps.openLatestRun(openOpts);
       }
@@ -541,6 +617,9 @@ export function createPiTroopExtension(
       controller = opened;
       const snap = controller.getSnapshot();
       lifecycle.syncBaseline(snap);
+      if (openedActive && isTroopLockableStatus(snap.run.status)) {
+        engageToolLock();
+      }
       if (snap.run.status !== "aborted" && snap.run.status !== "failed") {
         refreshWidget(ctx, snap);
       }
@@ -610,6 +689,9 @@ export function createPiTroopExtension(
           controller = opened;
           const snap = opened.getSnapshot();
           lifecycle.syncBaseline(snap);
+          if (isTroopLockableStatus(snap.run.status)) {
+            engageToolLock();
+          }
           refreshWidget(ctx, snap);
           if (
             snap.run.status === "paused" &&
@@ -826,7 +908,12 @@ export function createPiTroopExtension(
     async function startFollowupRun(
       ctx: ExtensionContext,
       message: string,
-    ): Promise<{ runId: string; status: string; taskCount: number }> {
+    ): Promise<{
+      runId: string;
+      status: string;
+      taskCount: number;
+      stackedOnBranch?: string;
+    }> {
       activeCtx = ctx;
       ensureSessionServices(ctx);
       const repoRoot = deps.resolveRepoRoot(ctx.cwd);
@@ -842,25 +929,51 @@ export function createPiTroopExtension(
         );
       }
 
+      const prevCtrl = controller;
       const prevWarm = lifecycle.getWarmSnapshot();
-      if (controller) {
-        const prevStatus = controller.getSnapshot().run.status;
+      const prevSnap = prevCtrl ? prevCtrl.getSnapshot() : prevWarm;
+      const prevLanding = lifecycle.getLandingState();
+
+      if (prevCtrl) {
+        const prevStatus = prevCtrl.getSnapshot().run.status;
         if (
           prevStatus !== "completed" &&
           prevStatus !== "failed" &&
           prevStatus !== "aborted"
         ) {
           throw new Error(
-            `Cannot start a follow-up swarm while run ${controller.getSnapshot().run.id} is "${prevStatus}". Steer the active run or stop it first.`,
+            `Cannot start a follow-up swarm while run ${prevCtrl.getSnapshot().run.id} is "${prevStatus}". Steer the active run or stop it first.`,
           );
         }
-        await shutdownAndClearController(ctx, controller);
-      } else if (lifecycle.getWarmSnapshot() || lifecycle.getLandingState()) {
-        lifecycle.clearWarmState();
-        refreshWidget(ctx, null);
       }
 
-      // Enforce two-tier untrusted project shell command trust checks.
+      // Collect warm follow-up context and any unapplied review/integration branch
+      // BEFORE tearing down the previous controller.
+      const stackedBaseRef = resolveUnappliedCompletedBranch(
+        prevSnap,
+        prevLanding,
+      );
+
+      let prevSummary: TroopCompletionSummaryLike | undefined;
+      if (
+        prevCtrl &&
+        prevSnap &&
+        prevSnap.run.status !== "aborted" &&
+        typeof prevCtrl.getCompletionSummary === "function"
+      ) {
+        try {
+          prevSummary = await prevCtrl.getCompletionSummary();
+        } catch {
+          // Best-effort warm summary; fall back to snapshot fields.
+        }
+      }
+
+      const followupContext =
+        prevSnap && prevSnap.run.status !== "aborted"
+          ? buildFollowupContext(prevSnap, prevSummary, stackedBaseRef)
+          : undefined;
+
+      // Enforce two-tier untrusted project shell command trust checks before tearing down warm state.
       const mergedConfig = await resolveRunEffectiveOverrides(
         ctx,
         repoRoot,
@@ -868,13 +981,35 @@ export function createPiTroopExtension(
         deps.userConfigOpts,
       );
 
-      const goal =
-        prevWarm && prevWarm.run.goal
-          ? `Follow-up to "${prevWarm.run.goal}": ${message}`
-          : message;
+      // Tear down previous terminal controller (shutdown() does not delete git branches,
+      // so stackedBaseRef stays intact for Wave 2 to resolve baseCommit).
+      if (prevCtrl) {
+        const prevRunId = getRunIdSafe(prevCtrl);
+        cleanupRunMetadata(prevRunId);
+        try {
+          await prevCtrl.shutdown?.();
+        } catch {
+          // Best-effort shutdown before starting follow-up wave.
+        }
+        controller = null;
+        lifecycle.clearWarmState();
+        refreshWidget(ctx, null);
+      } else if (lifecycle.getWarmSnapshot() || lifecycle.getLandingState()) {
+        lifecycle.clearWarmState();
+        refreshWidget(ctx, null);
+      }
 
-      const followupContextParts: string[] = [];
-      if (prevWarm) {
+      const prevGoal = prevSnap?.run.goal ?? prevWarm?.run.goal;
+      const goal = prevGoal
+        ? `Follow-up to "${prevGoal}": ${message}`
+        : message;
+
+      const recentChatContext = extractSessionContextForScout(ctx, {
+        maxChars: 1800,
+        maxMessages: 6,
+      });
+      const followupSessionContextParts: string[] = [];
+      if (!followupContext && prevWarm) {
         const sanitizedGoal = sanitizeSingleLine(prevWarm.run.goal);
         const taskSummary = prevWarm.tasks
           .slice(0, 12)
@@ -888,34 +1023,44 @@ export function createPiTroopExtension(
           MAX_FOLLOWUP_PRIOR_RUN_CHARS,
         );
         if (priorRunHeader) {
-          followupContextParts.push(priorRunHeader);
+          followupSessionContextParts.push(priorRunHeader);
         }
       }
-      const recentChatContext = extractSessionContextForScout(ctx, {
-        maxChars: 1800,
-        maxMessages: 6,
-      });
       if (recentChatContext) {
-        followupContextParts.push(recentChatContext);
+        followupSessionContextParts.push(recentChatContext);
       }
       const followupSessionContext =
-        followupContextParts.length > 0
+        followupSessionContextParts.length > 0
           ? clipStrict(
-              followupContextParts.join("\n\n"),
+              followupSessionContextParts.join("\n\n"),
               MAX_FOLLOWUP_SESSION_CONTEXT_CHARS,
             )
           : undefined;
 
-      const { controller: startedCtrl, draft } = await deps.startScout(goal, {
-        repoRoot,
-        cwd: ctx.cwd,
-        runner,
-        config: withAutoWorkerExecutionMode(mergedConfig, runner),
-        ...(followupSessionContext
-          ? { sessionContext: followupSessionContext }
-          : {}),
-        ...makeControllerCallbacks(),
-      });
+      let startedCtrl: TroopControllerLike;
+      let draft: ScoutDraft;
+      engageToolLock();
+      try {
+        const res = await deps.startScout(goal, {
+          repoRoot,
+          cwd: ctx.cwd,
+          runner,
+          config: withAutoWorkerExecutionMode(mergedConfig, runner),
+          ...(stackedBaseRef ? { baseRef: stackedBaseRef } : {}),
+          ...(followupContext ? { followupContext } : {}),
+          ...(followupSessionContext
+            ? { sessionContext: followupSessionContext }
+            : {}),
+          ...makeControllerCallbacks(),
+        });
+        startedCtrl = res.controller;
+        draft = res.draft;
+      } catch (err) {
+        if (!controller && !lifecycle.getWarmSnapshot()) {
+          releaseToolLock();
+        }
+        throw err;
+      }
       clearPendingStartupReconcile();
       controller = startedCtrl;
       const initialSnap = startedCtrl.getSnapshot();
@@ -925,6 +1070,8 @@ export function createPiTroopExtension(
         mergedConfig.autoApply ?? DEFAULT_RUN_CONFIG.autoApply,
       );
       lifecycle.syncBaseline(initialSnap);
+      syncToolLockForSnapshot(initialSnap);
+      refreshWidget(ctx, initialSnap);
 
       try {
         await startedCtrl.approveAndFreeze(draft);
@@ -944,11 +1091,13 @@ export function createPiTroopExtension(
       }
       const startedSnap = startedCtrl.getSnapshot();
       lifecycle.notifyPlanStarted(startedSnap);
+      syncToolLockForSnapshot(startedSnap);
       refreshWidget(ctx, startedSnap);
       return {
         runId: startedSnap.run.id,
         status: startedSnap.run.status,
         taskCount: startedSnap.tasks.length,
+        ...(stackedBaseRef ? { stackedOnBranch: stackedBaseRef } : {}),
       };
     }
 
@@ -961,6 +1110,7 @@ export function createPiTroopExtension(
       },
       getLandingState: () => lifecycle.getLandingState(),
       recordLandingState: (state) => lifecycle.setLandingState(state),
+      isTroopSessionLocked: () => toolLockEngaged,
       getController: (ctx, opts) => {
         activeCtx = ctx;
         return ensureController(ctx, { ...opts, silent: true });
@@ -972,6 +1122,7 @@ export function createPiTroopExtension(
         } else {
           lifecycle.syncBaseline(snapshot, { markTerminalHandled: false });
         }
+        syncToolLockForSnapshot(snapshot);
         refreshWidget(ctx, snapshot);
       },
       clearController: (ctx) => {
@@ -1318,6 +1469,17 @@ export function createPiTroopExtension(
               return;
             }
 
+            const {
+              overrides: mergedConfig,
+              projectCommandsDeclined,
+            } = await resolveRunEffectiveOverridesWithTrust(
+              ctx,
+              repoRoot,
+              cmd.configOverrides,
+              deps.userConfigOpts,
+              { trustProjectCommands: cmd.trustProjectCommands === true },
+            );
+
             if (controller) {
               const prevStatus = controller.getSnapshot().run.status;
               if (
@@ -1334,18 +1496,6 @@ export function createPiTroopExtension(
               lifecycle.clearWarmState();
               refreshWidget(ctx, null);
             }
-
-            const {
-              overrides: mergedConfig,
-              projectCommandsDeclined,
-            } = await resolveRunEffectiveOverridesWithTrust(
-              ctx,
-              repoRoot,
-              cmd.configOverrides,
-              deps.userConfigOpts,
-              { trustProjectCommands: cmd.trustProjectCommands === true },
-            );
-
             // `thorough` (planByDefault) gates interactive goal runs on contract
             // review unless --yes was passed explicitly. Headless runs never gate.
             const mode: "plan" | "run" =
@@ -1359,17 +1509,26 @@ export function createPiTroopExtension(
 
             ctx.ui.notify("Scouting repository...", "info");
             const sessionContext = extractSessionContextForScout(ctx);
-            const { controller: startedCtrl, draft } = await deps.startScout(
-              cmd.goal,
-              {
+            let startedCtrl: TroopControllerLike;
+            let draft: ScoutDraft;
+            engageToolLock();
+            try {
+              const res = await deps.startScout(cmd.goal, {
                 repoRoot,
                 cwd: ctx.cwd,
                 runner,
                 config: withAutoWorkerExecutionMode(mergedConfig, runner),
                 ...(sessionContext ? { sessionContext } : {}),
                 ...makeControllerCallbacks(),
-              },
-            );
+              });
+              startedCtrl = res.controller;
+              draft = res.draft;
+            } catch (err) {
+              if (!controller && !lifecycle.getWarmSnapshot()) {
+                releaseToolLock();
+              }
+              throw err;
+            }
             clearPendingStartupReconcile();
             controller = startedCtrl;
             const startedSnap = startedCtrl.getSnapshot();
@@ -1407,8 +1566,26 @@ export function createPiTroopExtension(
             cmd.kind === "undo" ||
             cmd.kind === "stop" ||
             cmd.kind === "clean";
-          const ctrl = await ensureController(ctx, { allowTerminal });
-          if (!ctrl) return;
+          const ctrl = await ensureController(ctx, {
+            allowTerminal,
+            ...(cmd.kind === "stop" &&
+            (toolLockEngaged || lifecycle.getWarmSnapshot())
+              ? { silent: true }
+              : {}),
+          });
+          if (!ctrl) {
+            if (
+              cmd.kind === "stop" &&
+              (toolLockEngaged || lifecycle.getWarmSnapshot())
+            ) {
+              flowHooks.clearController(ctx);
+              ctx.ui.notify(
+                "Exited pi-troop session and restored default tools.",
+                "info",
+              );
+            }
+            return;
+          }
 
           switch (cmd.kind) {
             case "approve": {

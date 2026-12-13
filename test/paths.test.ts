@@ -354,13 +354,13 @@ describe("pathMatchesPattern, isPathOwned, and isPathProtected", () => {
     );
 
     assert.equal(
-      isPathProtected(".GITIGNORE", DEFAULT_PROTECTED_PATHS, {
+      isPathProtected(".HUSKY/pre-commit", DEFAULT_PROTECTED_PATHS, {
         caseInsensitive: false,
       }),
       false,
     );
     assert.equal(
-      isPathProtected(".GITIGNORE", DEFAULT_PROTECTED_PATHS, {
+      isPathProtected(".HUSKY/pre-commit", DEFAULT_PROTECTED_PATHS, {
         caseInsensitive: true,
       }),
       true,
@@ -371,20 +371,28 @@ describe("pathMatchesPattern, isPathOwned, and isPathProtected", () => {
       }),
       true,
     );
+    assert.equal(
+      isPathProtected(".GITIGNORE", DEFAULT_PROTECTED_PATHS, {
+        caseInsensitive: true,
+      }),
+      false,
+    );
+    assert.equal(
+      isPathProtected(".GITIGNORE", [...DEFAULT_PROTECTED_PATHS, ".gitignore"], {
+        caseInsensitive: true,
+      }),
+      true,
+    );
   });
 
-  it("enforces all DEFAULT_PROTECTED_PATHS including file-vs-dir collisions", () => {
+  it("enforces all DEFAULT_PROTECTED_PATHS including file-vs-dir collisions and allows .github/workflows/** & .gitignore by default", () => {
     assert.deepEqual(
       [...DEFAULT_PROTECTED_PATHS],
       [
         ".pi/**",
         ".git/**",
-        ".github/**",
         ".githooks/**",
         ".husky/**",
-        ".gitignore",
-        ".gitmodules",
-        ".gitattributes",
       ],
     );
 
@@ -393,13 +401,10 @@ describe("pathMatchesPattern, isPathOwned, and isPathProtected", () => {
       ".pi",
       ".git/config",
       ".git",
-      ".github/workflows/ci.yml",
       ".githooks/pre-commit",
+      ".githooks",
       ".husky/pre-push",
-      ".gitignore",
-      ".gitignore/nested",
-      ".gitmodules",
-      ".gitattributes",
+      ".husky",
     ];
     for (const p of protectedExamples) {
       assert.equal(
@@ -414,6 +419,10 @@ describe("pathMatchesPattern, isPathOwned, and isPathProtected", () => {
       "package.json",
       ".eslintrc.json",
       ".venv/bin/python",
+      ".github/workflows/ci.yml",
+      ".gitignore",
+      ".gitmodules",
+      ".gitattributes",
       "docs/.gitignore",
     ];
     for (const p of unprotectedExamples) {
@@ -450,12 +459,10 @@ describe("validateOwnedPaths", () => {
       ".pi/settings.json",
       ".pi",
       ".git/hooks/pre-commit",
-      ".github/**",
       ".githooks/*",
+      ".githooks",
       ".husky/pre-commit",
-      ".gitignore",
-      ".gitmodules",
-      ".gitattributes",
+      ".husky",
       ".*",
       ".git*",
       "*",
@@ -468,9 +475,13 @@ describe("validateOwnedPaths", () => {
       );
     }
 
+    // .github/** and .gitignore are editable by default
+    assert.equal(validateOwnedPaths([".github/workflows/ci.yml"]).valid, true);
+    assert.equal(validateOwnedPaths([".gitignore"]).valid, true);
+
     // Case-insensitive APFS check
     assert.equal(
-      validateOwnedPaths([".GITIGNORE"], DEFAULT_PROTECTED_PATHS, {
+      validateOwnedPaths([".HUSKY/pre-commit"], DEFAULT_PROTECTED_PATHS, {
         caseInsensitive: true,
       }).valid,
       false,
@@ -484,11 +495,23 @@ describe("validateOwnedPaths", () => {
   });
 
   it("respects custom protectedPaths overrides", () => {
-    const customProtected = DEFAULT_PROTECTED_PATHS.filter(
-      (p) => p !== ".gitignore",
+    const optedInProtected = [
+      ...DEFAULT_PROTECTED_PATHS,
+      ".github/**",
+      ".gitignore",
+    ];
+    assert.equal(
+      validateOwnedPaths([".github/workflows/ci.yml"], optedInProtected).valid,
+      false,
     );
-    assert.equal(validateOwnedPaths([".gitignore"], customProtected).valid, true);
-    assert.equal(validateOwnedPaths([".git/config"], customProtected).valid, false);
+    assert.equal(
+      validateOwnedPaths([".gitignore"], optedInProtected).valid,
+      false,
+    );
+    assert.equal(
+      validateOwnedPaths([".git/config"], optedInProtected).valid,
+      false,
+    );
   });
 });
 
@@ -517,9 +540,10 @@ describe("validatePreserveVerifyCachePath", () => {
       ".pi/cache",
       ".git",
       ".git/cache",
-      ".github/cache",
-      ".gitignore",
-      ".gitignore/sub",
+      ".githooks",
+      ".githooks/cache",
+      ".husky",
+      ".husky/cache",
     ];
     for (const p of invalid) {
       const res = validatePreserveVerifyCachePath(p);

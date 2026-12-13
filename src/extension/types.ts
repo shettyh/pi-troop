@@ -26,6 +26,7 @@ import type {
   TaskInspection,
   TaskNode,
   TroopEvent,
+  TroopFollowupContext,
 } from "../types.ts";
 import type { UserConfigOptions } from "../user-config.ts";
 import type {
@@ -103,6 +104,8 @@ export interface TroopCompletionSummaryLike {
   appliedHeadSha?: string;
 }
 
+export type TroopFollowupContextLike = TroopFollowupContext;
+
 export interface TroopLandingState {
   runId: string;
   status: "applied" | "fallback_branch" | "failed" | "skipped" | "undone";
@@ -175,7 +178,9 @@ export interface TroopControllerLike {
 
 export type StartScoutOptions = TroopControllerOptions & {
   config?: Partial<RunConfig>;
+  baseRef?: string;
   sessionContext?: string;
+  followupContext?: TroopFollowupContextLike;
 };
 
 export interface PiTroopExtensionDeps {

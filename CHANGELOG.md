@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.10.0](https://github.com/shettyh/pi-troop/compare/v0.9.0...v0.10.0) (2026-12-13)
+
+
+### Features
+
+* **engine:** tracked-only clean checks, stacked follow-up waves, warm scout context, slim default protectedPaths ([eb9fb19](https://github.com/shettyh/pi-troop/commit/eb9fb19640ae32b8a8f3764c66f3905e5fcb7e95))
+* **extension:** add Troop-locked orchestrator mode and warm follow-up stacking ([2abcb61](https://github.com/shettyh/pi-troop/commit/2abcb61349dc5b186e5b1051518c5535504a4445))
+* Troop-locked orchestrator session, tracked-only landing, stacked follow-ups, and slimmed protected defaults ([4572bd6](https://github.com/shettyh/pi-troop/commit/4572bd6008f26157981e9183d86884613c305ce2))
+
+
+### Bug Fixes
+
+* **extension:** address review P1/P2 findings for lock lifecycle and undone/unapplied parity ([71d973b](https://github.com/shettyh/pi-troop/commit/71d973b726e71b7d801cf0590912e15241f1c230))
+
+## [0.9.0](https://github.com/shettyh/pi-troop/compare/v0.8.0...v0.9.0) (2026-12-12)
+
+
+### Features
+
+* implement RFC-0003 Phase B bounded engine autonomy and guardrails ([32e7979](https://github.com/shettyh/pi-troop/commit/32e7979a6a3e23c27bc71a2dcc0ee9abe0ec9b20))
+* RFC-0003 Phase B bounded autonomy, Option A CLI/config cleanup, and pi-tui widget delegation ([5356d0f](https://github.com/shettyh/pi-troop/commit/5356d0f49c9cad409e8929e52a9d1da4e36af45b))
+* RFC-0003 Phase B Option A CLI/config cleanup, profiles, and readable contract review ([5901dae](https://github.com/shettyh/pi-troop/commit/5901daeea2e833811e602a5ff551011873599a3f))
+
+
+### Bug Fixes
+
+* address adversarial review findings (P0 amend gate, pause/auto-heal race, global scope guard, integrity_error resume) ([4794326](https://github.com/shettyh/pi-troop/commit/479432644010116d529f96bdce787e47345af634))
+* **extension:** remove stale deleted-command hints and add amend_contract/diagnose to troop_control ([4e597dd](https://github.com/shettyh/pi-troop/commit/4e597dd6358bf6d8dbab449fc9af9c0412d3670f))
+* **extension:** suppress spurious pending-proposal alerts during auto_admit deferrals ([536f7f5](https://github.com/shettyh/pi-troop/commit/536f7f5668f2fc4552914f4a63fc32aa5a8ef6a7))
+
 ## [0.8.0](https://github.com/shettyh/pi-troop/compare/v0.7.0...v0.8.0) (2026-12-12)
 
 

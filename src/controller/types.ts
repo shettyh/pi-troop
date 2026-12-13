@@ -18,6 +18,7 @@ import type {
   ToolBudget,
   TroopCompletionSummary,
   TroopEvent,
+  TroopFollowupContext,
   TroopStatusSnapshot,
   UndoApplyResult,
 } from "../types.ts";
@@ -26,6 +27,7 @@ export type {
   SteerTaskResult,
   TaskInspection,
   TroopCompletionSummary,
+  TroopFollowupContext,
   UndoApplyResult,
 };
 import type { WorktreeManager } from "../worktree.ts";
@@ -47,7 +49,9 @@ export interface TroopControllerOptions {
 
 export interface StartScoutOptions extends TroopControllerOptions {
   config?: Partial<RunConfig>;
+  baseRef?: string;
   sessionContext?: string;
+  followupContext?: TroopFollowupContext;
 }
 
 export interface ApproveProposalOptions {
@@ -166,6 +170,7 @@ export interface ControllerHost {
 
   getCurrentDraft(): ScoutDraft | undefined;
   setCurrentDraft(draft: ScoutDraft | undefined): void;
+  getFollowupContext(): TroopFollowupContext | undefined;
   getLastDiagnostic(): string | undefined;
   setLastDiagnostic(diagnostic: string): void;
   loadPersistedDiagnostic(): string | undefined;

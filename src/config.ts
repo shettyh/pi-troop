@@ -158,12 +158,8 @@ export const MAX_SUBAGENT_TIMEOUT_MS = 2_147_483_647;
 export const DEFAULT_PROTECTED_PATHS: readonly string[] = Object.freeze([
   ".pi/**",
   ".git/**",
-  ".github/**",
   ".githooks/**",
   ".husky/**",
-  ".gitignore",
-  ".gitmodules",
-  ".gitattributes",
 ]);
 
 export const DEFAULT_RUN_CONFIG: Readonly<RunConfig> = Object.freeze({

@@ -931,7 +931,7 @@ describe("DAG validation, state recomputation, and attempt accounting", () => {
     // Self-dependency, unknown dependency, invalid ID, protected path
     const badRes = validateDag(
       [
-        { id: "BadID", dependsOn: ["missing"], ownedPaths: [".gitignore"] },
+        { id: "BadID", dependsOn: ["missing"], ownedPaths: [".githooks/pre-commit"] },
         { id: "t1", dependsOn: ["t1"], ownedPaths: ["src/a.ts"] },
       ],
       DEFAULT_PROTECTED_PATHS,

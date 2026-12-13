@@ -22,7 +22,9 @@ import {
   formatError,
   type ApplyIntegrationResultLike,
   type SteerTaskResultLike,
+  type TroopCompletionSummaryLike,
   type TroopControllerLike,
+  type TroopFollowupContextLike,
   type TroopLandingState,
   type UndoIntegrationResultLike,
 } from "./types.ts";
@@ -31,6 +33,7 @@ export interface TroopOrchestratorHost {
   getActiveOrWarmSnapshot(): TroopStatusSnapshotLike | null;
   getLandingState(): TroopLandingState | null;
   recordLandingState(state: TroopLandingState | null): void;
+  isTroopSessionLocked(): boolean;
   getController(
     ctx: ExtensionContext,
     opts?: { allowTerminal?: boolean },
@@ -47,7 +50,12 @@ export interface TroopOrchestratorHost {
   startFollowupRun(
     ctx: ExtensionContext,
     message: string,
-  ): Promise<{ runId: string; status: string; taskCount: number }>;
+  ): Promise<{
+    runId: string;
+    status: string;
+    taskCount: number;
+    stackedOnBranch?: string;
+  }>;
   emitUndoMilestone(runId: string, res: UndoIntegrationResultLike): void;
 }
 
@@ -59,11 +67,274 @@ const ACTIVE_RUN_STATUSES = new Set([
   "paused",
 ]);
 
-const WORKSPACE_MUTATING_STATUSES = new Set([
+const LOCKABLE_RUN_STATUSES = new Set([
   "scouting",
+  "contract_review",
   "running",
   "verifying_final",
+  "paused",
+  "completed",
+  "failed",
 ]);
+
+/**
+ * Built-in Pi mutating/shell tools (plus common mutating aliases) locked out
+ * while a Troop orchestrator session is active or warm.
+ */
+export const TROOP_BLOCKED_MUTATING_TOOLS: ReadonlySet<string> = new Set([
+  "bash",
+  "powershell",
+  "edit",
+  "write",
+  "multi_edit",
+  "multiedit",
+  "notebook_edit",
+  "notebookedit",
+  "apply_patch",
+]);
+
+export const TROOP_ORCHESTRATOR_TOOLS = [
+  "troop_inspect",
+  "troop_steer",
+  "troop_control",
+] as const;
+
+export function isTroopLockableStatus(status: string | undefined): boolean {
+  return typeof status === "string" && LOCKABLE_RUN_STATUSES.has(status);
+}
+
+export function isTroopBlockedTool(toolName: string): boolean {
+  return TROOP_BLOCKED_MUTATING_TOOLS.has(toolName.trim().toLowerCase());
+}
+
+/**
+ * Computes the locked active-tool list by removing mutating/execution tools
+ * while preserving all read-only/custom tools and ensuring Troop orchestrator
+ * tools remain active.
+ */
+export function computeLockedActiveTools(
+  currentTools: readonly string[],
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const name of currentTools) {
+    if (isTroopBlockedTool(name)) continue;
+    if (!seen.has(name)) {
+      seen.add(name);
+      out.push(name);
+    }
+  }
+  for (const toolName of TROOP_ORCHESTRATOR_TOOLS) {
+    if (!seen.has(toolName)) {
+      seen.add(toolName);
+      out.push(toolName);
+    }
+  }
+  return out;
+}
+
+const UNAPPLIED_LANDING_STATUSES = new Set([
+  "fallback_branch",
+  "skipped",
+  "failed",
+]);
+
+export function resolveEffectiveLandingState(
+  snapshot: TroopStatusSnapshotLike | null,
+  landing: TroopLandingState | null,
+): TroopLandingState | null {
+  if (!snapshot) return null;
+  const { run } = snapshot;
+  if (landing && landing.runId === run.id) {
+    return landing;
+  }
+  if (run.appliedHeadSha) {
+    return {
+      runId: run.id,
+      status: "applied",
+      ...(run.targetBranch ? { targetBranch: run.targetBranch } : {}),
+      ...(run.preApplyHeadSha
+        ? { preApplyHeadSha: run.preApplyHeadSha }
+        : {}),
+      appliedHeadSha: run.appliedHeadSha,
+    };
+  }
+  if (run.status === "completed" && run.preApplyHeadSha) {
+    return {
+      runId: run.id,
+      status: "undone",
+      ...(run.targetBranch ? { targetBranch: run.targetBranch } : {}),
+      preApplyHeadSha: run.preApplyHeadSha,
+    };
+  }
+  return null;
+}
+
+export function resolveUnappliedCompletedBranch(
+  snapshot: TroopStatusSnapshotLike | null,
+  landing: TroopLandingState | null,
+): string | undefined {
+  if (!snapshot || snapshot.run.status !== "completed") {
+    return undefined;
+  }
+  const { run } = snapshot;
+  if (run.appliedHeadSha) {
+    return undefined;
+  }
+  const effective = resolveEffectiveLandingState(snapshot, landing);
+  if (effective) {
+    if (!UNAPPLIED_LANDING_STATUSES.has(effective.status)) {
+      return undefined;
+    }
+    return (
+      effective.branchName?.trim() ||
+      run.integrationBranch?.trim() ||
+      undefined
+    );
+  }
+  if (!run.preApplyHeadSha) {
+    return run.integrationBranch?.trim() || undefined;
+  }
+  return undefined;
+}
+
+export function isTroopActiveStatus(status: string | undefined): boolean {
+  return typeof status === "string" && ACTIVE_RUN_STATUSES.has(status);
+}
+
+export function buildBlockedToolReason(
+  toolName: string,
+  snapshot: TroopStatusSnapshotLike | null,
+  landing: TroopLandingState | null,
+): string {
+  const runPart = snapshot
+    ? `pi-troop run ${snapshot.run.id} (${snapshot.run.status})`
+    : "a pi-troop session";
+  const unappliedBranch = resolveUnappliedCompletedBranch(snapshot, landing);
+  const unappliedHint = unappliedBranch
+    ? ' To apply the completed branch, call `troop_control(action: "apply")` instead of running git commands.'
+    : "";
+  return (
+    `Tool "${toolName}" is locked while ${runPart} is active. ` +
+    `Use \`troop_control\` (apply, undo, pause, resume, skip_task, approve_proposal, reject_proposal, amend_contract, diagnose, stop), ` +
+    `\`troop_steer\` (steer_task, retry_task, followup), or \`troop_inspect\` (status, task, diff, logs, contracts) ` +
+    `and read-only tools instead.${unappliedHint} ` +
+    `To exit Troop mode and restore direct editing/shell tools, call \`troop_control(action: "stop")\` or have the user run \`/troop stop\`.`
+  );
+}
+
+const MAX_FOLLOWUP_GOAL_CHARS = 600;
+const MAX_FOLLOWUP_CONTRACTS_CHARS = 4000;
+const MAX_FOLLOWUP_DIFFSTAT_CHARS = 2000;
+const MAX_FOLLOWUP_HIGHLIGHTS = 10;
+const MAX_FOLLOWUP_HIGHLIGHT_TITLE_CHARS = 160;
+const MAX_FOLLOWUP_HIGHLIGHT_BODY_CHARS = 320;
+const MAX_FOLLOWUP_TASKS = 25;
+const MAX_FOLLOWUP_TASK_TITLE_CHARS = 160;
+const MAX_FOLLOWUP_TASK_SUMMARY_CHARS = 300;
+
+function truncateFollowupText(
+  raw: string | undefined,
+  maxChars: number,
+): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length <= maxChars) return trimmed;
+  const suffix = "\n... [truncated]";
+  const budget = Math.max(1, maxChars - suffix.length);
+  return `${trimmed.slice(0, budget).trimEnd()}${suffix}`;
+}
+
+export function buildFollowupContext(
+  prevSnap: TroopStatusSnapshotLike,
+  prevSummary?: TroopCompletionSummaryLike,
+  stackedBaseRef?: string,
+): TroopFollowupContextLike {
+  const previousContractsExcerpt = truncateFollowupText(
+    prevSummary?.contractsExcerpt ?? prevSnap.contractsMarkdown,
+    MAX_FOLLOWUP_CONTRACTS_CHARS,
+  );
+  const previousDiffStat = truncateFollowupText(
+    prevSummary?.diffStat,
+    MAX_FOLLOWUP_DIFFSTAT_CHARS,
+  );
+
+  const allHighlights: NonNullable<
+    TroopFollowupContextLike["previousBlackboardHighlights"]
+  > = [];
+  if (prevSummary?.blackboardHighlights) {
+    const recentCandidates = prevSummary.blackboardHighlights.slice(
+      -MAX_FOLLOWUP_HIGHLIGHTS * 3,
+    );
+    for (const h of recentCandidates) {
+      const authorTaskId = h.authorTaskId ?? h.taskId;
+      const category = h.category ?? h.kind;
+      const title = truncateFollowupText(
+        h.title,
+        MAX_FOLLOWUP_HIGHLIGHT_TITLE_CHARS,
+      );
+      const body = truncateFollowupText(
+        h.body ?? h.summary,
+        MAX_FOLLOWUP_HIGHLIGHT_BODY_CHARS,
+      );
+      if (!title && !body) continue;
+      allHighlights.push({
+        ...(authorTaskId ? { authorTaskId } : {}),
+        ...(category ? { category } : {}),
+        ...(title ? { title } : {}),
+        ...(body ? { body } : {}),
+      });
+    }
+  }
+  const highlights = allHighlights.slice(-MAX_FOLLOWUP_HIGHLIGHTS);
+
+  const taskSummaries: NonNullable<
+    TroopFollowupContextLike["previousTaskSummaries"]
+  > = [];
+  if (prevSummary?.tasks && prevSummary.tasks.length > 0) {
+    for (const t of prevSummary.tasks.slice(0, MAX_FOLLOWUP_TASKS)) {
+      const summary = truncateFollowupText(
+        t.summary ?? t.lastSummary ?? t.error,
+        MAX_FOLLOWUP_TASK_SUMMARY_CHARS,
+      );
+      taskSummaries.push({
+        id: t.id,
+        title: t.title.trim().slice(0, MAX_FOLLOWUP_TASK_TITLE_CHARS),
+        status: t.status,
+        ...(summary ? { summary } : {}),
+      });
+    }
+  } else if (prevSnap.tasks.length > 0) {
+    for (const t of prevSnap.tasks.slice(0, MAX_FOLLOWUP_TASKS)) {
+      const lastAttempt =
+        t.attempts.length > 0 ? t.attempts[t.attempts.length - 1] : undefined;
+      const summary = truncateFollowupText(
+        lastAttempt?.summary,
+        MAX_FOLLOWUP_TASK_SUMMARY_CHARS,
+      );
+      taskSummaries.push({
+        id: t.id,
+        title: t.title.trim().slice(0, MAX_FOLLOWUP_TASK_TITLE_CHARS),
+        status: t.status,
+        ...(summary ? { summary } : {}),
+      });
+    }
+  }
+
+  const stacked = stackedBaseRef?.trim() || undefined;
+  return {
+    previousRunId: prevSnap.run.id,
+    previousGoal:
+      truncateFollowupText(prevSnap.run.goal, MAX_FOLLOWUP_GOAL_CHARS) ??
+      prevSnap.run.id,
+    ...(previousContractsExcerpt ? { previousContractsExcerpt } : {}),
+    ...(previousDiffStat ? { previousDiffStat } : {}),
+    ...(highlights.length > 0 ? { previousBlackboardHighlights: highlights } : {}),
+    ...(taskSummaries.length > 0 ? { previousTaskSummaries: taskSummaries } : {}),
+    ...(stacked ? { stackedOnUnappliedBranch: stacked } : {}),
+  };
+}
 
 /**
  * Builds the ephemeral `[PI-TROOP LIVE ORCHESTRATOR CONTEXT]` system prompt
@@ -73,6 +344,7 @@ const WORKSPACE_MUTATING_STATUSES = new Set([
 export function buildTroopOrchestratorContext(
   snapshot: TroopStatusSnapshotLike | null,
   landing: TroopLandingState | null,
+  opts?: { locked?: boolean },
 ): string | undefined {
   if (!snapshot || snapshot.run.status === "aborted") {
     return undefined;
@@ -114,20 +386,7 @@ export function buildTroopOrchestratorContext(
     lines.push(`Pending contract blockers: ${snapshot.pendingContractBlockersCount}`);
   }
 
-  const effectiveLanding: TroopLandingState | null =
-    landing && landing.runId === run.id
-      ? landing
-      : run.appliedHeadSha
-        ? {
-            runId: run.id,
-            status: "applied",
-            ...(run.targetBranch ? { targetBranch: run.targetBranch } : {}),
-            ...(run.preApplyHeadSha
-              ? { preApplyHeadSha: run.preApplyHeadSha }
-              : {}),
-            appliedHeadSha: run.appliedHeadSha,
-          }
-        : null;
+  const effectiveLanding = resolveEffectiveLandingState(snapshot, landing);
 
   if (effectiveLanding) {
     if (effectiveLanding.status === "applied") {
@@ -176,24 +435,61 @@ export function buildTroopOrchestratorContext(
     }
   }
 
+  const isLocked = opts?.locked !== false;
+  const unappliedBranch = resolveUnappliedCompletedBranch(snapshot, landing);
+
+  if (!isLocked && !isActive) {
+    lines.push(
+      "",
+      "Orchestrator instructions (historical Troop run — Troop mode is not locked):",
+      "- This is a historical terminal run inspected after exiting Troop mode; direct editing/shell tools remain unlocked.",
+      "- Use `troop_inspect` (`status`, `task`, `diff`, `logs`, `contracts`) for read-only inspection, `troop_control` (`apply`, `undo`) for landing/rollback, or `troop_steer(action: \"followup\")` to start a new Troop-locked wave.",
+    );
+    if (unappliedBranch) {
+      lines.push(
+        `- Unapplied completed run: commits remain on \`${unappliedBranch}\`. To land them, call \`troop_control(action: "apply")\`, or call \`troop_steer(action: "followup")\` to stack a new wave on top of \`${unappliedBranch}\`.`,
+      );
+    }
+    return lines.join("\n");
+  }
+
   lines.push(
     "",
-    "Orchestrator instructions:",
-    "- You are the live orchestrator for this Troop run. Answer status questions directly, inspect details with `troop_inspect`, steer/retry workers or launch follow-up waves with `troop_steer`, and control/pause/resume/skip/approve/apply/undo/stop via `troop_control` when the user asks in plain English.",
+    "Orchestrator instructions (Troop-locked mode):",
+    "- Troop is the active entrypoint for all work in this session until the user exits with `/troop stop`.",
+    "- WORKSPACE SAFETY GUARDRAIL: Direct file edits and shell execution (`edit`, `write`, `bash`, `powershell`) are locked while this Troop session is active or warm — do NOT directly edit, write, or modify repository files or run shell commands in the main working tree.",
     "- Tasks use short semantic slugs (e.g. `auth-api`); `troop_inspect`, `troop_steer`, and `troop_control` accept exact IDs, unique prefixes, or unique title keywords.",
+    "- Read-only questions, status checks, and diff/code explanations: answer directly using `troop_inspect` (`status`, `task`, `diff`, `logs`, `contracts`) and read-only tools (`read`, `grep`, `find`, `ls`).",
+    "- Lifecycle and git actions (`apply`, `undo`, `pause`, `resume`, `skip_task`, `approve_proposal`, `reject_proposal`, `amend_contract`, `diagnose`, `stop`): ALWAYS use `troop_control`.",
   );
 
-  if (WORKSPACE_MUTATING_STATUSES.has(run.status)) {
+  if (isActive) {
     lines.push(
-      "- WORKSPACE SAFETY GUARDRAIL: While this Troop run is scouting, running, or verifying_final, do NOT directly edit, write, or modify repository files in the main working tree (doing so conflicts with worktree auto-apply). Route changes to workers via `troop_steer` or wait until the run finishes.",
+      "- In-flight steering & retries: route changes or hints to workers via `troop_steer(action: \"steer_task\" | \"retry_task\")`.",
     );
   } else if (run.status === "completed") {
+    if (unappliedBranch) {
+      lines.push(
+        `- Completed run is NOT yet applied (commits are on \`${unappliedBranch}\`): to land changes onto the user's branch, ALWAYS call \`troop_control(action: "apply")\` (NEVER run raw \`git merge\` or shell commands).`,
+        `- Follow-up work: for ANY follow-up implementation, tweak, or bugfix (even a small 1-file change), ALWAYS call \`troop_steer(action: "followup")\` — Wave 2 will stack directly on top of \`${unappliedBranch}\`, size the plan to the request, build in a worktree, verify, and land cleanly with \`/troop undo\`.`,
+      );
+    } else if (effectiveLanding?.status === "applied") {
+      lines.push(
+        "- Completed run is applied: to revert, call `troop_control(action: \"undo\")`. For ANY follow-up implementation, tweak, or bugfix (even a small 1-file change), ALWAYS call `troop_steer(action: \"followup\")` so Troop plans (sized to the request), builds in an isolated worktree, verifies, and lands with `/troop undo`.",
+      );
+    } else {
+      lines.push(
+        "- Follow-up work: for ANY follow-up implementation, tweak, or bugfix (even a small 1-file change), ALWAYS call `troop_steer(action: \"followup\")` so Troop plans (sized to the request), builds in an isolated worktree, verifies, and lands with `/troop undo`.",
+      );
+    }
+  } else {
     lines.push(
-      "- Run is completed: if changes are applied, you may handle small single-file tweaks directly in the working tree, revert via `troop_control(action: \"undo\")`, or start a parallel multi-file follow-up via `troop_steer(action: \"followup\")`.",
+      "- Run failed: inspect failures with `troop_inspect`, or start a follow-up wave via `troop_steer(action: \"followup\")` to fix/retry cleanly in a worktree.",
     );
   }
 
   lines.push(
+    "- Exiting Troop mode: when the user explicitly asks to leave/exit Troop mode or restore direct editing/shell tools, call `troop_control(action: \"stop\")` (or tell them to run `/troop stop`).",
     "- When responding to a `pi-troop-wakeup` message, synthesize a concise, helpful human summary (what changed, files/diff stat, verification & landing status, `/troop undo` hint if applied, or concrete next options if paused/failed).",
   );
 
@@ -242,15 +538,34 @@ export function registerTroopOrchestratorHooksAndTools(
   host: TroopOrchestratorHost,
 ): void {
   // 1. Dynamic system prompt context injection (zero overhead when idle)
+  //    + defense-in-depth tool_call guardrail while Troop session is locked
   if (typeof pi.on === "function") {
     pi.on("before_agent_start", (event) => {
       const block = buildTroopOrchestratorContext(
         host.getActiveOrWarmSnapshot(),
         host.getLandingState(),
+        { locked: host.isTroopSessionLocked() },
       );
       if (!block) return undefined;
       return {
         systemPrompt: `${event.systemPrompt}\n\n${block}`,
+      };
+    });
+
+    pi.on("tool_call", (event) => {
+      if (!host.isTroopSessionLocked()) {
+        return undefined;
+      }
+      if (!isTroopBlockedTool(event.toolName)) {
+        return undefined;
+      }
+      return {
+        block: true,
+        reason: buildBlockedToolReason(
+          event.toolName,
+          host.getActiveOrWarmSnapshot(),
+          host.getLandingState(),
+        ),
       };
     });
   }
@@ -405,8 +720,11 @@ export function registerTroopOrchestratorHooksAndTools(
 
       if (params.action === "followup") {
         const started = await host.startFollowupRun(ctx, msg);
+        const stackNote = started.stackedOnBranch
+          ? ` Stacked on top of unapplied branch \`${started.stackedOnBranch}\` so prior wave commits are preserved.`
+          : "";
         return textResult(
-          `Started follow-up swarm run ${started.runId} (${started.taskCount} tasks, status: ${started.status}). Mid-run milestones will stream into chat and changes will auto-apply on completion.`,
+          `Started follow-up swarm run ${started.runId} (${started.taskCount} tasks, status: ${started.status}).${stackNote} Mid-run milestones will stream into chat and changes will auto-apply on completion.`,
           {
             ok: true,
             action: "followup",
@@ -559,6 +877,13 @@ export function registerTroopOrchestratorHooksAndTools(
         params.action === "stop";
       const ctrl = await host.getController(ctx, { allowTerminal });
       if (!ctrl) {
+        if (params.action === "stop" && host.isTroopSessionLocked()) {
+          host.clearController(ctx);
+          return textResult(
+            "Exited pi-troop session and restored direct editing/shell tools.",
+            { ok: true, action: "stop" },
+          );
+        }
         return textResult(
           `No pi-troop run available for action "${params.action}".`,
           { ok: false, action: params.action },
@@ -854,6 +1179,11 @@ export function registerTroopOrchestratorHooksAndTools(
             } catch {
               // Best-effort forced cleanup.
             }
+          }
+          try {
+            await ctrl.shutdown();
+          } catch {
+            // Ignore shutdown cleanup errors on stop.
           }
           host.clearController(ctx);
           return textResult(
