@@ -7,7 +7,6 @@ import type {
 import {
   TROOP_SUBCOMMAND_SPECS,
   formatAuditLogs,
-  formatContractReviewSummary,
   formatHelpText,
   formatPauseReasonMessage,
   formatStatusReport,
@@ -18,52 +17,20 @@ import {
 import { resolvePreferredWorkerExecutionMode } from "../src/config.ts";
 import {
   TroopController,
+  type CreateFromPlanInput,
   type TroopControllerOptions,
 } from "../src/controller.ts";
-import {
-  TroopLifecycleCoordinator,
-  applyAutoWithFallback,
-  resolveAppliedStrategy,
-} from "../src/extension/completion.ts";
-import {
-  handleConfigureCommand,
-  resolveRunEffectiveOverrides,
-  resolveRunEffectiveOverridesWithTrust,
-} from "../src/extension/configure-ui.ts";
-import {
-  buildFollowupContext,
-  computeLockedActiveTools,
-  isTroopActiveStatus,
-  isTroopLockableStatus,
-  registerTroopOrchestratorHooksAndTools,
-  resolveUnappliedCompletedBranch,
-} from "../src/extension/orchestrator-tools.ts";
-import {
-  runContractAmendmentGate,
-  runContractReviewGate,
-  runProposalsInteractiveLoop,
-} from "../src/extension/review-flows.ts";
-import {
-  emitTroopMilestone,
-  emitTroopWakeup,
-  registerTroopScrollbackRenderers,
-} from "../src/extension/scrollback.ts";
-import {
-  clipStrict,
-  extractSessionContextForScout,
-  sanitizeSingleLine,
-} from "../src/extension/session-context.ts";
-import { buildSingleAgentHandoffMessage } from "../src/extension/single-agent.ts";
-import { createTroopWidgetFactory } from "../src/extension/widget.ts";
+import { TroopLifecycleCoordinator } from "../src/extension/completion.ts";
+import { handleConfigureCommand } from "../src/extension/configure-ui.ts";
+import { registerTroopOrchestratorHooksAndTools } from "../src/extension/orchestrator-tools.ts";
+import { mergeBudgetState } from "../src/extension/scout-tool.ts";
+import { registerTroopScrollbackRenderers } from "../src/extension/scrollback.ts";
 import {
   formatError,
-  type ApplyIntegrationModeWithAuto,
-  type ApplyIntegrationResultLike,
-  type ExtensionFlowHooks,
   type PiTroopExtensionDeps,
-  type TroopCompletionSummaryLike,
   type TroopControllerLike,
 } from "../src/extension/types.ts";
+import { createTroopWidgetFactory } from "../src/extension/widget.ts";
 import { buildCleanGitEnv } from "../src/io.ts";
 import {
   FleetRunsPublisher,
@@ -75,20 +42,14 @@ import {
 } from "../src/runner/pi-subagents.ts";
 import { listRuns } from "../src/store.ts";
 import { resolveTaskByRef } from "../src/task-lookup.ts";
-import type { RunConfig, RunnerAdapter, ScoutDraft } from "../src/types.ts";
-import {
-  DEFAULT_RUN_CONFIG,
-  loadEffectiveConfig,
-  profilePlansByDefault,
-} from "../src/user-config.ts";
+import type { BudgetState, RunConfig, RunnerAdapter } from "../src/types.ts";
+import { DEFAULT_RUN_CONFIG } from "../src/user-config.ts";
 import type { DiffStatAndPatchResult } from "../src/worktree.ts";
 
 export type { PiTroopExtensionDeps, TroopControllerLike };
 
 const WIDGET_KEY = "pi-troop";
 const DEFAULT_SESSION_START_RETRY_DELAYS_MS: readonly number[] = [250, 1000];
-const MAX_FOLLOWUP_PRIOR_RUN_CHARS = 1200;
-const MAX_FOLLOWUP_SESSION_CONTEXT_CHARS = 3500;
 
 function isTransientSessionStartRpcError(err: unknown): boolean {
   if (err && typeof err === "object") {
@@ -130,12 +91,9 @@ function createDefaultDeps(): PiTroopExtensionDeps {
     registerRoles: (pi) => registerTroopRuntimeRoles(pi),
     createFleetPublisher: (sessionId) => new FleetRunsPublisher(sessionId),
     createRunner: (pi, opts) => new PiSubagentsAdapter(pi, opts),
-    startScout: async (goal, opts) => {
-      const res = await TroopController.startScout(goal, opts);
-      return {
-        controller: res.controller as unknown as TroopControllerLike,
-        draft: res.draft,
-      };
+    createFromPlan: async (plan, opts) => {
+      const ctrl = await TroopController.createFromPlan(plan, opts);
+      return ctrl as unknown as TroopControllerLike;
     },
     openActive: async (opts) => {
       const ctrl = await TroopController.openActive(opts);
@@ -158,51 +116,10 @@ function formatDiffResult(res: DiffStatAndPatchResult): string {
   return parts.join("\n\n") || "(no diff)";
 }
 
-function formatApplyResult(res: ApplyIntegrationResultLike): string {
-  if (!res.ok) {
-    return (
-      res.error ?? `Failed to apply integration branch (mode: ${res.mode}).`
-    );
-  }
-  const strategy = resolveAppliedStrategy(res);
-  const details: string[] = [];
-  const branch = res.targetBranch ?? res.branchName;
-  if (branch) details.push(`branch: ${branch}`);
-  const head = res.appliedHeadSha ?? res.headSha;
-  if (head) details.push(`head: ${head.slice(0, 8)}`);
-  if (res.fallbackReason) details.push(res.fallbackReason);
-  const suffix = details.length > 0 ? ` (${details.join(", ")})` : "";
-  return `Applied integration branch via ${strategy}${suffix}.`;
-}
-
-function requireContractReviewDraft(
-  ctx: ExtensionCommandContext,
-  ctrl: TroopControllerLike,
-  verb: "review" | "approve",
-): ScoutDraft | null {
-  const snap = ctrl.getSnapshot();
-  if (snap.run.status !== "contract_review") {
-    ctx.ui.notify(
-      `Cannot ${verb} contracts: run ${snap.run.id} is "${snap.run.status}" (expected "contract_review").`,
-      "error",
-    );
-    return null;
-  }
-  const draft = ctrl.getDraft?.();
-  if (!draft) {
-    ctx.ui.notify(
-      `Cannot ${verb} contracts: no persisted draft found for run ${snap.run.id}. Run /troop abort to discard this run.`,
-      "error",
-    );
-    return null;
-  }
-  return draft;
-}
-
 /**
- * Auto-selects the worker execution mode from runner capability (RFC-0003:
- * the `workerExecutionMode` knob is retired): `rpc_detached` when pi-subagents
- * advertises `suppressNotify`, otherwise the controller default (delegation).
+ * Auto-selects the worker execution mode from runner capability:
+ * `rpc_detached` when pi-subagents advertises `suppressNotify`, otherwise the
+ * controller default (`delegation`).
  */
 function withAutoWorkerExecutionMode(
   config: Partial<RunConfig>,
@@ -222,6 +139,21 @@ function withAutoWorkerExecutionMode(
   return mode === "rpc_detached"
     ? { ...config, workerExecutionMode: mode }
     : config;
+}
+
+function buildGoalShortcutPrompt(goal: string, plan: boolean): string {
+  if (plan) {
+    return [
+      `Use pi-troop to plan and orchestrate the following goal: ${goal}`,
+      "",
+      "Use `troop_scout` as needed for parallel read-only codebase research, then present the proposed contracts summary, phases, task DAG, and disjoint `ownedPaths` in chat and wait for my confirmation before calling `troop_dispatch`.",
+    ].join("\n");
+  }
+  return [
+    `Use pi-troop to orchestrate the following goal: ${goal}`,
+    "",
+    "Use `troop_scout` as needed for parallel read-only codebase research, then design the contracts and disjoint-ownership task DAG and call `troop_dispatch` (or edit directly if the change is small/coupled).",
+  ].join("\n");
 }
 
 export function createPiTroopExtension(
@@ -256,62 +188,8 @@ export function createPiTroopExtension(
       sessionGen: number;
     } | null = null;
     const runAutoApplyOverrides = new Map<string, boolean>();
-    const runDeclinedProjectCommands = new Set<string>();
-    let toolLockEngaged = false;
-    let savedOriginalTools: string[] | null = null;
-
-    function engageToolLock(): void {
-      const wasEngaged = toolLockEngaged;
-      toolLockEngaged = true;
-      if (savedOriginalTools !== null) {
-        return;
-      }
-      if (
-        typeof pi.getActiveTools !== "function" ||
-        typeof pi.setActiveTools !== "function"
-      ) {
-        return;
-      }
-      try {
-        const current = pi.getActiveTools();
-        if (!Array.isArray(current)) return;
-        const snapshot = [...current];
-        const locked = computeLockedActiveTools(snapshot);
-        pi.setActiveTools(locked);
-        savedOriginalTools = snapshot;
-      } catch {
-        // Keep toolLockEngaged = true so the tool_call guardrail remains active.
-        if (!wasEngaged) {
-          savedOriginalTools = null;
-        }
-      }
-    }
-
-    function releaseToolLock(): void {
-      const toRestore = savedOriginalTools;
-      toolLockEngaged = false;
-      savedOriginalTools = null;
-      if (toRestore !== null && typeof pi.setActiveTools === "function") {
-        try {
-          pi.setActiveTools([...toRestore]);
-        } catch {
-          // Ignore restore errors during shutdown or mock runtimes.
-        }
-      }
-    }
-
-    function syncToolLockForSnapshot(
-      snapshot: TroopStatusSnapshotLike | null,
-    ): void {
-      if (!snapshot || snapshot.run.status === "aborted") {
-        releaseToolLock();
-      } else if (
-        isTroopActiveStatus(snapshot.run.status) ||
-        (toolLockEngaged && isTroopLockableStatus(snapshot.run.status))
-      ) {
-        engageToolLock();
-      }
-    }
+    let preDispatchScoutBudget: BudgetState | null = null;
+    let lastAgentTurnMessageType: string | undefined;
 
     function getRunIdSafe(
       ctrl: TroopControllerLike | null,
@@ -327,7 +205,6 @@ export function createPiTroopExtension(
     function cleanupRunMetadata(runId: string | undefined): void {
       if (!runId) return;
       runAutoApplyOverrides.delete(runId);
-      runDeclinedProjectCommands.delete(runId);
     }
 
     function clearControllerRef(
@@ -347,7 +224,6 @@ export function createPiTroopExtension(
         }
       }
       lifecycle.clearWarmState();
-      releaseToolLock();
       refreshWidget(ctx, null);
     }
 
@@ -390,7 +266,6 @@ export function createPiTroopExtension(
         createTroopWidgetFactory(snapshot, { landing: effectiveLanding }),
         { placement: "belowEditor" },
       );
-      // Clear legacy footer status so it never duplicates or clips below the footer.
       ctx.ui.setStatus(WIDGET_KEY, undefined);
     }
 
@@ -407,67 +282,6 @@ export function createPiTroopExtension(
       }
       pendingStartupReconcile = null;
     }
-
-    const flowHooks: ExtensionFlowHooks = {
-      refreshWidget: (ctx, snapshot) => refreshWidget(ctx, snapshot),
-      syncAndRefresh: (ctx, snapshot) => {
-        if (snapshot && snapshot.run.status === "running") {
-          lifecycle.notifyPlanStarted(snapshot);
-        } else {
-          lifecycle.syncBaseline(snapshot, { markTerminalHandled: false });
-        }
-        syncToolLockForSnapshot(snapshot);
-        refreshWidget(ctx, snapshot);
-      },
-      clearController: (ctx, opts) => {
-        clearControllerRef(ctx, opts);
-      },
-      onRunSettled: async (ctx, ctrl) => {
-        const finalSnap = ctrl.getSnapshot();
-        if (
-          finalSnap.run.status === "completed" ||
-          finalSnap.run.status === "failed"
-        ) {
-          await lifecycle.handleTerminal(ctrl, finalSnap, ctx, {
-            autoApplyOverride: runAutoApplyOverrides.get(finalSnap.run.id),
-          });
-          return;
-        }
-        refreshWidget(ctx, finalSnap);
-        ctx.ui.notify(formatStatusReport(finalSnap), "warning");
-      },
-      handoffToSingleAgent: (
-        ctx,
-        { runId, goal, draft, automatic, omitSuggestedCommands },
-      ) => {
-        const rationale = sanitizeSingleLine(draft.swarmRecommendation.rationale);
-        emitTroopMilestone(pi, {
-          runId,
-          kind: "single_agent_routed",
-          title: automatic
-            ? "Routed to single-agent fast-path"
-            : "Switched to single-agent mode",
-          ...(rationale ? { detail: rationale } : {}),
-          integratedCount: 0,
-          totalTasks: draft.tasks.length,
-        });
-        emitTroopWakeup(
-          pi,
-          ctx,
-          buildSingleAgentHandoffMessage(goal, draft, {
-            omitSuggestedCommands: omitSuggestedCommands === true,
-          }),
-          {
-            runId,
-            goal,
-            status: "single_agent_routed",
-            integratedCount: 0,
-            totalTasks: draft.tasks.length,
-            failedCount: 0,
-          },
-        );
-      },
-    };
 
     function tryRegisterRoles(): void {
       if (rolesReg?.ok) return;
@@ -496,15 +310,6 @@ export function createPiTroopExtension(
     > {
       return {
         onStateChange: (snapshot) => {
-          if (snapshot.run.status === "aborted") {
-            releaseToolLock();
-          } else if (
-            controller &&
-            (isTroopActiveStatus(snapshot.run.status) ||
-              (toolLockEngaged && isTroopLockableStatus(snapshot.run.status)))
-          ) {
-            engageToolLock();
-          }
           lifecycle.handleStateChange(controller, snapshot, activeCtx);
         },
         onAlert: (message, level) => {
@@ -569,9 +374,9 @@ export function createPiTroopExtension(
         uiCtx.ui.setStatus(WIDGET_KEY, undefined);
       }
       runAutoApplyOverrides.clear();
-      runDeclinedProjectCommands.clear();
+      preDispatchScoutBudget = null;
+      lastAgentTurnMessageType = undefined;
       lifecycle.reset();
-      releaseToolLock();
       activeCtx = null;
     }
 
@@ -579,13 +384,21 @@ export function createPiTroopExtension(
       ctx: ExtensionContext,
       opts?: { allowTerminal?: boolean; silent?: boolean },
     ): Promise<TroopControllerLike | null> {
-      if (controller) return controller;
+      if (controller) {
+        if (!opts?.allowTerminal) {
+          const st = controller.getSnapshot().run.status;
+          if (st === "completed" || st === "failed" || st === "aborted") {
+            return null;
+          }
+        }
+        return controller;
+      }
       ensureSessionServices(ctx);
       const repoRoot = deps.resolveRepoRoot(ctx.cwd);
       if (!repoRoot || !runner) {
         if (!opts?.silent) {
           ctx.ui.notify(
-            "No active pi-troop run (not inside a Git repository).",
+            "No active pi-troop wave (not inside a Git repository).",
             "warning",
           );
         }
@@ -598,7 +411,6 @@ export function createPiTroopExtension(
         ...makeControllerCallbacks(),
       };
       let opened = await deps.openActive(openOpts);
-      const openedActive = Boolean(opened);
       if (!opened && opts?.allowTerminal) {
         opened = await deps.openLatestRun(openOpts);
       }
@@ -606,8 +418,8 @@ export function createPiTroopExtension(
         if (!opts?.silent) {
           ctx.ui.notify(
             opts?.allowTerminal
-              ? 'No pi-troop runs found in this repository. Start one with /troop "<goal>".'
-              : 'No active pi-troop run. Start one with /troop "<goal>".',
+              ? 'No pi-troop waves found in this repository. Ask Pi to dispatch a wave or run /troop "<goal>".'
+              : 'No active pi-troop wave. Ask Pi to dispatch a wave or run /troop "<goal>".',
             "warning",
           );
         }
@@ -617,9 +429,6 @@ export function createPiTroopExtension(
       controller = opened;
       const snap = controller.getSnapshot();
       lifecycle.syncBaseline(snap);
-      if (openedActive && isTroopLockableStatus(snap.run.status)) {
-        engageToolLock();
-      }
       if (snap.run.status !== "aborted" && snap.run.status !== "failed") {
         refreshWidget(ctx, snap);
       }
@@ -689,16 +498,13 @@ export function createPiTroopExtension(
           controller = opened;
           const snap = opened.getSnapshot();
           lifecycle.syncBaseline(snap);
-          if (isTroopLockableStatus(snap.run.status)) {
-            engageToolLock();
-          }
           refreshWidget(ctx, snap);
           if (
             snap.run.status === "paused" &&
             snap.run.pauseReason === "recovered"
           ) {
             ctx.ui.notify(
-              `Recovered pi-troop run ${snap.run.id} (paused). Run /troop status or /troop resume.`,
+              `Recovered pi-troop wave ${snap.run.id} (paused). Run /troop status or ask Pi to resume.`,
               "info",
             );
           } else if (
@@ -744,10 +550,93 @@ export function createPiTroopExtension(
         }
         clearPendingStartupReconcile();
         ctx.ui.notify(
-          `pi-troop failed to reconcile active run: ${formatError(err)}`,
+          `pi-troop failed to reconcile active wave: ${formatError(err)}`,
           "error",
         );
       }
+    }
+
+    async function dispatchFromPlan(
+      ctx: ExtensionContext,
+      plan: CreateFromPlanInput,
+      opts: {
+        config: Partial<RunConfig>;
+        baseRef?: string;
+        autoApplyOverride?: boolean;
+      },
+    ): Promise<TroopControllerLike> {
+      activeCtx = ctx;
+      ensureSessionServices(ctx);
+      const repoRoot = deps.resolveRepoRoot(ctx.cwd);
+      if (!repoRoot) {
+        throw new Error(
+          "pi-troop requires a Git repository (could not resolve repo root from cwd).",
+        );
+      }
+      if (!rolesReg?.ok || !runner) {
+        throw new Error(
+          rolesReg?.error?.message ??
+            "pi-subagents runtime roles unavailable",
+        );
+      }
+
+      if (controller) {
+        const prevSnap = controller.getSnapshot();
+        const prevStatus = prevSnap.run.status;
+        if (
+          prevStatus !== "completed" &&
+          prevStatus !== "failed" &&
+          prevStatus !== "aborted"
+        ) {
+          throw new Error(
+            `Active pi-troop wave "${prevSnap.run.id}" (${prevStatus}) already exists in this repository. Use troop_update to evolve it or /troop stop first.`,
+          );
+        }
+        await shutdownAndClearController(ctx, controller);
+      } else if (lifecycle.getWarmSnapshot() || lifecycle.getLandingState()) {
+        lifecycle.clearWarmState();
+        refreshWidget(ctx, null);
+      }
+
+      const initialBudget = preDispatchScoutBudget
+        ? { ...preDispatchScoutBudget }
+        : undefined;
+      preDispatchScoutBudget = null;
+
+      let startedCtrl: TroopControllerLike;
+      try {
+        startedCtrl = await deps.createFromPlan(plan, {
+          repoRoot,
+          cwd: ctx.cwd,
+          runner,
+          config: withAutoWorkerExecutionMode(opts.config, runner),
+          ...(opts.baseRef ? { baseRef: opts.baseRef } : {}),
+          ...(initialBudget ? { initialBudget } : {}),
+          ...makeControllerCallbacks(),
+        });
+      } catch (err) {
+        if (initialBudget) {
+          preDispatchScoutBudget = mergeBudgetState(
+            preDispatchScoutBudget,
+            initialBudget,
+          );
+        }
+        throw err;
+      }
+
+      clearPendingStartupReconcile();
+      controller = startedCtrl;
+      const startedSnap = startedCtrl.getSnapshot();
+      lifecycle.beginNewRun(startedSnap.run.id);
+      runAutoApplyOverrides.set(
+        startedSnap.run.id,
+        opts.autoApplyOverride ??
+          opts.config.autoApply ??
+          DEFAULT_RUN_CONFIG.autoApply,
+      );
+      lifecycle.notifyPlanStarted(startedSnap);
+      refreshWidget(ctx, startedSnap);
+      return startedCtrl;
     }
 
     async function executeUndo(
@@ -768,7 +657,7 @@ export function createPiTroopExtension(
           ? `\nManual command: ${res.manualCommand}`
           : "";
         ctx.ui.notify(
-          `Could not undo run ${snap.run.id}: ${res.error ?? "preconditions not met"}.${manual}`,
+          `Could not undo wave ${snap.run.id}: ${res.error ?? "preconditions not met"}.${manual}`,
           "warning",
         );
         return;
@@ -806,302 +695,27 @@ export function createPiTroopExtension(
       }
       await shutdownAndClearController(ctx, ctrl);
       ctx.ui.notify(
-        `Stopped pi-troop run ${snap.run.id}${force ? " (cleaned worktrees & branches)" : ""}.`,
+        `Stopped pi-troop wave ${snap.run.id}${force ? " (cleaned worktrees & branches)" : ""}.`,
         "warning",
       );
     }
 
-    async function executeApply(
-      ctx: ExtensionContext,
-      ctrl: TroopControllerLike,
-      requestedMode?: ApplyIntegrationModeWithAuto,
-      requestedBranchName?: string,
-    ): Promise<void> {
-      let mode = requestedMode;
-      let branchName = requestedBranchName;
-      if (!mode) {
-        if (ctx.hasUI) {
-          const selected = await ctx.ui.select("Apply integration branch", [
-            "auto",
-            "ff",
-            "merge",
-            "cherry-pick",
-            "branch",
-          ]);
-          if (!selected) return;
-          mode = selected as ApplyIntegrationModeWithAuto;
-        } else {
-          mode = "ff";
-        }
-      }
-      if (mode === "branch" && !branchName && ctx.hasUI) {
-        const entered = await ctx.ui.input(
-          "Target branch name",
-          "review/troop-result",
-        );
-        if (!entered || !entered.trim()) return;
-        branchName = entered.trim();
-      }
-
-      const res =
-        mode === "auto"
-          ? await applyAutoWithFallback(ctrl)
-          : await ctrl.apply(mode, branchName);
-      const freshSnap = ctrl.getSnapshot();
-
-      if (res.ok) {
-        const strategy = resolveAppliedStrategy(res);
-        if (
-          strategy === "ff" ||
-          strategy === "merge" ||
-          strategy === "cherry-pick"
-        ) {
-          lifecycle.setLandingState({
-            runId: freshSnap.run.id,
-            status: "applied",
-            strategyUsed: strategy,
-            targetBranch:
-              res.targetBranch ?? res.branchName ?? freshSnap.run.targetBranch,
-            preApplyHeadSha:
-              res.preApplyHeadSha ??
-              freshSnap.run.preApplyHeadSha ??
-              freshSnap.run.baseCommit,
-            appliedHeadSha:
-              res.appliedHeadSha ??
-              res.headSha ??
-              freshSnap.run.appliedHeadSha ??
-              freshSnap.run.expectedIntegrationSha,
-          });
-        } else if (strategy === "branch") {
-          lifecycle.setLandingState({
-            runId: freshSnap.run.id,
-            status: "fallback_branch",
-            strategyUsed: "branch",
-            branchName:
-              res.branchName ?? branchName ?? freshSnap.run.integrationBranch,
-            fallbackReason: res.fallbackReason,
-            appliedHeadSha: res.appliedHeadSha ?? res.headSha,
-          });
-        }
-        refreshWidget(ctx, freshSnap);
-      } else {
-        const prevLanding = lifecycle.getLandingState();
-        const alreadyApplied =
-          prevLanding?.runId === freshSnap.run.id &&
-          prevLanding.status === "applied";
-        if (!alreadyApplied) {
-          lifecycle.setLandingState({
-            runId: freshSnap.run.id,
-            status: "failed",
-            error:
-              res.error ??
-              `Failed to apply integration branch (mode: ${res.mode}).`,
-            branchName: freshSnap.run.integrationBranch,
-          });
-        }
-        refreshWidget(ctx, freshSnap);
-      }
-
-      ctx.ui.notify(formatApplyResult(res), res.ok ? "info" : "error");
-    }
-
-    async function startFollowupRun(
-      ctx: ExtensionContext,
-      message: string,
-    ): Promise<{
-      runId: string;
-      status: string;
-      taskCount: number;
-      stackedOnBranch?: string;
-    }> {
-      activeCtx = ctx;
-      ensureSessionServices(ctx);
-      const repoRoot = deps.resolveRepoRoot(ctx.cwd);
-      if (!repoRoot) {
-        throw new Error(
-          "pi-troop requires a Git repository (could not resolve repo root from cwd).",
-        );
-      }
-      if (!rolesReg?.ok || !runner) {
-        throw new Error(
-          rolesReg?.error?.message ??
-            "pi-subagents runtime roles unavailable",
-        );
-      }
-
-      const prevCtrl = controller;
-      const prevWarm = lifecycle.getWarmSnapshot();
-      const prevSnap = prevCtrl ? prevCtrl.getSnapshot() : prevWarm;
-      const prevLanding = lifecycle.getLandingState();
-
-      if (prevCtrl) {
-        const prevStatus = prevCtrl.getSnapshot().run.status;
-        if (
-          prevStatus !== "completed" &&
-          prevStatus !== "failed" &&
-          prevStatus !== "aborted"
-        ) {
-          throw new Error(
-            `Cannot start a follow-up swarm while run ${prevCtrl.getSnapshot().run.id} is "${prevStatus}". Steer the active run or stop it first.`,
-          );
-        }
-      }
-
-      // Collect warm follow-up context and any unapplied review/integration branch
-      // BEFORE tearing down the previous controller.
-      const stackedBaseRef = resolveUnappliedCompletedBranch(
-        prevSnap,
-        prevLanding,
-      );
-
-      let prevSummary: TroopCompletionSummaryLike | undefined;
-      if (
-        prevCtrl &&
-        prevSnap &&
-        prevSnap.run.status !== "aborted" &&
-        typeof prevCtrl.getCompletionSummary === "function"
-      ) {
-        try {
-          prevSummary = await prevCtrl.getCompletionSummary();
-        } catch {
-          // Best-effort warm summary; fall back to snapshot fields.
-        }
-      }
-
-      const followupContext =
-        prevSnap && prevSnap.run.status !== "aborted"
-          ? buildFollowupContext(prevSnap, prevSummary, stackedBaseRef)
-          : undefined;
-
-      // Enforce two-tier untrusted project shell command trust checks before tearing down warm state.
-      const mergedConfig = await resolveRunEffectiveOverrides(
-        ctx,
-        repoRoot,
-        {},
-        deps.userConfigOpts,
-      );
-
-      // Tear down previous terminal controller (shutdown() does not delete git branches,
-      // so stackedBaseRef stays intact for Wave 2 to resolve baseCommit).
-      if (prevCtrl) {
-        const prevRunId = getRunIdSafe(prevCtrl);
-        cleanupRunMetadata(prevRunId);
-        try {
-          await prevCtrl.shutdown?.();
-        } catch {
-          // Best-effort shutdown before starting follow-up wave.
-        }
-        controller = null;
-        lifecycle.clearWarmState();
-        refreshWidget(ctx, null);
-      } else if (lifecycle.getWarmSnapshot() || lifecycle.getLandingState()) {
-        lifecycle.clearWarmState();
-        refreshWidget(ctx, null);
-      }
-
-      const prevGoal = prevSnap?.run.goal ?? prevWarm?.run.goal;
-      const goal = prevGoal
-        ? `Follow-up to "${prevGoal}": ${message}`
-        : message;
-
-      const recentChatContext = extractSessionContextForScout(ctx, {
-        maxChars: 1800,
-        maxMessages: 6,
-      });
-      const followupSessionContextParts: string[] = [];
-      if (!followupContext && prevWarm) {
-        const sanitizedGoal = sanitizeSingleLine(prevWarm.run.goal);
-        const taskSummary = prevWarm.tasks
-          .slice(0, 12)
-          .map(
-            (t) =>
-              `${sanitizeSingleLine(t.id)} [${sanitizeSingleLine(t.status)}] ${sanitizeSingleLine(t.title)}`,
-          )
-          .join("; ");
-        const priorRunHeader = clipStrict(
-          `Prior run (${sanitizeSingleLine(prevWarm.run.id)}, ${sanitizeSingleLine(prevWarm.run.status)}): ${sanitizedGoal}${taskSummary ? `\nPrior tasks: ${taskSummary}` : ""}`,
-          MAX_FOLLOWUP_PRIOR_RUN_CHARS,
-        );
-        if (priorRunHeader) {
-          followupSessionContextParts.push(priorRunHeader);
-        }
-      }
-      if (recentChatContext) {
-        followupSessionContextParts.push(recentChatContext);
-      }
-      const followupSessionContext =
-        followupSessionContextParts.length > 0
-          ? clipStrict(
-              followupSessionContextParts.join("\n\n"),
-              MAX_FOLLOWUP_SESSION_CONTEXT_CHARS,
-            )
-          : undefined;
-
-      let startedCtrl: TroopControllerLike;
-      let draft: ScoutDraft;
-      engageToolLock();
-      try {
-        const res = await deps.startScout(goal, {
-          repoRoot,
-          cwd: ctx.cwd,
-          runner,
-          config: withAutoWorkerExecutionMode(mergedConfig, runner),
-          ...(stackedBaseRef ? { baseRef: stackedBaseRef } : {}),
-          ...(followupContext ? { followupContext } : {}),
-          ...(followupSessionContext
-            ? { sessionContext: followupSessionContext }
-            : {}),
-          ...makeControllerCallbacks(),
-        });
-        startedCtrl = res.controller;
-        draft = res.draft;
-      } catch (err) {
-        if (!controller && !lifecycle.getWarmSnapshot()) {
-          releaseToolLock();
-        }
-        throw err;
-      }
-      clearPendingStartupReconcile();
-      controller = startedCtrl;
-      const initialSnap = startedCtrl.getSnapshot();
-      lifecycle.beginNewRun(initialSnap.run.id);
-      runAutoApplyOverrides.set(
-        initialSnap.run.id,
-        mergedConfig.autoApply ?? DEFAULT_RUN_CONFIG.autoApply,
-      );
-      lifecycle.syncBaseline(initialSnap);
-      syncToolLockForSnapshot(initialSnap);
-      refreshWidget(ctx, initialSnap);
-
-      try {
-        await startedCtrl.approveAndFreeze(draft);
-      } catch (err) {
-        try {
-          await startedCtrl.abort();
-        } catch {
-          // Best-effort abort of failed contract freeze.
-        }
-        try {
-          await startedCtrl.clean({ deleteBranches: true });
-        } catch {
-          // Best-effort cleanup of scout draft artifacts.
-        }
-        await shutdownAndClearController(ctx, startedCtrl);
-        throw err;
-      }
-      const startedSnap = startedCtrl.getSnapshot();
-      lifecycle.notifyPlanStarted(startedSnap);
-      syncToolLockForSnapshot(startedSnap);
-      refreshWidget(ctx, startedSnap);
-      return {
-        runId: startedSnap.run.id,
-        status: startedSnap.run.status,
-        taskCount: startedSnap.tasks.length,
-        ...(stackedBaseRef ? { stackedOnBranch: stackedBaseRef } : {}),
-      };
-    }
-
     registerTroopOrchestratorHooksAndTools(pi, {
+      resolveRepoRoot: (cwd) => deps.resolveRepoRoot(cwd),
+      getUserConfigOpts: () => deps.userConfigOpts,
+      ensureRunner: (ctx) => {
+        activeCtx = ctx;
+        ensureSessionServices(ctx);
+        if (!rolesReg?.ok || !runner) {
+          return {
+            runner: null,
+            rolesError:
+              rolesReg?.error?.message ??
+              "pi-subagents runtime roles unavailable",
+          };
+        }
+        return { runner };
+      },
       getActiveOrWarmSnapshot: () => {
         if (controller) {
           return controller.getSnapshot();
@@ -1110,10 +724,39 @@ export function createPiTroopExtension(
       },
       getLandingState: () => lifecycle.getLandingState(),
       recordLandingState: (state) => lifecycle.setLandingState(state),
-      isTroopSessionLocked: () => toolLockEngaged,
       getController: (ctx, opts) => {
         activeCtx = ctx;
         return ensureController(ctx, { ...opts, silent: true });
+      },
+      dispatchFromPlan,
+      recordScoutUsage: (delta) => {
+        // Pre-dispatch scout usage is accumulated and seeded into the next createFromPlan call.
+        const activeSnap = controller?.getSnapshot();
+        const hasActiveWave =
+          activeSnap &&
+          activeSnap.run.status !== "completed" &&
+          activeSnap.run.status !== "failed" &&
+          activeSnap.run.status !== "aborted";
+        if (!hasActiveWave) {
+          preDispatchScoutBudget = mergeBudgetState(
+            preDispatchScoutBudget,
+            delta,
+          );
+        }
+      },
+      suppressWakeupForRunId: (runId) =>
+        lifecycle.suppressWakeupForRunId(runId),
+      handleTerminal: (ctrl, snapshot, ctx, opts) =>
+        lifecycle.handleTerminal(ctrl, snapshot, ctx, opts),
+      clearHandledPauseKey: () => lifecycle.clearHandledPauseKey(),
+      emitPlanUpdatedMilestone: (runId, title, detail, counts) =>
+        lifecycle.emitPlanUpdatedMilestone(runId, title, detail, counts),
+      recordTurnOrigin: (messageType) => {
+        lastAgentTurnMessageType = messageType;
+      },
+      isAutonomousTurn: (ctx) => {
+        if (!ctx.hasUI) return true;
+        return lastAgentTurnMessageType === "custom";
       },
       refreshWidget: (ctx, snapshot) => refreshWidget(ctx, snapshot),
       syncAndRefresh: (ctx, snapshot) => {
@@ -1122,249 +765,14 @@ export function createPiTroopExtension(
         } else {
           lifecycle.syncBaseline(snapshot, { markTerminalHandled: false });
         }
-        syncToolLockForSnapshot(snapshot);
         refreshWidget(ctx, snapshot);
       },
       clearController: (ctx) => {
         clearControllerRef(ctx);
       },
-      startFollowupRun,
       emitUndoMilestone: (runId, res) =>
         lifecycle.emitUndoMilestone(runId, res),
     });
-
-    async function resumeIfStillPaused(
-      ctx: ExtensionCommandContext,
-      ctrl: TroopControllerLike,
-    ): Promise<void> {
-      const snap = ctrl.getSnapshot();
-      if (snap.run.status !== "paused") {
-        refreshWidget(ctx, snap);
-        return;
-      }
-      try {
-        await ctrl.resume({});
-        refreshWidget(ctx, ctrl.getSnapshot());
-        ctx.ui.notify(`Resumed run ${snap.run.id}.`, "info");
-      } catch (err) {
-        refreshWidget(ctx, ctrl.getSnapshot());
-        ctx.ui.notify(
-          `Run ${snap.run.id} is still paused: ${formatError(err)}`,
-          "warning",
-        );
-      }
-    }
-
-    async function runBareTroopHub(ctx: ExtensionCommandContext): Promise<void> {
-      if (!ctx.hasUI) {
-        ctx.ui.notify(formatHelpText(), "info");
-        return;
-      }
-      const ctrl = await ensureController(ctx, {
-        allowTerminal: true,
-        silent: true,
-      });
-      if (!ctrl) {
-        ctx.ui.notify(formatHelpText(), "info");
-        return;
-      }
-
-      const snap = ctrl.getSnapshot();
-      const { run } = snap;
-      const landing = lifecycle.getLandingState();
-      const pendingProposals = snap.pendingProposalsCount ?? 0;
-      const pendingBlockers = snap.pendingContractBlockersCount ?? 0;
-      const failedTask = snap.tasks.find((t) => t.status === "failed");
-      const actions = new Map<string, () => Promise<void>>();
-      const add = (label: string, fn: () => Promise<void>) => {
-        actions.set(label, fn);
-      };
-
-      if (run.status === "contract_review") {
-        add("Review contracts", async () => {
-          const draft = requireContractReviewDraft(ctx, ctrl, "review");
-          if (!draft) return;
-          const hubRepoRoot = deps.resolveRepoRoot(ctx.cwd);
-          const omitSuggestedCommands =
-            runDeclinedProjectCommands.has(run.id) ||
-            Boolean(
-              hubRepoRoot &&
-                loadEffectiveConfig(hubRepoRoot, deps.userConfigOpts)
-                  .untrustedProjectShellCommands,
-            );
-          await runContractReviewGate(
-            ctx,
-            ctrl,
-            draft,
-            {
-              mode: "plan",
-              yes: false,
-              autoApply: run.config.autoApply,
-              omitSuggestedCommands,
-            },
-            flowHooks,
-          );
-        });
-      }
-
-      if (run.status === "paused") {
-        const reason = run.pauseReason;
-        if (reason === "budget_exceeded") {
-          const cap = run.config.maxBudgetUsd ?? run.budget.estimatedCostUsd;
-          for (const inc of [5, 10]) {
-            add(`+$${inc} & Resume`, async () => {
-              await ctrl.resume({
-                maxBudgetUsd: Math.round((cap + inc) * 100) / 100,
-              });
-              refreshWidget(ctx, ctrl.getSnapshot());
-              ctx.ui.notify(
-                `Raised budget cap to $${(cap + inc).toFixed(2)} and resumed run ${run.id}.`,
-                "info",
-              );
-            });
-          }
-        }
-        if (reason === "proposal_review" || pendingProposals > 0) {
-          add("Review proposals", async () => {
-            await runProposalsInteractiveLoop(ctx, ctrl, flowHooks);
-            const after = ctrl.getSnapshot();
-            if ((after.pendingProposalsCount ?? 0) === 0) {
-              await resumeIfStillPaused(ctx, ctrl);
-            }
-          });
-        }
-        if (reason === "contract_amendment" || pendingBlockers > 0) {
-          add("Review contract amendment", async () => {
-            await runContractAmendmentGate(
-              ctx,
-              ctrl,
-              { manual: false },
-              flowHooks,
-            );
-            const after = ctrl.getSnapshot();
-            if ((after.pendingContractBlockersCount ?? 0) === 0) {
-              await resumeIfStillPaused(ctx, ctrl);
-            }
-          });
-        }
-        if (failedTask && reason !== "integrity_error") {
-          add(`Retry ${failedTask.id} with hint`, async () => {
-            const hint = await ctx.ui.input(
-              `Hint for retrying ${failedTask.id} (optional)`,
-              "What should the worker do differently?",
-            );
-            if (hint === undefined) return;
-            const trimmed = hint.trim();
-            await ctrl.retryTask(
-              failedTask.id,
-              trimmed.length > 0 ? { hint: trimmed } : undefined,
-            );
-            ctx.ui.notify(
-              `Task ${failedTask.id} reset and queued for retry.`,
-              "info",
-            );
-            await resumeIfStillPaused(ctx, ctrl);
-          });
-          add(`Skip ${failedTask.id} & continue`, async () => {
-            await ctrl.skipTask(failedTask.id, { unblockDependents: false });
-            ctx.ui.notify(`Skipped task ${failedTask.id}.`, "info");
-            await resumeIfStillPaused(ctx, ctrl);
-          });
-        }
-        if (
-          reason === "final_verify_failed" ||
-          reason === "verifier_escalation"
-        ) {
-          add("Diagnose & remediate", async () => {
-            ctx.ui.notify("Running read-only scout diagnosis...", "info");
-            const draft = await ctrl.diagnose();
-            ctx.ui.notify(formatContractReviewSummary(draft), "info");
-            const ok = await ctx.ui.confirm(
-              "Apply remediation tasks & resume?",
-              `Add ${draft.tasks.length} remediation task(s) from diagnosis and resume the run?`,
-            );
-            if (!ok) return;
-            const added = await ctrl.applyDiagnosis(draft);
-            ctx.ui.notify(
-              `Added ${added.length} remediation task(s).`,
-              "info",
-            );
-            await resumeIfStillPaused(ctx, ctrl);
-          });
-        }
-      }
-
-      add("Status", async () => {
-        refreshWidget(ctx, snap);
-        ctx.ui.notify(formatStatusReport(snap), "info");
-      });
-      add("Diff", async () => {
-        const diffOut = await ctrl.diff();
-        ctx.ui.notify(formatDiffResult(diffOut), "info");
-      });
-      if (run.status === "paused") {
-        add("Logs", async () => {
-          const events = ctrl.getRecentAuditEvents(20);
-          ctx.ui.notify(formatAuditLogs(events, { runId: run.id }), "info");
-        });
-        if (run.pauseReason !== "integrity_error") {
-          add("Resume", async () => {
-            await ctrl.resume({});
-            refreshWidget(ctx, ctrl.getSnapshot());
-            ctx.ui.notify(`Resumed run ${run.id}.`, "info");
-          });
-        }
-      } else if (
-        run.status === "running" ||
-        run.status === "verifying_final"
-      ) {
-        if (pendingProposals > 0) {
-          add("Review proposals", async () => {
-            await runProposalsInteractiveLoop(ctx, ctrl, flowHooks);
-          });
-        }
-        add("Pause", async () => {
-          await ctrl.pause({ stopActive: false, reason: "user" });
-          refreshWidget(ctx, ctrl.getSnapshot());
-          ctx.ui.notify(
-            `Pausing run ${run.id} (draining active workers).`,
-            "info",
-          );
-        });
-      }
-      if (run.status === "completed") {
-        const isApplied =
-          (landing?.runId === run.id && landing.status === "applied") ||
-          Boolean(run.appliedHeadSha);
-        if (isApplied) {
-          add("Undo", () => executeUndo(ctx, ctrl));
-        } else {
-          add("Apply", () => executeApply(ctx, ctrl, "auto"));
-        }
-      }
-      if (run.status !== "aborted") {
-        add("Stop", () => executeStop(ctx, ctrl, false));
-      }
-      add("Configure", () =>
-        handleConfigureCommand(
-          ctx,
-          { kind: "configure", action: "wizard" },
-          deps.resolveRepoRoot(ctx.cwd),
-          deps.userConfigOpts,
-        ),
-      );
-      add("Help", async () => {
-        ctx.ui.notify(formatHelpText(), "info");
-      });
-
-      const title =
-        run.status === "paused"
-          ? `pi-troop [${run.id}] ${formatPauseReasonMessage(run.pauseReason, snap)}`
-          : `pi-troop [${run.id}: ${run.status}]`;
-      const choice = await ctx.ui.select(title, [...actions.keys()]);
-      if (!choice) return;
-      await actions.get(choice)?.();
-    }
 
     pi.on("session_start", async (_event, ctx: ExtensionContext) => {
       if (activeCtx !== null) {
@@ -1394,7 +802,7 @@ export function createPiTroopExtension(
     });
 
     pi.registerCommand("troop", {
-      description: "Orchestrate and inspect pi-troop contract-first swarms",
+      description: "Inspect or control pi-troop waves (or prompt Pi to orchestrate a goal)",
       getArgumentCompletions(argumentPrefix: string) {
         if (/\s/.test(argumentPrefix.trimStart())) {
           return null;
@@ -1411,9 +819,21 @@ export function createPiTroopExtension(
       async handler(args: string, ctx: ExtensionCommandContext) {
         activeCtx = ctx;
         const trimmedArgs = args.trim();
+
+        // Bare /troop: show active wave status when active, or help when idle (no modal hub).
         if (trimmedArgs.length === 0) {
           try {
-            await runBareTroopHub(ctx);
+            const ctrl = await ensureController(ctx, {
+              allowTerminal: false,
+              silent: true,
+            });
+            if (ctrl) {
+              const snap = ctrl.getSnapshot();
+              refreshWidget(ctx, snap);
+              ctx.ui.notify(formatStatusReport(snap), "info");
+            } else {
+              ctx.ui.notify(formatHelpText(), "info");
+            }
           } catch (err) {
             ctx.ui.notify(`pi-troop error: ${formatError(err)}`, "error");
           }
@@ -1428,7 +848,7 @@ export function createPiTroopExtension(
         }
 
         if (cmd.kind === "help") {
-          ctx.ui.notify(formatHelpText({ all: cmd.all }), "info");
+          ctx.ui.notify(formatHelpText(), "info");
           return;
         }
 
@@ -1449,217 +869,90 @@ export function createPiTroopExtension(
           return;
         }
 
-        ensureSessionServices(ctx);
-
-        try {
-          if (cmd.kind === "plan" || cmd.kind === "run") {
-            const repoRoot = deps.resolveRepoRoot(ctx.cwd);
-            if (!repoRoot) {
-              ctx.ui.notify(
-                "pi-troop requires a Git repository (could not resolve repo root from cwd).",
-                "error",
-              );
-              return;
-            }
-            if (!rolesReg?.ok || !runner) {
-              ctx.ui.notify(
-                `pi-troop cannot start: ${rolesReg?.error?.message ?? "pi-subagents runtime roles unavailable"}`,
-                "error",
-              );
-              return;
-            }
-
-            const {
-              overrides: mergedConfig,
-              projectCommandsDeclined,
-            } = await resolveRunEffectiveOverridesWithTrust(
-              ctx,
-              repoRoot,
-              cmd.configOverrides,
-              deps.userConfigOpts,
-              { trustProjectCommands: cmd.trustProjectCommands === true },
-            );
-
-            if (controller) {
-              const prevStatus = controller.getSnapshot().run.status;
-              if (
-                prevStatus === "completed" ||
-                prevStatus === "failed" ||
-                prevStatus === "aborted"
-              ) {
-                await shutdownAndClearController(ctx, controller);
-              }
-            } else if (
-              lifecycle.getWarmSnapshot() ||
-              lifecycle.getLandingState()
-            ) {
-              lifecycle.clearWarmState();
-              refreshWidget(ctx, null);
-            }
-            // `thorough` (planByDefault) gates interactive goal runs on contract
-            // review unless --yes was passed explicitly. Headless runs never gate.
-            const mode: "plan" | "run" =
-              cmd.kind === "run" &&
-              ctx.hasUI &&
-              cmd.yes &&
-              cmd.explicitYes !== true &&
-              profilePlansByDefault(mergedConfig.profile)
-                ? "plan"
-                : cmd.kind;
-
-            ctx.ui.notify("Scouting repository...", "info");
-            const sessionContext = extractSessionContextForScout(ctx);
-            let startedCtrl: TroopControllerLike;
-            let draft: ScoutDraft;
-            engageToolLock();
-            try {
-              const res = await deps.startScout(cmd.goal, {
-                repoRoot,
-                cwd: ctx.cwd,
-                runner,
-                config: withAutoWorkerExecutionMode(mergedConfig, runner),
-                ...(sessionContext ? { sessionContext } : {}),
-                ...makeControllerCallbacks(),
-              });
-              startedCtrl = res.controller;
-              draft = res.draft;
-            } catch (err) {
-              if (!controller && !lifecycle.getWarmSnapshot()) {
-                releaseToolLock();
-              }
-              throw err;
-            }
-            clearPendingStartupReconcile();
-            controller = startedCtrl;
-            const startedSnap = startedCtrl.getSnapshot();
-            lifecycle.beginNewRun(startedSnap.run.id);
-            runAutoApplyOverrides.set(
-              startedSnap.run.id,
-              mergedConfig.autoApply ?? DEFAULT_RUN_CONFIG.autoApply,
-            );
-            if (projectCommandsDeclined) {
-              runDeclinedProjectCommands.add(startedSnap.run.id);
-            }
-            flowHooks.syncAndRefresh(ctx, startedSnap);
-
-            await runContractReviewGate(
-              ctx,
-              startedCtrl,
-              draft,
-              {
-                mode,
-                yes: mode === "run" && cmd.kind === "run" ? cmd.yes : false,
-                autoApply:
-                  mergedConfig.autoApply ?? DEFAULT_RUN_CONFIG.autoApply,
-                forceSwarm: cmd.forceSwarm === true,
-                omitSuggestedCommands: projectCommandsDeclined,
-              },
-              flowHooks,
+        if (cmd.kind === "goal") {
+          if (!ctx.hasUI) {
+            ctx.ui.notify(
+              'In headless mode, pass your goal directly as the `pi -p` prompt instead of `/troop "<goal>"`. Pi will invoke `troop_scout` and `troop_dispatch` directly.',
+              "error",
             );
             return;
           }
+          const prompt = buildGoalShortcutPrompt(cmd.goal, cmd.plan);
+          if (typeof pi.sendUserMessage === "function") {
+            pi.sendUserMessage(prompt, { deliverAs: "followUp" });
+          } else {
+            ctx.ui.notify(
+              "pi.sendUserMessage is unavailable in this Pi runtime; send your goal directly in chat.",
+              "error",
+            );
+          }
+          return;
+        }
 
+        ensureSessionServices(ctx);
+
+        try {
           const allowTerminal =
             cmd.kind === "status" ||
             cmd.kind === "diff" ||
-            cmd.kind === "apply" ||
             cmd.kind === "undo" ||
-            cmd.kind === "stop" ||
-            cmd.kind === "clean";
+            cmd.kind === "stop";
           const ctrl = await ensureController(ctx, {
             allowTerminal,
-            ...(cmd.kind === "stop" &&
-            (toolLockEngaged || lifecycle.getWarmSnapshot())
+            ...(cmd.kind === "stop" && lifecycle.getWarmSnapshot()
               ? { silent: true }
               : {}),
           });
           if (!ctrl) {
-            if (
-              cmd.kind === "stop" &&
-              (toolLockEngaged || lifecycle.getWarmSnapshot())
-            ) {
-              flowHooks.clearController(ctx);
-              ctx.ui.notify(
-                "Exited pi-troop session and restored default tools.",
-                "info",
-              );
+            if (cmd.kind === "stop" && lifecycle.getWarmSnapshot()) {
+              clearControllerRef(ctx);
+              ctx.ui.notify("Cleared warm pi-troop wave state.", "info");
             }
             return;
           }
 
           switch (cmd.kind) {
-            case "approve": {
-              const draft = requireContractReviewDraft(ctx, ctrl, "approve");
-              if (!draft) break;
-              try {
-                await ctrl.approveAndFreeze(draft);
-              } catch (err) {
-                refreshWidget(ctx, ctrl.getSnapshot());
-                ctx.ui.notify(
-                  ctx.hasUI
-                    ? `Contract freeze failed: ${formatError(err)}. Run bare /troop to review/edit the draft, or /troop abort.`
-                    : `Contract freeze failed: ${formatError(err)}. Run /troop abort to discard the draft.`,
-                  "error",
-                );
-                break;
-              }
-              const nextSnap = ctrl.getSnapshot();
-              flowHooks.syncAndRefresh(ctx, nextSnap);
-              ctx.ui.notify(
-                `Swarm ${nextSnap.run.id} approved and running. Milestones will stream into chat and changes will auto-apply on completion.`,
-                "info",
-              );
-              break;
-            }
-
             case "status": {
               const snap = ctrl.getSnapshot();
-              if (cmd.taskId !== undefined) {
-                const resolved = resolveTaskByRef(snap.tasks, cmd.taskId);
-                if (!resolved.ok) {
-                  ctx.ui.notify(resolved.error, "error");
-                  break;
-                }
-                const inspection = ctrl.inspectTask(resolved.task.id);
-                ctx.ui.notify(formatTaskInspection(inspection), "info");
-                break;
+              if (snap.run.status !== "aborted" && snap.run.status !== "failed") {
+                refreshWidget(ctx, snap);
               }
               if (cmd.logs) {
-                const events = ctrl.getRecentAuditEvents(cmd.limit);
+                const limit = cmd.limit ?? 20;
+                const events = ctrl.getRecentAuditEvents(limit);
                 ctx.ui.notify(
-                  formatAuditLogs(events, {
-                    runId: snap.run.id,
-                    limit: cmd.limit,
-                  }),
+                  formatAuditLogs(events, { runId: snap.run.id, limit }),
                   "info",
                 );
                 break;
               }
-              refreshWidget(ctx, snap);
+              if (cmd.taskId) {
+                const lookup = resolveTaskByRef(snap.tasks, cmd.taskId);
+                if (!lookup.ok) {
+                  ctx.ui.notify(lookup.error, "error");
+                  break;
+                }
+                const inspection = ctrl.inspectTask(lookup.task.id);
+                ctx.ui.notify(formatTaskInspection(inspection), "info");
+                break;
+              }
               ctx.ui.notify(formatStatusReport(snap), "info");
               break;
             }
 
             case "diff": {
-              let resolvedTaskId: string | undefined;
-              if (cmd.taskId !== undefined) {
-                const resolved = resolveTaskByRef(
-                  ctrl.getSnapshot().tasks,
-                  cmd.taskId,
-                );
-                if (!resolved.ok) {
-                  ctx.ui.notify(resolved.error, "error");
+              const snap = ctrl.getSnapshot();
+              let taskId: string | undefined;
+              if (cmd.taskId) {
+                const lookup = resolveTaskByRef(snap.tasks, cmd.taskId);
+                if (!lookup.ok) {
+                  ctx.ui.notify(lookup.error, "error");
                   break;
                 }
-                resolvedTaskId = resolved.task.id;
+                taskId = lookup.task.id;
               }
-              const diffOut = await ctrl.diff(resolvedTaskId);
+              const diffOut = await ctrl.diff(taskId);
               ctx.ui.notify(formatDiffResult(diffOut), "info");
-              break;
-            }
-
-            case "apply": {
-              await executeApply(ctx, ctrl, cmd.mode, cmd.branchName);
               break;
             }
 
@@ -1672,57 +965,6 @@ export function createPiTroopExtension(
               await executeStop(ctx, ctrl, cmd.force);
               break;
             }
-
-            case "pause": {
-              await ctrl.pause({ stopActive: cmd.stopActive, reason: "user" });
-              const snap = ctrl.getSnapshot();
-              refreshWidget(ctx, snap);
-              ctx.ui.notify(
-                cmd.stopActive
-                  ? `Paused run ${snap.run.id} (active workers stopped).`
-                  : `Pausing run ${snap.run.id} (draining active workers).`,
-                "info",
-              );
-              break;
-            }
-
-            case "resume": {
-              await ctrl.resume({
-                maxBudgetUsd: cmd.maxBudgetUsd,
-                maxTotalSpawns: cmd.maxTotalSpawns,
-                ...(cmd.worktreeSetupCommand !== undefined
-                  ? { worktreeSetupCommand: cmd.worktreeSetupCommand }
-                  : {}),
-              });
-              const snap = ctrl.getSnapshot();
-              refreshWidget(ctx, snap);
-              ctx.ui.notify(`Resumed run ${snap.run.id}.`, "info");
-              break;
-            }
-
-            case "abort": {
-              if (ctx.hasUI) {
-                const ok = await ctx.ui.confirm(
-                  "Abort swarm run?",
-                  `Abort pi-troop run ${ctrl.getSnapshot().run.id}?`,
-                );
-                if (!ok) return;
-              }
-              await ctrl.abort();
-              await shutdownAndClearController(ctx, ctrl);
-              ctx.ui.notify("Swarm run aborted.", "warning");
-              break;
-            }
-
-            case "clean": {
-              await ctrl.clean({ deleteBranches: cmd.deleteBranches });
-              await shutdownAndClearController(ctx, ctrl);
-              ctx.ui.notify(
-                `Cleaned up run worktrees${cmd.deleteBranches ? " and branches" : ""}.`,
-                "info",
-              );
-              break;
-            }
           }
         } catch (err) {
           ctx.ui.notify(`pi-troop error: ${formatError(err)}`, "error");
@@ -1732,6 +974,4 @@ export function createPiTroopExtension(
   };
 }
 
-export default function piTroop(pi: ExtensionAPI): void {
-  createPiTroopExtension()(pi);
-}
+export default createPiTroopExtension();

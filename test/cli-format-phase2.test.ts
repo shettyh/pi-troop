@@ -2,11 +2,11 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   REMOVED_SUBCOMMAND_HINTS,
-  TROOP_ALL_SUBCOMMAND_SPECS,
   TROOP_SUBCOMMAND_SPECS,
   formatAmendmentApplied,
   formatAmendmentDraft,
   formatAuditLogs,
+  formatBlackboardEntries,
   formatFooterStatus,
   formatHelpText,
   formatPauseReasonMessage,
@@ -15,9 +15,7 @@ import {
   formatTaskInspection,
   formatTroopStatus,
   formatWidgetLines,
-  parseAmendmentFromEditor,
   parseTroopCommand,
-  serializeAmendmentForEditor,
   type TroopStatusSnapshotLike,
 } from "../src/cli-format.ts";
 import { resolveRunConfig } from "../src/config.ts";
@@ -159,130 +157,67 @@ function makeAmendmentDraft(
   };
 }
 
-describe("Phase B /troop goal flag parsing (profile, trust, retired flags)", () => {
-  it("parses --proposal-policy, --profile, and --trust-project-commands on plan and run (space and = forms)", () => {
-    const plan = parseTroopCommand(
-      'plan --proposal-policy auto_admit --profile thorough --concurrency 6 --trust-project-commands "Split auth module"',
-    );
-    assert.deepEqual(plan, {
-      kind: "plan",
+describe("RFC-0004 minimal /troop command parsing & retired subcommands/flags", () => {
+  it("parses /troop [--plan] goal shortcut and rejects retired flags with actionable hints", () => {
+    assert.deepEqual(parseTroopCommand('"Split auth module"'), {
+      kind: "goal",
       goal: "Split auth module",
-      configOverrides: {
-        proposalPolicy: "auto_admit",
-        profile: "thorough",
-        maxConcurrency: 6,
-      },
-      trustProjectCommands: true,
+      plan: false,
     });
-
-    const run = parseTroopCommand(
-      "run --yes --proposal-policy=human_gate --profile=fast Refactor storage",
-    );
-    assert.deepEqual(run, {
-      kind: "run",
-      goal: "Refactor storage",
-      yes: true,
-      explicitYes: true,
-      configOverrides: {
-        proposalPolicy: "human_gate",
-        profile: "fast",
-      },
+    assert.deepEqual(parseTroopCommand('--plan "Split auth module"'), {
+      kind: "goal",
+      goal: "Split auth module",
+      plan: true,
     });
-
-    const def = parseTroopCommand('"Add caching" --profile balanced --max-budget=7.5');
-    assert.deepEqual(def, {
-      kind: "run",
-      goal: "Add caching",
-      yes: true,
-      configOverrides: { profile: "balanced", maxBudgetUsd: 7.5 },
+    assert.deepEqual(parseTroopCommand('"Split auth module" --plan'), {
+      kind: "goal",
+      goal: "Split auth module",
+      plan: true,
     });
-  });
-
-  it("returns clear validation errors for invalid --proposal-policy / --profile and retired flags", () => {
-    const badPolicy = parseTroopCommand(
-      "plan --proposal-policy architect_assisted Refactor auth",
-    );
-    assert.equal(badPolicy.kind, "error");
-    if (badPolicy.kind === "error") {
-      assert.match(badPolicy.message, /Invalid --proposal-policy/);
-      assert.match(badPolicy.message, /human_gate/);
-      assert.match(badPolicy.message, /auto_admit/);
-    }
-
-    const missingPolicy = parseTroopCommand("plan --proposal-policy");
-    assert.equal(missingPolicy.kind, "error");
-    if (missingPolicy.kind === "error") {
-      assert.match(missingPolicy.message, /--proposal-policy requires a value/);
-    }
-
-    const emptyEqPolicy = parseTroopCommand("run --proposal-policy= Refactor");
-    assert.equal(emptyEqPolicy.kind, "error");
-    if (emptyEqPolicy.kind === "error") {
-      assert.match(emptyEqPolicy.message, /--proposal-policy requires a value/);
-    }
-
-    const badProfile = parseTroopCommand('"Refactor" --profile turbo');
-    assert.equal(badProfile.kind, "error");
-    if (badProfile.kind === "error") {
-      assert.match(badProfile.message, /Invalid --profile "turbo"/);
-      assert.match(badProfile.message, /fast, balanced, thorough/);
-    }
+    assert.deepEqual(parseTroopCommand("Refactor storage layer"), {
+      kind: "goal",
+      goal: "Refactor storage layer",
+      plan: false,
+    });
 
     for (const [flag, hint] of [
-      ["--worker-mode rpc_detached", /--worker-mode was retired: the worker execution mode is auto-selected/],
-      ["--worker-mode=delegation", /--worker-mode was retired/],
-      ["--scout-thinking high", /--scout-thinking was retired: use inline thinking on the model, e\.g\. --scout-model provider\/model:high/],
+      ["--worker-mode rpc_detached", /--worker-mode was retired: worker execution mode is auto-selected/],
+      ["--scout-thinking high", /--scout-thinking was retired/],
       ["--worker-thinking=low", /--worker-thinking was retired/],
       ["--verifier-thinking max", /--verifier-thinking was retired/],
-      ["--max-spawns 40", /--max-spawns was retired: the spawn ceiling is derived automatically/],
+      ["--max-spawns 40", /--max-spawns was retired: spawns are unlimited by default/],
+      ["--force-swarm", /--force-swarm was retired/],
+      ["--no-apply", /--no-apply was retired/],
+      ["--profile fast", /--profile was retired/],
+      ["--max-budget 5", /--max-budget was retired/],
     ] as const) {
-      for (const prefix of ["", "plan ", "run "]) {
-        const res = parseTroopCommand(`${prefix}"Refactor auth" ${flag}`);
-        assert.equal(res.kind, "error", `${prefix}${flag}`);
-        if (res.kind === "error") assert.match(res.message, hint);
-      }
-    }
-
-    const emptyGoal = parseTroopCommand("plan --profile fast");
-    assert.equal(emptyGoal.kind, "error");
-    if (emptyGoal.kind === "error") {
-      assert.match(emptyGoal.message, /--proposal-policy/);
-      assert.match(emptyGoal.message, /--profile <fast\|balanced\|thorough>/);
-      assert.match(emptyGoal.message, /--trust-project-commands/);
-      assert.doesNotMatch(emptyGoal.message, /--worker-mode\b|--max-spawns|-thinking/);
+      const res = parseTroopCommand(`"Refactor auth" ${flag}`);
+      assert.equal(res.kind, "error", flag);
+      if (res.kind === "error") assert.match(res.message, hint);
     }
   });
 
-  it("keeps inline model:thinking on role model flags (thinking replaces, inherit clears)", () => {
-    const res = parseTroopCommand(
-      '"Refactor" --scout-model anthropic/claude-opus-4:high --worker-model=openai/gpt-5 --verifier-model inherit',
-    );
-    assert.equal(res.kind, "run");
-    if (res.kind === "run") {
-      assert.deepEqual(res.configOverrides.roleModels, {
-        "troop-scout": { model: "anthropic/claude-opus-4", thinking: "high" },
-        "troop-worker": { model: "openai/gpt-5", thinking: undefined },
-        "troop-verifier": { model: undefined, thinking: undefined },
-      });
-    }
-  });
-});
-
-describe("Phase B removed DAG-surgery subcommands", () => {
-  it("returns a helpful parse error with the replacement for every removed subcommand", () => {
+  it("returns a helpful parse error with RFC-0004 replacements for every legacy/removed subcommand", () => {
     const expectations: Record<string, RegExp> = {
-      "add-task --title x --paths a": /\/troop add-task was removed\. Describe the missing work to Pi in chat/,
+      plan: /\/troop plan was removed\. Use \/troop --plan/,
+      run: /\/troop run was removed\. Use \/troop "<goal>"/,
+      approve: /\/troop approve was removed.*troop_dispatch/,
+      apply: /\/troop apply was removed.*troop_control/,
+      pause: /\/troop pause was removed.*troop_control/,
+      resume: /\/troop resume was removed.*troop_control/,
+      abort: /\/troop abort was removed\. Use \/troop stop/,
+      clean: /\/troop clean was removed\. Use \/troop stop --force/,
+      "add-task --title x --paths a": /\/troop add-task was removed.*troop_update/,
       fail: /\/troop fail was removed\. Use \/troop stop/,
-      "fail out of time": /\/troop fail was removed/,
-      review: /\/troop review was removed\. Run bare \/troop to reopen contract review \(headless: \/troop approve or \/troop abort\)/,
-      "inspect t1": /\/troop inspect was removed\. Use \/troop status <taskId>/,
-      "logs 50": /\/troop logs was removed\. Use \/troop status --logs \[limit\]/,
-      "retry t1": /\/troop retry was removed\. Run bare \/troop for recovery actions.*ask Pi naturally/,
-      "skip t1 --unblock-dependents": /\/troop skip was removed\. Run bare \/troop/,
-      "proposals approve p1": /\/troop proposals was removed\. Run bare \/troop to review pending task proposals/,
-      "amend --manual": /\/troop amend was removed\. Run bare \/troop to review a pending contract amendment/,
-      diagnose: /\/troop diagnose was removed\. Diagnosis and remediation run automatically/,
-      "steer t1 use the new API": /\/troop steer was removed\. Tell Pi in chat/,
+      review: /\/troop review was removed.*troop_dispatch/,
+      "inspect t1": /\/troop inspect was removed\. Use \/troop status/,
+      "logs 50": /\/troop logs was removed\. Use \/troop status --logs/,
+      "retry t1": /\/troop retry was removed.*troop_update/,
+      "skip t1 --unblock-dependents": /\/troop skip was removed.*troop_update/,
+      "proposals approve p1": /\/troop proposals was removed.*troop_update/,
+      "amend --manual": /\/troop amend was removed.*troop_update/,
+      diagnose: /\/troop diagnose was removed.*troop_inspect \+ troop_update/,
+      "steer t1 use the new API": /\/troop steer was removed.*troop_update/,
     };
     for (const [input, re] of Object.entries(expectations)) {
       const res = parseTroopCommand(input);
@@ -291,37 +226,53 @@ describe("Phase B removed DAG-surgery subcommands", () => {
     }
     assert.deepEqual(
       Object.keys(REMOVED_SUBCOMMAND_HINTS).sort(),
-      ["add-task", "amend", "diagnose", "fail", "inspect", "logs", "proposals", "retry", "review", "skip", "steer"],
+      [
+        "abort",
+        "add-task",
+        "amend",
+        "apply",
+        "approve",
+        "clean",
+        "diagnose",
+        "fail",
+        "inspect",
+        "logs",
+        "pause",
+        "plan",
+        "proposals",
+        "resume",
+        "retry",
+        "review",
+        "run",
+        "skip",
+        "steer",
+      ],
     );
-    // A quoted goal that happens to be a removed verb still runs as a goal.
+    // A quoted goal that happens to be a removed verb still parses as a goal shortcut.
     assert.deepEqual(parseTroopCommand('"review"'), {
-      kind: "run",
+      kind: "goal",
       goal: "review",
-      yes: true,
-      configOverrides: {},
+      plan: false,
     });
   });
 
-  it("documents only primary commands by default and headless aliases + removals with --all", () => {
-    const primary = formatHelpText();
+  it("documents the minimal slash commands and 5 orchestrator tools in compact help", () => {
+    const help = formatHelpText();
     for (const name of ["status", "diff", "undo", "stop", "configure", "help"]) {
       assert.ok(TROOP_SUBCOMMAND_SPECS.some((s) => s.name === name));
     }
-    assert.match(primary, /--profile <fast\|balanced\|thorough>/);
-    assert.match(primary, /\/troop status \[taskId\] \[--logs \[limit\]\]/);
-    assert.doesNotMatch(primary, /\/troop approve|\/troop resume/);
-
-    const full = formatHelpText({ all: true });
-    for (const alias of ["plan", "run", "approve", "apply", "pause", "resume", "abort", "clean"]) {
-      assert.match(full, new RegExp(`/troop ${alias}\\b`));
+    for (const tool of [
+      "troop_scout",
+      "troop_dispatch",
+      "troop_update",
+      "troop_inspect",
+      "troop_control",
+    ]) {
+      assert.match(help, new RegExp(tool));
     }
-    assert.match(full, /Removed: add-task, fail, review, inspect, logs, retry, skip, proposals, amend, diagnose, steer/);
-    assert.doesNotMatch(full, /--worker-mode\b|--scout-thinking|\/troop steer <|\/troop proposals \[/);
-    const names = TROOP_ALL_SUBCOMMAND_SPECS.map((s) => s.name);
-    assert.deepEqual(names, [
-      "status", "diff", "undo", "stop", "configure", "help",
-      "plan", "run", "approve", "apply", "pause", "resume", "abort", "clean",
-    ]);
+    assert.match(help, /\/troop \[--plan\] "<goal>"/);
+    assert.match(help, /\/troop status \[taskRef\] \[--logs \[limit\]\]/);
+    assert.doesNotMatch(help, /\/troop approve|\/troop resume|\/troop apply/);
   });
 });
 
@@ -362,8 +313,8 @@ describe("Phase 2 status, widget, and pause reason formatters", () => {
     assert.match(status, /Policy: auto_admit \| Workers: rpc_detached/);
     assert.match(status, /2 pending proposals/);
     assert.match(status, /1 contract blocker/);
-    assert.match(status, /Attention: 2 pending proposals \(bare \/troop\) \| 1 contract blocker \(bare \/troop\)/);
-    assert.match(status, /\/troop \(review pending items\)/);
+    assert.match(status, /Attention: 2 pending proposals \(troop_update\) \| 1 contract blocker \(troop_update\)/);
+    assert.match(status, /troop_update \(review pending items\)/);
     assert.doesNotMatch(status, /\/troop steer/);
 
     const widget = formatWidgetLines(snap);
@@ -371,7 +322,7 @@ describe("Phase 2 status, widget, and pause reason formatters", () => {
     assert.match(widget[0], /rpc_detached/);
     assert.match(widget[2], /2 proposals/);
     assert.match(widget[2], /1 blocker/);
-    assert.match(widget[3], /2 contract blocker\(s\) · 2 proposal\(s\) — bare \/troop|1 contract blocker\(s\) · 2 proposal\(s\) — bare \/troop/);
+    assert.match(widget[3], /1 contract blocker\(s\) · 2 proposal\(s\) — troop_update/);
 
     // Proposals only while running
     const propOnlyWidget = formatWidgetLines(
@@ -379,7 +330,7 @@ describe("Phase 2 status, widget, and pause reason formatters", () => {
     );
     assert.equal(propOnlyWidget.length, 4);
     assert.match(propOnlyWidget[2], /1 proposal\b/);
-    assert.match(propOnlyWidget[3], /1 pending proposal — bare \/troop/);
+    assert.match(propOnlyWidget[3], /1 pending proposal — troop_update/);
 
     // Blockers only while running
     const blockerOnlyWidget = formatWidgetLines(
@@ -387,7 +338,7 @@ describe("Phase 2 status, widget, and pause reason formatters", () => {
     );
     assert.equal(blockerOnlyWidget.length, 4);
     assert.match(blockerOnlyWidget[2], /2 blockers/);
-    assert.match(blockerOnlyWidget[3], /2 contract blockers — bare \/troop/);
+    assert.match(blockerOnlyWidget[3], /2 contract blockers — troop_update/);
   });
 
   it("formats proposal_review (with co-occurring failed tasks), contract_amendment, and integrity_error pause guidance", () => {
@@ -405,14 +356,13 @@ describe("Phase 2 status, widget, and pause reason formatters", () => {
     const propStatus = formatTroopStatus(propPausedSnap);
     assert.match(propStatus, /paused \(proposal_review\)/);
     assert.match(propStatus, /Pause:.*proposal_review.*2 pending proposals.*1 failed task/);
-    assert.match(propStatus, /Attention: 2 pending proposals \(bare \/troop\) \| 1 failed task/);
-    assert.match(propStatus, /\/troop \(recovery actions\)/);
-    assert.match(propStatus, /\/troop resume/);
+    assert.match(propStatus, /Attention: 2 pending proposals \(troop_update\) \| 1 failed task/);
+    assert.match(propStatus, /troop_update \(remediate\/resume\)/);
 
     const propWidget = formatWidgetLines(propPausedSnap);
     assert.equal(propWidget.length, 4);
     assert.match(propWidget[3], /paused \(proposal_review\)/);
-    assert.match(propWidget[3], /bare \/troop/);
+    assert.match(propWidget[3], /troop_update/);
 
     const amendPausedSnap = makeSnapshot({
       run: makeRun({ status: "paused", pauseReason: "contract_amendment" }),
@@ -423,27 +373,26 @@ describe("Phase 2 status, widget, and pause reason formatters", () => {
 
     const amendStatus = formatTroopStatus(amendPausedSnap);
     assert.match(amendStatus, /paused \(contract_amendment\)/);
-    assert.match(amendStatus, /Pause:.*contract_amendment.*1 contract blocker.*bare \/troop/);
-    assert.match(amendStatus, /\/troop \(recovery actions\)/);
-    assert.match(amendStatus, /\/troop resume/);
+    assert.match(amendStatus, /Pause:.*contract_amendment.*1 contract blocker.*troop_update/);
+    assert.match(amendStatus, /troop_update \(remediate\/resume\)/);
 
     const amendWidget = formatWidgetLines(amendPausedSnap);
     assert.equal(amendWidget.length, 4);
     assert.match(amendWidget[3], /paused \(contract_amendment\)/);
-    assert.match(amendWidget[3], /bare \/troop/);
+    assert.match(amendWidget[3], /troop_update/);
 
     // Direct formatPauseReasonMessage coverage including integrity_error
     assert.match(
       formatPauseReasonMessage("proposal_review"),
-      /paused \(proposal_review\).*bare \/troop/,
+      /paused \(proposal_review\).*troop_update/,
     );
     assert.match(
       formatPauseReasonMessage("contract_amendment"),
-      /paused \(contract_amendment\).*bare \/troop/,
+      /paused \(contract_amendment\).*troop_update/,
     );
     assert.match(
       formatPauseReasonMessage("spawn_ceiling"),
-      /paused \(spawn_ceiling\).*--max-spawns/,
+      /paused \(spawn_ceiling\).*unlimited by default/,
     );
     assert.match(
       formatPauseReasonMessage("integrity_error"),
@@ -455,7 +404,7 @@ describe("Phase 2 status, widget, and pause reason formatters", () => {
     });
     const integrityStatus = formatTroopStatus(integritySnap);
     assert.match(integrityStatus, /Next: \/troop diff  \|  \/troop status --logs  \|  \/troop stop/);
-    assert.doesNotMatch(integrityStatus, /Next:.*\/troop resume/);
+    assert.doesNotMatch(integrityStatus, /Next:.*resume/);
     assert.match(
       formatPauseReasonMessage(undefined),
       /paused \(user\)/,
@@ -484,10 +433,41 @@ describe("Phase 2 status, widget, and pause reason formatters", () => {
     const status = formatTroopStatus(snap);
     assert.match(status, /Budget: n\/a \/ \$5\.00/);
     assert.match(status, /Draft: 6 task\(s\) awaiting review/);
-    assert.match(status, /Next: \/troop \(review contracts\)  \|  \/troop approve  \|  \/troop stop/);
+    assert.match(status, /Next: \/troop stop/);
 
     const widget = formatWidgetLines(snap);
     assert.match(widget[2], /budget: n\/a/);
+  });
+
+  it("groups tasks by optional phase label in formatStatusReport and formats blackboard entries", () => {
+    const phasedSnap = makeSnapshot({
+      tasks: [
+        makeTask({ id: "types", title: "Shared types", phase: "Phase 1: Core", status: "integrated" }),
+        makeTask({ id: "adapter-a", title: "Adapter A", phase: "Phase 2: Adapters", status: "running" }),
+        makeTask({ id: "adapter-b", title: "Adapter B", phase: "Phase 2: Adapters", status: "pending" }),
+      ],
+    });
+    const out = formatStatusReport(phasedSnap);
+    assert.match(out, /Phase: Phase 1: Core \(1\/1\)/);
+    assert.match(out, /Phase: Phase 2: Adapters \(0\/2\)/);
+
+    const bbText = formatBlackboardEntries(
+      [
+        {
+          id: "bb-1",
+          taskId: "types",
+          attempt: 1,
+          status: "committed",
+          kind: "interface_note",
+          summary: "Exported AuthResult type",
+          paths: ["src/types.ts"],
+          createdAt: "2026-12-11T19:01:00Z",
+        },
+      ],
+      { runId: "r1" },
+    );
+    assert.match(bbText, /Blackboard entries \(run r1\) \(1 entry\):/);
+    assert.match(bbText, /\[interface_note\/committed\] types \(19:01:00\): Exported AuthResult type \| paths: src\/types\.ts/);
   });
 });
 
@@ -637,73 +617,10 @@ describe("Phase 2 pure formatters: proposals list & amendment draft/applied/edit
     assert.match(emptyOut, /Whitelisted stale tasks \(0\): \(none\)/);
     assert.match(emptyOut, /Reset stale tasks \(0\): \(none\)/);
   });
-
-  it("round-trips ContractAmendmentDraft through editor serializer/parser and validates errors", () => {
-    const base = makeAmendmentDraft();
-    const serialized = serializeAmendmentForEditor(base);
-    const modified = serialized
-      .replace("Add optional tenantId field", "Add required tenantId field")
-      .replace("tenantId?: string;", "tenantId: string;")
-      .replace("Propagate tenantId in middleware", "Require tenantId in middleware");
-
-    const parsed = parseAmendmentFromEditor(modified, base);
-    assert.equal(parsed.ok, true);
-    if (parsed.ok) {
-      assert.match(parsed.draft.summary, /Add required tenantId field/);
-      assert.match(parsed.draft.amendedContractsMarkdown, /tenantId: string;/);
-      assert.equal(
-        parsed.draft.reconciliationTasks[0].title,
-        "Require tenantId in middleware",
-      );
-      // Stale unified diff cleared when markdown changed
-      assert.equal(parsed.draft.contractsUnifiedDiff, undefined);
-      assert.deepEqual(
-        parsed.draft.staleTaskDispositions,
-        base.staleTaskDispositions,
-      );
-    }
-
-    // Raw markdown edit (without markers, e.g. --manual)
-    const raw = parseAmendmentFromEditor("# Manual v2 Contracts", base);
-    assert.equal(raw.ok, true);
-    if (raw.ok) {
-      assert.equal(raw.draft.amendedContractsMarkdown, "# Manual v2 Contracts");
-      assert.equal(raw.draft.summary, base.summary);
-      assert.deepEqual(raw.draft.reconciliationTasks, base.reconciliationTasks);
-      assert.equal(raw.draft.contractsUnifiedDiff, undefined);
-    }
-
-    // Error cases
-    assert.equal(parseAmendmentFromEditor("   ", base).ok, false);
-    assert.equal(
-      parseAmendmentFromEditor(
-        serialized.replace("<!-- pi-troop:amendment:contracts:end -->", ""),
-        base,
-      ).ok,
-      false,
-    );
-    assert.equal(
-      parseAmendmentFromEditor(
-        serialized.replace('"t-recon-1"', "{invalid json"),
-        base,
-      ).ok,
-      false,
-    );
-    assert.equal(
-      parseAmendmentFromEditor(
-        serialized.replace(
-          JSON.stringify(base.reconciliationTasks, null, 2),
-          '{"not":"an array"}',
-        ),
-        base,
-      ).ok,
-      false,
-    );
-  });
 });
 
-describe("Observability CLI parsers & formatters (status [taskId] [--logs], resume --worktree-setup, live widget, footer pill)", () => {
-  it("parses /troop status [taskId] [--logs [limit]] and /troop resume --worktree-setup and documents them in help", () => {
+describe("Observability CLI parsers & formatters (status [taskRef] [--logs], live widget, footer pill)", () => {
+  it("parses /troop status [taskRef] [--logs [limit]] and documents minimal commands in help", () => {
     assert.deepEqual(parseTroopCommand("status"), { kind: "status" });
     assert.deepEqual(parseTroopCommand("status t0-rust-ffi"), {
       kind: "status",
@@ -732,52 +649,20 @@ describe("Observability CLI parsers & formatters (status [taskId] [--logs], resu
     assert.equal(parseTroopCommand("status --logs=abc").kind, "error");
     assert.equal(parseTroopCommand("status --logs 10 20").kind, "error");
 
-    assert.deepEqual(
-      parseTroopCommand(
-        'resume --worktree-setup "npm --prefix sync-server ci"',
-      ),
-      {
-        kind: "resume",
-        worktreeSetupCommand: "npm --prefix sync-server ci",
-      },
-    );
-    assert.deepEqual(
-      parseTroopCommand(
-        'resume --max-budget 8 --max-spawns 30 --worktree-setup="pnpm install --frozen-lockfile"',
-      ),
-      {
-        kind: "resume",
-        maxBudgetUsd: 8,
-        maxTotalSpawns: 30,
-        worktreeSetupCommand: "pnpm install --frozen-lockfile",
-      },
-    );
-    assert.equal(parseTroopCommand("resume --worktree-setup").kind, "error");
-    assert.equal(parseTroopCommand('resume --worktree-setup ""').kind, "error");
-    assert.equal(
-      parseTroopCommand('resume --worktree-setup "   "').kind,
-      "error",
-    );
-    assert.equal(
-      parseTroopCommand("resume --worktree-setup --max-spawns 10").kind,
-      "error",
-    );
-
-    const allNames = TROOP_ALL_SUBCOMMAND_SPECS.map((s) => s.name);
+    const allNames = TROOP_SUBCOMMAND_SPECS.map((s) => s.name);
     assert.ok(allNames.includes("status"));
     assert.ok(!allNames.includes("inspect"));
     assert.ok(!allNames.includes("logs"));
 
-    const help = formatHelpText({ all: true });
-    assert.match(help, /\/troop status \[taskId\] \[--logs \[limit\]\]/);
-    assert.match(help, /--worktree-setup "<cmd>"/);
+    const help = formatHelpText();
+    assert.match(help, /\/troop status \[taskRef\] \[--logs \[limit\]\]/);
   });
 
   it("formats setup_required pause guidance, compact status paths, live worker activity, diagnostic summary, and footer pill", () => {
     const setupMsg = formatPauseReasonMessage("setup_required");
     assert.match(
       setupMsg,
-      /paused \(setup_required\) — run \/troop resume --worktree-setup "<cmd>", or \/troop status --logs for details/,
+      /paused \(setup_required\).*worktreeSetupCommand.*troop_control\(action="resume"\)/,
     );
 
     const nowMs = Date.parse("2026-12-11T19:07:14Z");
@@ -907,11 +792,7 @@ describe("Observability CLI parsers & formatters (status [taskId] [--logs], resu
     });
     const setupStatus = formatStatusReport(setupPausedSnap, nowMs);
     assert.match(setupStatus, /Diagnostic: Dependency isolation trap/);
-    assert.match(
-      setupStatus,
-      /Diagnostic:.*\/troop resume --worktree-setup "npm --prefix sync-server ci"/,
-    );
-    assert.match(setupStatus, /\/troop resume --worktree-setup "<cmd>"/);
+    assert.match(setupStatus, /worktreeSetupCommand/);
 
     const setupWidget = formatWidgetLines(setupPausedSnap, nowMs);
     assert.ok(setupWidget.some((l) => /paused \(setup_required\)/.test(l)));

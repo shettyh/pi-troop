@@ -1,9 +1,8 @@
-import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import type { TroopStatusSnapshotLike } from "../cli-format.ts";
 import type {
-  AddTaskInput,
-  ApplyAmendmentOptions,
-  ApproveProposalOptions,
+  CreateFromPlanInput,
+  CreateFromPlanOptions,
+  MutateDagInput,
+  MutateDagResult,
   TroopControllerOptions,
   TroopStatusSnapshot,
 } from "../controller.ts";
@@ -13,20 +12,12 @@ import type {
   RuntimeRolesRegistrationResult,
 } from "../runner/pi-subagents.ts";
 import type {
-  ApplyAmendmentResult,
-  ContractAmendmentDraft,
+  BlackboardEntry,
   PauseReason,
-  ProposalSpliceDiagnostics,
-  ProposalStatus,
-  ProposedTask,
-  RunConfig,
   RunnerAdapter,
-  ScoutDraft,
   SwarmRun,
   TaskInspection,
-  TaskNode,
   TroopEvent,
-  TroopFollowupContext,
 } from "../types.ts";
 import type { UserConfigOptions } from "../user-config.ts";
 import type {
@@ -58,6 +49,7 @@ export interface SteerTaskResultLike {
 export interface TroopCompletionSummaryTaskLike {
   id: string;
   title: string;
+  phase?: string;
   status: string;
   ownedPaths?: string[];
   summary?: string;
@@ -104,8 +96,6 @@ export interface TroopCompletionSummaryLike {
   appliedHeadSha?: string;
 }
 
-export type TroopFollowupContextLike = TroopFollowupContext;
-
 export interface TroopLandingState {
   runId: string;
   status: "applied" | "fallback_branch" | "failed" | "skipped" | "undone";
@@ -119,12 +109,6 @@ export interface TroopLandingState {
 }
 
 export interface TroopControllerLike {
-  getDraft?(): ScoutDraft | undefined;
-  rescout(feedback: string): Promise<ScoutDraft>;
-  approveAndFreeze(
-    draft: ScoutDraft,
-    overrides?: Partial<RunConfig>,
-  ): Promise<SwarmRun>;
   waitUntilSettled(): Promise<SwarmRun>;
   pause(opts?: { stopActive?: boolean; reason?: PauseReason }): Promise<unknown>;
   resume(opts?: {
@@ -132,33 +116,11 @@ export interface TroopControllerLike {
     maxTotalSpawns?: number | null;
     worktreeSetupCommand?: string;
   }): Promise<unknown>;
-  retryTask(taskId: string, opts?: { hint?: string }): Promise<unknown>;
-  skipTask(
-    taskId: string,
-    opts?: { unblockDependents?: boolean },
-  ): Promise<unknown>;
-  addTask(input: AddTaskInput): Promise<TaskNode>;
-  diagnose(): Promise<ScoutDraft>;
-  applyDiagnosis(
-    draft: ScoutDraft,
-    opts?: { beforeTaskId?: string },
-  ): Promise<TaskNode[]>;
-  listProposals(status?: ProposalStatus): ProposalSpliceDiagnostics[];
-  approveProposal(
-    proposalId: string,
-    opts?: ApproveProposalOptions,
-  ): Promise<{ proposal: ProposedTask; task: TaskNode }>;
-  rejectProposal(proposalId: string, reason?: string): Promise<ProposedTask>;
-  listStaleTasksForAmendment(): TaskNode[];
-  draftAmendment(feedback?: string): Promise<ContractAmendmentDraft>;
-  applyAmendment(
-    draft: ContractAmendmentDraft,
-    opts?: ApplyAmendmentOptions,
-  ): Promise<ApplyAmendmentResult>;
-  steerTask(
-    taskId: string,
-    message: string,
-  ): Promise<SteerTaskResultLike | void>;
+  mutateDag?(mutation: MutateDagInput): Promise<MutateDagResult>;
+  getBlackboard?(opts?: {
+    taskId?: string;
+    limit?: number;
+  }): BlackboardEntry[];
   diff(taskId?: string): Promise<DiffStatAndPatchResult>;
   apply(
     mode: ApplyIntegrationModeWithAuto,
@@ -166,7 +128,6 @@ export interface TroopControllerLike {
   ): Promise<ApplyIntegrationResultLike>;
   undo?(): Promise<UndoIntegrationResultLike>;
   getCompletionSummary?(): Promise<TroopCompletionSummaryLike>;
-  failRun(reason?: string): Promise<unknown>;
   abort(): Promise<unknown>;
   clean(opts?: { deleteBranches?: boolean }): Promise<void>;
   getSnapshot(): TroopStatusSnapshot;
@@ -175,13 +136,6 @@ export interface TroopControllerLike {
   getLastDiagnostic(): string | undefined;
   shutdown(): Promise<void>;
 }
-
-export type StartScoutOptions = TroopControllerOptions & {
-  config?: Partial<RunConfig>;
-  baseRef?: string;
-  sessionContext?: string;
-  followupContext?: TroopFollowupContextLike;
-};
 
 export interface PiTroopExtensionDeps {
   resolveRepoRoot(cwd: string): string | null;
@@ -194,10 +148,10 @@ export interface PiTroopExtensionDeps {
       fleetPublisher: FleetRunsPublisher;
     },
   ): RunnerAdapter & { dispose?: () => void };
-  startScout(
-    goal: string,
-    opts: StartScoutOptions,
-  ): Promise<{ controller: TroopControllerLike; draft: ScoutDraft }>;
+  createFromPlan(
+    plan: CreateFromPlanInput,
+    opts: CreateFromPlanOptions,
+  ): Promise<TroopControllerLike>;
   openActive(
     opts: TroopControllerOptions,
   ): Promise<TroopControllerLike | null>;
@@ -208,48 +162,6 @@ export interface PiTroopExtensionDeps {
   sessionStartRetryDelaysMs?: readonly number[];
 }
 
-export interface ExtensionFlowHooks {
-  refreshWidget(
-    ctx: ExtensionCommandContext,
-    snapshot: TroopStatusSnapshotLike | null,
-  ): void;
-  syncAndRefresh(
-    ctx: ExtensionCommandContext,
-    snapshot: TroopStatusSnapshotLike | null,
-  ): void;
-  clearController(
-    ctx: ExtensionCommandContext,
-    opts?: { alreadyShutDown?: boolean },
-  ): void;
-  onRunSettled?(
-    ctx: ExtensionCommandContext,
-    ctrl: TroopControllerLike,
-  ): Promise<void>;
-  handoffToSingleAgent?(
-    ctx: ExtensionCommandContext,
-    info: {
-      runId: string;
-      goal: string;
-      draft: ScoutDraft;
-      automatic: boolean;
-      omitSuggestedCommands?: boolean;
-    },
-  ): void;
-}
-
 export function formatError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
-}
-
-export function parseCsvList(raw: string): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const part of raw.split(",")) {
-    const trimmed = part.trim();
-    if (trimmed.length > 0 && !seen.has(trimmed)) {
-      seen.add(trimmed);
-      out.push(trimmed);
-    }
-  }
-  return out;
 }

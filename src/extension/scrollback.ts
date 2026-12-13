@@ -13,7 +13,7 @@ export const TROOP_WAKEUP_MESSAGE_TYPE = "pi-troop-wakeup";
 
 export type TroopMilestoneKind =
   | "plan_started"
-  | "single_agent_routed"
+  | "plan_updated"
   | "task_integrated"
   | "task_failed"
   | "proposal_pending"
@@ -41,6 +41,7 @@ export interface TroopWakeupDetails {
   goal: string;
   status: string;
   pauseReason?: PauseReason;
+  humanDecisionRequired?: boolean;
   landing?: TroopLandingState;
   integratedCount: number;
   totalTasks: number;
@@ -99,7 +100,7 @@ function milestoneGlyphAndTone(kind: TroopMilestoneKind): {
 } {
   switch (kind) {
     case "plan_started":
-    case "single_agent_routed":
+    case "plan_updated":
     case "final_verify_started":
       return { glyph: "◆", tone: "accent" };
     case "task_integrated":
@@ -174,15 +175,15 @@ export function renderWakeupLines(
   } else if (status === "paused") {
     glyph = "⏸";
     tone = "warning";
-    summaryText = `Run ${details?.runId ?? ""} paused (${details?.pauseReason ?? "checkpoint"}) — reviewing options`;
+    const actionHint =
+      details?.humanDecisionRequired === false
+        ? "triaging"
+        : "awaiting decision";
+    summaryText = `Run ${details?.runId ?? ""} paused (${details?.pauseReason ?? "checkpoint"}) — ${actionHint}`;
   } else if (status === "failed") {
     glyph = "✗";
     tone = "error";
     summaryText = `Run ${details?.runId ?? ""} failed — summarizing diagnostics`;
-  } else if (status === "single_agent_routed") {
-    glyph = "◆";
-    tone = "accent";
-    summaryText = "Swarm skipped (single-agent fast-path) — handing off to Pi";
   }
 
   const badge = styleFg(theme, tone, `${glyph} [troop]`);

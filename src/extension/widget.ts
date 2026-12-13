@@ -361,29 +361,29 @@ function buildPauseAttentionText(
   const pendingBlockers = snapshot.pendingContractBlockersCount ?? 0;
   switch (run.pauseReason) {
     case "budget_exceeded":
-      return "budget limit reached — /troop resume or ask in chat to raise it";
+      return "budget limit reached — ask Pi to raise maxBudgetUsd & resume, or /troop stop";
     case "spawn_ceiling":
-      return "spawn ceiling reached — /troop resume --max-spawns <n> or ask in chat";
+      return "spawn ceiling reached — ask Pi to resume or /troop stop";
     case "setup_required":
-      return 'worktree setup required — /troop resume --worktree-setup "<cmd>"';
+      return "worktree setup required — configure worktreeSetupCommand (--project) & resume";
     case "proposal_review":
-      return `${pluralize(Math.max(1, pendingProposals), "pending proposal")} — /troop or ask in chat`;
+      return `${pluralize(Math.max(1, pendingProposals), "pending proposal")} — review in chat via troop_update`;
     case "contract_amendment":
-      return `${pluralize(Math.max(1, pendingBlockers), "contract blocker")} — /troop or ask in chat`;
+      return `${pluralize(Math.max(1, pendingBlockers), "contract blocker")} — inspect & amend via troop_update`;
     case "task_failed":
-      return "task failed — /troop status or ask in chat to retry/skip";
+      return "task failed — /troop status or remediate via troop_update";
     case "verifier_error":
     case "verifier_escalation":
-      return "verifier requires attention — /troop status or ask in chat";
+      return "verifier requires attention — /troop status or remediate via troop_update";
     case "final_verify_failed":
-      return "final verification failed — /troop status or ask in chat";
+      return "final verification failed — /troop status or remediate via troop_update";
     case "integrity_error":
       return "integration branch diverged externally — /troop status or /troop diff to inspect";
     case "recovered":
-      return "recovered after reload — /troop resume to continue";
+      return "recovered after reload — ask Pi to resume or /troop stop";
     case "user":
     default:
-      return "paused — /troop resume or ask in chat";
+      return "paused — ask Pi to resume or /troop stop";
   }
 }
 
@@ -495,6 +495,10 @@ function buildSummarySegments(
         });
         groups.push(progressGroup);
       }
+      const activePhase = resolveActivePhaseSummary(tasks);
+      if (activePhase) {
+        groups.push([{ text: activePhase, tone: "accent" }]);
+      }
       if (activeWorkers > 0) {
         groups.push([{ text: `${activeWorkers} active`, tone: "muted" }]);
       }
@@ -590,7 +594,7 @@ function buildSummarySegments(
           [{ text: `${ratioPrefix}landed`, tone: "success" }],
           [
             {
-              text: "ready for follow-ups (/troop undo · /troop stop)",
+              text: "/troop undo",
               tone: "muted",
             },
           ],
@@ -627,7 +631,6 @@ function buildSummarySegments(
       if (landing?.status === "undone") {
         const groups: StyledSegment[][] = [
           [{ text: "reverted", tone: "muted" }],
-          [{ text: "ready for follow-ups (/troop stop)", tone: "muted" }],
         ];
         return joinWithDot(groups);
       }
@@ -635,7 +638,7 @@ function buildSummarySegments(
         [{ text: `${ratioPrefix}done`, tone: "success" }],
         [
           {
-            text: "ready for follow-ups (/troop diff · /troop stop)",
+            text: "/troop diff",
             tone: "muted",
           },
         ],
@@ -669,10 +672,47 @@ interface ActiveAgentRow {
   kind: "worker" | "verifier";
   taskId: string;
   taskTitle?: string;
+  phase?: string;
   action: string;
   attempt?: number;
   elapsed?: string;
   stalled?: boolean;
+}
+
+function resolveActivePhaseSummary(tasks: readonly TaskNode[]): string | undefined {
+  const phaseOrder: string[] = [];
+  const phaseTasks = new Map<string, TaskNode[]>();
+  for (const t of tasks) {
+    const label = t.phase?.trim();
+    if (!label) continue;
+    let bucket = phaseTasks.get(label);
+    if (!bucket) {
+      bucket = [];
+      phaseTasks.set(label, bucket);
+      phaseOrder.push(label);
+    }
+    bucket.push(t);
+  }
+  if (phaseOrder.length === 0) return undefined;
+
+  const activePhase =
+    phaseOrder.find((p) =>
+      phaseTasks
+        .get(p)!
+        .some(
+          (t) =>
+            t.status === "running" ||
+            t.status === "verifying" ||
+            t.status === "queued_for_merge",
+        ),
+    ) ??
+    phaseOrder.find((p) =>
+      phaseTasks.get(p)!.some((t) => t.status !== "integrated" && t.status !== "skipped"),
+    ) ??
+    phaseOrder[phaseOrder.length - 1]!;
+
+  const clean = clipText(activePhase, 22);
+  return `[${clean}]`;
 }
 
 interface AttentionRow {
@@ -747,6 +787,7 @@ function collectActiveAgentRows(
       kind: "verifier",
       taskId: sanitizeInline(taskId),
       taskTitle: task?.title ? sanitizeInline(task.title) : undefined,
+      phase: task?.phase?.trim() ? sanitizeInline(task.phase) : undefined,
       action: "verifying…",
     });
   };
@@ -780,6 +821,7 @@ function collectActiveAgentRows(
       kind: "worker",
       taskId: sanitizeInline(act.taskId),
       taskTitle: task?.title ? sanitizeInline(task.title) : undefined,
+      phase: task?.phase?.trim() ? sanitizeInline(task.phase) : undefined,
       action,
       attempt: act.attempt,
       elapsed: formatElapsed(act.startedAt, nowMs),
@@ -811,6 +853,7 @@ function collectActiveAgentRows(
         kind: "worker",
         taskId: sanitizeInline(t.id),
         taskTitle: t.title ? sanitizeInline(t.title) : undefined,
+        phase: t.phase?.trim() ? sanitizeInline(t.phase) : undefined,
         action: "starting…",
         attempt: lastAttempt?.attempt,
         elapsed: lastAttempt?.startedAt
@@ -843,7 +886,7 @@ function buildTreeRows(
         kind: "attention",
         glyph: "⚠",
         tone: "warning",
-        text: `${pluralize(pendingBlockers, "contract blocker")} — /troop or ask in chat`,
+        text: `${pluralize(pendingBlockers, "contract blocker")} — review via troop_update`,
       });
     }
     if (pendingProposals > 0 && run.config.proposalPolicy !== "auto_admit") {
@@ -851,7 +894,7 @@ function buildTreeRows(
         kind: "attention",
         glyph: "⚠",
         tone: "warning",
-        text: `${pluralize(pendingProposals, "pending proposal")} — /troop or ask in chat`,
+        text: `${pluralize(pendingProposals, "pending proposal")} — review via troop_update`,
       });
     }
 
@@ -980,10 +1023,12 @@ function renderActiveAgentTreeLine(
   const showTitle =
     width >= 96 && Boolean(row.taskTitle && row.taskTitle.trim().length > 0);
   const titleBudget = Math.min(24, Math.max(10, Math.floor(contentWidth * 0.25)));
+  const phasePrefix =
+    width >= 104 && row.phase ? `[${clipText(row.phase, 16)}] ` : "";
   const titlePart = showTitle
     ? ` · ${clipText(row.taskTitle ?? "", titleBudget)}`
     : "";
-  const labelPlain = `${rolePrefix}${cleanTaskId}${titlePart}`;
+  const labelPlain = `${rolePrefix}${phasePrefix}${cleanTaskId}${titlePart}`;
 
   // Trailing meta (stalled tag + elapsed time)
   const trailingSegments: StyledSegment[] = [];

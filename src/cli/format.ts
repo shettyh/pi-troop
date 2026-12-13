@@ -3,6 +3,7 @@ import { formatDurationMs, formatUsd, shortSha } from "../format-utils.ts";
 import type {
   ActiveWorkerActivity,
   ApplyAmendmentResult,
+  BlackboardEntry,
   ContractAmendmentDraft,
   PauseReason,
   ProposalSpliceDiagnostics,
@@ -13,6 +14,7 @@ import type {
   TaskNode,
   ToolBudget,
   TroopEvent,
+  TroopTriageContext,
 } from "../types.ts";
 import {
   CONFIG_FIELD_SPECS,
@@ -27,6 +29,7 @@ export interface TroopStatusSnapshotLike {
   run: SwarmRun;
   tasks: TaskNode[];
   blackboardCount: number;
+  recentBlackboard?: BlackboardEntry[];
   contractsMarkdown: string;
   activeWorkers: number;
   mergeQueueDepth: number;
@@ -36,6 +39,7 @@ export interface TroopStatusSnapshotLike {
   activeWorkerActivities?: Record<string, ActiveWorkerActivity>;
   lastDiagnostic?: string;
   activeVerifyingTaskId?: string;
+  triageContext?: TroopTriageContext;
 }
 
 const MAX_WIDGET_LIVE_LINES = 4;
@@ -158,37 +162,37 @@ export function formatPauseReasonMessage(
         failedTasks.length > 0
           ? ` (${pluralize(failedTasks.length, "failed task")})`
           : "";
-      return `paused (proposal_review) — ${propLabel}${failedSuffix}; run bare /troop to review them, or ask Pi to approve/reject`;
+      return `paused (proposal_review) — ${propLabel}${failedSuffix}; ask Pi to approve/reject via troop_update`;
     }
     case "contract_amendment": {
       const blockerLabel =
         pendingBlockers > 0
           ? pluralize(pendingBlockers, "contract blocker")
           : "contract amendment needed";
-      return `paused (contract_amendment) — ${blockerLabel}; run bare /troop to review the amendment, or ask Pi`;
+      return `paused (contract_amendment) — ${blockerLabel}; inspect via troop_inspect(action="blackboard") and amend via troop_update`;
     }
     case "budget_exceeded":
-      return "paused (budget_exceeded) — run bare /troop to add budget & resume, or /troop resume --max-budget <usd|none>";
+      return 'paused (budget_exceeded) — ask Pi to raise budget and resume via troop_control(action="resume", maxBudgetUsd=...) or /troop stop';
     case "spawn_ceiling":
-      return "paused (spawn_ceiling) — run /troop resume --max-spawns <n|none>";
+      return 'paused (spawn_ceiling) — spawns are unlimited by default; resume via troop_control(action="resume") or /troop stop';
     case "final_verify_failed":
-      return "paused (final_verify_failed) — run bare /troop to diagnose & remediate, or ask Pi; /troop stop to end";
+      return "paused (final_verify_failed) — inspect via troop_inspect and remediate via troop_update, or /troop stop";
     case "verifier_escalation":
-      return "paused (verifier_escalation) — run bare /troop to diagnose & remediate, or ask Pi; /troop stop to end";
+      return "paused (verifier_escalation) — inspect via troop_inspect and remediate via troop_update, or /troop stop";
     case "task_failed": {
       const target = failedTasks[0]?.id ?? "<taskId>";
-      return `paused (task_failed) — run bare /troop to retry or skip ${target}, or ask Pi; /troop status ${target} for details`;
+      return `paused (task_failed) — inspect /troop status ${target} and retry/skip via troop_update, or /troop stop`;
     }
     case "verifier_error":
-      return "paused (verifier_error) — run /troop status or /troop resume";
+      return 'paused (verifier_error) — inspect /troop status or resume via troop_control(action="resume")';
     case "recovered":
-      return "paused (recovered) — run /troop status or /troop resume";
+      return 'paused (recovered) — inspect /troop status or resume via troop_control(action="resume")';
     case "integrity_error":
       return "paused (integrity_error) — the integration branch changed outside pi-troop (ref CAS mismatch); inspect with /troop diff and /troop status --logs, then /troop stop (resuming is unsafe)";
     case "setup_required":
-      return 'paused (setup_required) — run /troop resume --worktree-setup "<cmd>", or /troop status --logs for details';
+      return 'paused (setup_required) — configure worktreeSetupCommand via /troop configure set worktreeSetupCommand "<cmd>" --project, then resume via troop_control(action="resume")';
     default:
-      return `paused (${reason}) — /troop status or /troop resume`;
+      return `paused (${reason}) — inspect /troop status or resume via troop_control(action="resume")`;
   }
 }
 
@@ -201,20 +205,19 @@ function buildNextCommandHints(snapshot: TroopStatusSnapshotLike): string[] {
   if (run.status === "completed") {
     hints.push(
       "/troop diff",
-      run.appliedHeadSha ? "/troop undo" : "/troop apply",
-      "/troop clean",
+      run.appliedHeadSha ? "/troop undo" : 'troop_control(action="apply")',
     );
     return hints;
   }
   if (run.status === "contract_review") {
-    hints.push("/troop (review contracts)", "/troop approve", "/troop stop");
+    hints.push("/troop stop");
     return hints;
   }
   if (run.status === "running") {
     if (pendingProposals > 0 || pendingBlockers > 0) {
-      hints.push("/troop (review pending items)");
+      hints.push("troop_update (review pending items)");
     }
-    hints.push("/troop pause", "/troop diff", "/troop stop");
+    hints.push("/troop diff", "/troop stop");
     return hints;
   }
   if (run.status === "paused") {
@@ -224,18 +227,21 @@ function buildNextCommandHints(snapshot: TroopStatusSnapshotLike): string[] {
       case "final_verify_failed":
       case "verifier_escalation":
       case "task_failed":
-        hints.push("/troop (recovery actions)", "/troop resume", "/troop stop");
+        hints.push("troop_update (remediate/resume)", "/troop stop");
         break;
       case "budget_exceeded":
-        hints.push("/troop resume --max-budget <usd|none>", "/troop stop");
+        hints.push(
+          'troop_control(action="resume", maxBudgetUsd=...)',
+          "/troop stop",
+        );
         break;
       case "spawn_ceiling":
-        hints.push("/troop resume --max-spawns <n|none>", "/troop stop");
+        hints.push('troop_control(action="resume")', "/troop stop");
         break;
       case "setup_required":
         hints.push(
-          '/troop resume --worktree-setup "<cmd>"',
-          "/troop status --logs",
+          '/troop configure set worktreeSetupCommand "<cmd>" --project',
+          'troop_control(action="resume")',
           "/troop stop",
         );
         break;
@@ -244,9 +250,9 @@ function buildNextCommandHints(snapshot: TroopStatusSnapshotLike): string[] {
         break;
       default:
         if (pendingProposals > 0 || pendingBlockers > 0) {
-          hints.push("/troop (review pending items)");
+          hints.push("troop_update (review pending items)");
         }
-        hints.push("/troop resume", "/troop diff", "/troop stop");
+        hints.push('troop_control(action="resume")', "/troop diff", "/troop stop");
         break;
     }
   }
@@ -353,12 +359,12 @@ export function formatStatusReport(
   const attentionItems: string[] = [];
   if (pendingProposals > 0) {
     attentionItems.push(
-      `${pluralize(pendingProposals, "pending proposal")} (bare /troop)`,
+      `${pluralize(pendingProposals, "pending proposal")} (troop_update)`,
     );
   }
   if (pendingBlockers > 0) {
     attentionItems.push(
-      `${pluralize(pendingBlockers, "contract blocker")} (bare /troop)`,
+      `${pluralize(pendingBlockers, "contract blocker")} (troop_update)`,
     );
   }
   if (counts.failed > 0 && pendingProposals > 0) {
@@ -368,42 +374,77 @@ export function formatStatusReport(
     lines.push(`Attention: ${attentionItems.join(" | ")}`);
   }
 
-  if (tasks.length > 0) {
-    lines.push("", "Tasks:");
-    for (const task of tasks) {
-      const attemptsStr = `${task.attempts.length} att`;
-      const lastOutcome =
-        task.attempts.length > 0
-          ? ` (${task.attempts[task.attempts.length - 1].outcome})`
-          : "";
-      const pathsStr = formatCompactOwnedPaths(task.ownedPaths, 2);
-      const act =
-        task.status === "running"
-          ? snapshot.activeWorkerActivities?.[task.id]
+  const formatTaskLine = (task: TaskNode, indent: string): string => {
+    const attemptsStr = `${task.attempts.length} att`;
+    const lastOutcome =
+      task.attempts.length > 0
+        ? ` (${task.attempts[task.attempts.length - 1].outcome})`
+        : "";
+    const pathsStr = formatCompactOwnedPaths(task.ownedPaths, 2);
+    const act =
+      task.status === "running"
+        ? snapshot.activeWorkerActivities?.[task.id]
+        : undefined;
+    let liveSuffix = "";
+    if (act) {
+      const elapsed = formatActivityElapsed(act.startedAt, nowMs);
+      const actionSummary = act.currentAction
+        ? truncateSingleLine(act.currentAction, 64)
+        : act.recentOutput
+          ? truncateSingleLine(act.recentOutput, 64)
           : undefined;
-      let liveSuffix = "";
-      if (act) {
-        const elapsed = formatActivityElapsed(act.startedAt, nowMs);
-        const actionSummary = act.currentAction
-          ? truncateSingleLine(act.currentAction, 64)
-          : act.recentOutput
-            ? truncateSingleLine(act.recentOutput, 64)
-            : undefined;
-        const stalledTag = act.stalled ? " [stalled?]" : "";
-        const elapsedTag = elapsed ? ` ${elapsed}` : "";
-        const actionPart = actionSummary ? `: ${actionSummary}` : "";
-        liveSuffix = ` | active${elapsedTag}${stalledTag}${actionPart}`;
+      const stalledTag = act.stalled ? " [stalled?]" : "";
+      const elapsedTag = elapsed ? ` ${elapsed}` : "";
+      const actionPart = actionSummary ? `: ${actionSummary}` : "";
+      liveSuffix = ` | active${elapsedTag}${stalledTag}${actionPart}`;
+    }
+    let reasonSuffix = "";
+    if (task.status === "failed" || task.status === "blocked") {
+      const failureReason = extractTaskFailureReason(task, tasks);
+      if (failureReason) {
+        reasonSuffix = ` | reason: ${failureReason}`;
       }
-      let reasonSuffix = "";
-      if (task.status === "failed" || task.status === "blocked") {
-        const failureReason = extractTaskFailureReason(task, tasks);
-        if (failureReason) {
-          reasonSuffix = ` | reason: ${failureReason}`;
+    }
+    return `${indent}- ${task.id} [${task.status}] ${task.title} | ${attemptsStr}${lastOutcome} | ${pathsStr}${liveSuffix}${reasonSuffix}`;
+  };
+
+  if (tasks.length > 0) {
+    const hasPhases = tasks.some(
+      (t) => typeof t.phase === "string" && t.phase.trim().length > 0,
+    );
+    lines.push("", "Tasks:");
+    if (hasPhases) {
+      const phaseOrder: string[] = [];
+      const phaseBuckets = new Map<string, TaskNode[]>();
+      for (const task of tasks) {
+        const phaseKey =
+          typeof task.phase === "string" && task.phase.trim().length > 0
+            ? task.phase.trim()
+            : "(unphased)";
+        let bucket = phaseBuckets.get(phaseKey);
+        if (!bucket) {
+          bucket = [];
+          phaseBuckets.set(phaseKey, bucket);
+          phaseOrder.push(phaseKey);
+        }
+        bucket.push(task);
+      }
+      for (const phaseName of phaseOrder) {
+        const bucket = phaseBuckets.get(phaseName)!;
+        const doneInPhase = bucket.filter(
+          (t) => t.status === "integrated",
+        ).length;
+        lines.push(
+          `  Phase: ${phaseName} (${doneInPhase}/${bucket.length})`,
+        );
+        for (const task of bucket) {
+          lines.push(formatTaskLine(task, "    "));
         }
       }
-      lines.push(
-        `  - ${task.id} [${task.status}] ${task.title} | ${attemptsStr}${lastOutcome} | ${pathsStr}${liveSuffix}${reasonSuffix}`,
-      );
+    } else {
+      for (const task of tasks) {
+        lines.push(formatTaskLine(task, "  "));
+      }
     }
   } else if (run.status === "contract_review") {
     if (
@@ -521,20 +562,20 @@ export function formatWidgetLines(
     lines.push(
       run.appliedHeadSha
         ? "completed — /troop diff or /troop undo"
-        : "completed — /troop diff or /troop apply",
+        : 'completed — /troop diff or troop_control(action="apply")',
     );
   } else if (run.status === "running") {
     if (pendingBlockers > 0 && pendingProposals > 0) {
       lines.push(
-        `attention: ${pendingBlockers} contract blocker(s) · ${pendingProposals} proposal(s) — bare /troop`,
+        `attention: ${pendingBlockers} contract blocker(s) · ${pendingProposals} proposal(s) — troop_update`,
       );
     } else if (pendingBlockers > 0) {
       lines.push(
-        `${pluralize(pendingBlockers, "contract blocker")} — bare /troop`,
+        `${pluralize(pendingBlockers, "contract blocker")} — troop_update`,
       );
     } else if (pendingProposals > 0) {
       lines.push(
-        `${pluralize(pendingProposals, "pending proposal")} — bare /troop`,
+        `${pluralize(pendingProposals, "pending proposal")} — troop_update`,
       );
     }
 
@@ -1165,6 +1206,7 @@ export function formatTaskInspection(
   const lines: string[] = [
     `Task ${task.id} [${task.status}] — ${task.title}`,
     `Run: ${runId}`,
+    ...(task.phase?.trim() ? [`Phase: ${task.phase.trim()}`] : []),
     `Description: ${task.description}`,
     `Dependencies: ${task.dependsOn.length > 0 ? task.dependsOn.join(", ") : "(none)"}`,
   ];
@@ -1418,6 +1460,33 @@ function summarizeAuditEvent(ev: TroopEvent): {
         taskId: ev.taskId,
         summary: truncateSingleLine(ev.message, 100),
       };
+    case "dag_mutated": {
+      const parts: string[] = [];
+      if (ev.addedTaskIds.length > 0) {
+        parts.push(`+${ev.addedTaskIds.length} task(s): ${ev.addedTaskIds.join(", ")}`);
+      }
+      if (ev.updatedTaskIds.length > 0) {
+        parts.push(`~${ev.updatedTaskIds.length} updated`);
+      }
+      if (ev.retriedTaskIds.length > 0) {
+        parts.push(`retried ${ev.retriedTaskIds.join(", ")}`);
+      }
+      if (ev.skippedTaskIds.length > 0) {
+        parts.push(`skipped ${ev.skippedTaskIds.join(", ")}`);
+      }
+      if (ev.steeredTaskIds.length > 0) {
+        parts.push(`steered ${ev.steeredTaskIds.join(", ")}`);
+      }
+      if (ev.contractVersion !== undefined) {
+        parts.push(
+          `contract v${ev.contractVersion}${ev.contractSummary ? ` (${truncateSingleLine(ev.contractSummary, 60)})` : ""}`,
+        );
+      }
+      if (ev.resumed) parts.push("resumed");
+      return {
+        summary: parts.length > 0 ? parts.join(" | ") : "mutated",
+      };
+    }
     case "error":
       return {
         taskId: ev.taskId,
@@ -1508,6 +1577,33 @@ export function formatAuditLogs(
     const { taskId, summary } = summarizeAuditEvent(ev);
     const taskPart = taskId ? ` [${taskId}]` : "";
     lines.push(`  ${timeStr} ${ev.type}${taskPart} — ${summary}`);
+  }
+  return lines.join("\n");
+}
+
+export function formatBlackboardEntries(
+  entries: readonly BlackboardEntry[],
+  opts?: { runId?: string; taskId?: string },
+): string {
+  const scope = [
+    opts?.runId ? `run ${opts.runId}` : undefined,
+    opts?.taskId ? `task ${opts.taskId}` : undefined,
+  ]
+    .filter(Boolean)
+    .join(", ");
+  if (entries.length === 0) {
+    return `No blackboard entries found${scope ? ` (${scope})` : ""}.`;
+  }
+  const lines: string[] = [
+    `Blackboard entries${scope ? ` (${scope})` : ""} (${pluralize(entries.length, "entry", "entries")}):`,
+  ];
+  for (const e of entries) {
+    const timeStr = formatShortTime(e.createdAt);
+    const pathsPart =
+      e.paths && e.paths.length > 0 ? ` | paths: ${e.paths.join(", ")}` : "";
+    lines.push(
+      `  - [${e.kind}/${e.status}] ${e.taskId} (${timeStr}): ${e.summary}${pathsPart}`,
+    );
   }
   return lines.join("\n");
 }

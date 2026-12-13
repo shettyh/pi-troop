@@ -73,7 +73,7 @@ export function buildTroopRuntimeRoleDefinitions(
     "troop-scout": {
       ...BASE_ROLE_DEFAULTS,
       description:
-        "Read-only pi-troop codebase scout that drafts frozen contracts and task DAGs",
+        "Read-only pi-troop codebase researcher investigating architecture, call sites, and file ownership boundaries",
       systemPrompt: TROOP_SCOUT_SYSTEM_PROMPT,
       tools: ["read", "grep", "find", "ls"],
       subagentOnlyExtensions: [],

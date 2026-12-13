@@ -283,7 +283,7 @@ export const DEPRECATED_PERSISTED_KEYS: Readonly<Record<string, string>> =
     workerExecutionMode:
       "the worker execution mode is auto-selected (rpc_detached when pi-subagents advertises suppressNotify, else delegation)",
     maxTotalSpawns:
-      "the spawn ceiling is derived automatically (max(32, tasks x 5)); use maxBudgetUsd for cost control",
+      "spawns are unlimited by default; use maxBudgetUsd for cost control",
     stallTimeoutMs: "stalls are handled by a fixed 2-stage watchdog",
     maxProposedTasksPerRun: "it is a fixed internal safety bound (8)",
     maxProposalDepth: "it is a fixed internal safety bound (2)",

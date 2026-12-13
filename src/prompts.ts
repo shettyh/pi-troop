@@ -3,6 +3,7 @@ export {
   buildAmendScoutPrompt,
   buildFinalVerifierPrompt,
   buildScoutPrompt,
+  buildScoutResearchPrompt,
   buildVerifierPrompt,
   buildWorkerPrompt,
   selectRetryFailureContext,
@@ -10,6 +11,7 @@ export {
   type FinalVerifierPromptInput,
   type ResolvedRetryState,
   type ScoutPromptInput,
+  type ScoutResearchPromptInput,
   type VerifierPromptInput,
   type WorkerPromptInput,
 } from "./prompts/builders.ts";

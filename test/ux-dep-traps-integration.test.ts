@@ -215,11 +215,11 @@ describe("Cross-feature integration: dep-traps + observability", () => {
       false,
     );
 
-    // Observability views render the dep-traps setup_required pause + full recovery command
+    // Observability views render the dep-traps setup_required pause + RFC-0004 recovery guidance
     const snap = controller.getSnapshot();
     const pauseMsg = formatPauseReasonMessage(snap.run.pauseReason);
     assert.match(pauseMsg, /paused \(setup_required\)/);
-    assert.match(pauseMsg, /\/troop resume --worktree-setup/);
+    assert.match(pauseMsg, /worktreeSetupCommand/);
 
     assert.equal(formatFooterStatus(snap), "troop: paused (setup_required)");
 
@@ -229,23 +229,21 @@ describe("Cross-feature integration: dep-traps + observability", () => {
 
     const statusReport = formatStatusReport(snap);
     assert.match(statusReport, /Diagnostic:/);
-    assert.match(statusReport, /\/troop resume --worktree-setup "<cmd>"/);
+    assert.match(statusReport, /worktreeSetupCommand/);
 
     const logsText = formatAuditLogs(controller.getRecentAuditEvents(20));
     assert.match(logsText, /worktree_setup/);
-    assert.match(logsText, /\/troop resume --worktree-setup "<cmd>"/);
 
-    // Recover via parsed /troop resume --worktree-setup "<cmd>"
+    // Recover via controller.resume({ worktreeSetupCommand })
     const setupCmd =
       "mkdir -p sync-server/node_modules/pkg && echo ok > sync-server/node_modules/pkg/index.js";
-    const parsedResume = parseTroopCommand(
+    const legacyResume = parseTroopCommand(
       `resume --worktree-setup "${setupCmd}"`,
     );
-    assert.equal(parsedResume.kind, "resume");
-    assert.equal(parsedResume.worktreeSetupCommand, setupCmd);
+    assert.equal(legacyResume.kind, "error");
 
     await controller.resume({
-      worktreeSetupCommand: parsedResume.worktreeSetupCommand,
+      worktreeSetupCommand: setupCmd,
     });
     assert.equal(controller.getSnapshot().lastDiagnostic, undefined);
 

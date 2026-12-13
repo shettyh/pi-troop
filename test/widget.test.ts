@@ -209,8 +209,8 @@ describe("below-editor Troop widget renderer", () => {
     assert.equal(lines.length, 7);
     assert.match(lines[1], /^ ├─ ⚠ t1.*\[stalled\?\] 2m00s$/);
     assert.ok(lines.some((l) => /… \+4 more active/.test(l)));
-    assert.ok(lines.some((l) => /⚠ 1 contract blocker — \/troop or ask in chat/.test(l)));
-    assert.ok(lines.some((l) => /└─ ⚠ 2 pending proposals — \/troop or ask in chat/.test(l)));
+    assert.ok(lines.some((l) => /⚠ 1 contract blocker — review via troop_update/.test(l)));
+    assert.ok(lines.some((l) => /└─ ⚠ 2 pending proposals — review via troop_update/.test(l)));
   });
 
   it("auto-collapses to 1 calm warm/ready line across all completed landing states", () => {
@@ -231,7 +231,7 @@ describe("below-editor Troop widget renderer", () => {
           strategyUsed: "ff",
           targetBranch: "android",
         },
-        expected: /2\/2 landed · ready for follow-ups \(\/troop undo · \/troop stop\)/,
+        expected: /2\/2 landed · \/troop undo/,
       },
       {
         landing: {
@@ -264,11 +264,11 @@ describe("below-editor Troop widget renderer", () => {
           status: "undone",
           targetBranch: "android",
         },
-        expected: /reverted · ready for follow-ups \(\/troop stop\)/,
+        expected: /reverted$/,
       },
       {
         landing: null,
-        expected: /2\/2 done · ready for follow-ups \(\/troop diff · \/troop stop\)/,
+        expected: /2\/2 done · \/troop diff/,
       },
     ];
 
@@ -874,7 +874,7 @@ describe("below-editor Troop widget renderer", () => {
       nowMs,
     });
     assert.match(drainLines[0], /paused · 1\/3 · 1 draining · 1 failed/);
-    assert.match(drainLines[1], /^ ├─ ⚠ paused — \/troop resume/);
+    assert.match(drainLines[1], /^ ├─ ⚠ paused — ask Pi to resume or \/troop stop/);
     // pauseReason="user" is NOT task-scoped -> must not prefix t2
     assert.match(drainLines[2], /^ ├─ ✗ Paused by user request$/);
     assert.match(drainLines[3], /^ └─ ● t1 · Draining worker.*finishing current test run.*1m00s$/);
