@@ -45,12 +45,7 @@ import type {
   TaskNode,
   TroopStatusSnapshot,
 } from "../src/types.ts";
-import {
-  saveGlobalConfig,
-  saveProjectConfig,
-  trustProjectCommands,
-  computeProjectCommandsFingerprint,
-} from "../src/user-config.ts";
+import { saveGlobalConfig } from "../src/user-config.ts";
 import { WorktreeManager } from "../src/worktree.ts";
 
 function git(cwd: string, args: string[]): string {
@@ -272,7 +267,7 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
     // Leave package.json untracked so git status --porcelain reports dirty tree
     const globalCfgPath = process.env.PI_TROOP_GLOBAL_CONFIG!;
     saveGlobalConfig(
-      { profile: "thorough", maxConcurrency: 2, maxBudgetUsd: 12 },
+      { models: { scout: "anthropic/claude-haiku-4:low" } },
       { env: { PI_TROOP_GLOBAL_CONFIG: globalCfgPath } },
     );
     updateRepoMemoryFromRun(repoRoot, {
@@ -367,7 +362,7 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
     assert.equal(res.results.filter((r) => r.ok).length, 5);
     assert.equal(res.results[2]!.ok, false);
     assert.match(res.results[2]!.error ?? "", /Transient read error/);
-    assert.ok(peakConcurrency <= 2, `peak concurrency ${peakConcurrency} exceeded 2`);
+    assert.ok(peakConcurrency <= 4, `peak concurrency ${peakConcurrency} exceeded 4`);
     assert.ok(updates.length > 0);
     assert.equal(res.usageDelta.spawnsUsed, 6);
     assert.equal(res.usageDelta.inputTokens, 1100);
@@ -376,6 +371,8 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
 
     for (const req of spawnedReqs) {
       assert.equal(req.agent, "troop-scout");
+      assert.equal(req.model, "anthropic/claude-haiku-4");
+      assert.equal(req.thinking, "low");
       assert.equal(req.outputSchema, undefined);
       assert.equal(req.toolBudget, undefined);
       assert.equal(req.workerExecutionMode, undefined);
@@ -383,8 +380,7 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
 
     // Verify [TROOP REPO CONTEXT] footer
     assert.match(res.text, /\[TROOP REPO CONTEXT\]/);
-    assert.match(res.text, /Profile: thorough \(planBeforeDispatch: true\)/);
-    assert.match(res.text, /maxConcurrency=2 \| maxBudgetUsd=\$12\.00/);
+    assert.match(res.text, /Defaults: maxConcurrency=4 \| autoApply=true/);
     assert.match(res.text, /npm test \(auto-detected\)/);
     assert.match(res.text, /Working tree: DIRTY/);
     assert.match(res.text, /Always use explicit \.ts extensions/);
@@ -546,7 +542,7 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
 
     const globalCfgPath = process.env.PI_TROOP_GLOBAL_CONFIG!;
     saveGlobalConfig(
-      { maxBudgetUsd: 5 },
+      { models: { default: "anthropic/claude-sonnet-4:medium" } },
       { env: { PI_TROOP_GLOBAL_CONFIG: globalCfgPath } },
     );
 
@@ -633,10 +629,10 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
       );
     }
 
-    // 2. Rejects raising an already-configured maxBudgetUsd (5 -> 10)
+    // 2. Rejects non-positive maxBudgetUsd
     await assert.rejects(
-      () => fakePi.callTool("troop_dispatch", { ...basePlan, maxBudgetUsd: 10 }, ctx),
-      /Cannot raise configured maxBudgetUsd/,
+      () => fakePi.callTool("troop_dispatch", { ...basePlan, maxBudgetUsd: 0 }, ctx),
+      /maxBudgetUsd must be a positive number/,
     );
 
     // 3. Dry-run eval hook (PI_TROOP_DRY_RUN_DISPATCH=1)
@@ -707,10 +703,15 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
     assert.equal(written.swarmRecommendation.recommended, true);
     assert.equal(git(repoRoot, ["branch", "--list", "troop/*"]), "");
 
-    // 4. Normal dispatch with tightened maxBudgetUsd (3 <= 5) + auto-detected finalVerifyCommands
+    // 4. Normal dispatch with maxBudgetUsd + auto-detected finalVerifyCommands + global model overrides
     await fakePi.callTool("troop_dispatch", { ...basePlan, maxBudgetUsd: 3 }, ctx);
     assert.equal(capturedConfig?.maxBudgetUsd, 3);
     assert.deepEqual(capturedConfig?.finalVerifyCommands, ["npm test"]);
+    assert.deepEqual(capturedConfig?.roleModels, {
+      "troop-scout": { model: "anthropic/claude-sonnet-4", thinking: "medium" },
+      "troop-worker": { model: "anthropic/claude-sonnet-4", thinking: "medium" },
+      "troop-verifier": { model: "anthropic/claude-sonnet-4", thinking: "medium" },
+    });
   });
 
   it("detaches cleanly on AbortSignal during interactive troop_dispatch(wait: true) without aborting workers", async () => {
@@ -976,19 +977,13 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
     assert.equal(fs.existsSync(path.join(repoRoot, "src", "fix.ts")), true);
   });
 
-  it("reloads newly configured trusted worktreeSetupCommand on troop_control(action: 'resume') after setup_required", async () => {
+  it("resumes cleanly via troop_control(action: 'resume') after setup_required", async () => {
     const repoRoot = makeTempDir("pi-troop-setup-recover-");
     initGitRepo(repoRoot);
     const globalCfgPath = process.env.PI_TROOP_GLOBAL_CONFIG!;
     const userConfigOpts = { env: { PI_TROOP_GLOBAL_CONFIG: globalCfgPath } };
 
-    // Configure and trust project worktreeSetupCommand
-    const projectCfg = { worktreeSetupCommand: "npm ci --offline" };
-    saveProjectConfig(repoRoot, projectCfg);
-    const fp = computeProjectCommandsFingerprint(projectCfg)!;
-    trustProjectCommands(repoRoot, fp, userConfigOpts);
-
-    let capturedResumeOpts: Record<string, unknown> | undefined;
+    let resumedCount = 0;
     const pausedRun: SwarmRun = {
       schemaVersion: 1,
       id: "run-setup",
@@ -1018,8 +1013,8 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
       openActive: async () => ({
         waitUntilSettled: async () => pausedRun,
         pause: async () => {},
-        resume: async (opts) => {
-          capturedResumeOpts = opts as Record<string, unknown>;
+        resume: async () => {
+          resumedCount++;
           pausedRun.status = "running";
           pausedRun.pauseReason = undefined;
         },
@@ -1050,7 +1045,7 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
     await fakePi.emitEvent("session_start", {}, ctx);
     const res = await fakePi.callTool("troop_control", { action: "resume" }, ctx);
     assert.equal((res.details as { ok: boolean }).ok, true);
-    assert.equal(capturedResumeOpts?.worktreeSetupCommand, "npm ci --offline");
+    assert.equal(resumedCount, 1);
   });
 
   it("formats autonomous triage vs humanDecisionRequired wakeups and phase-grouped widget/status lines cleanly", () => {
@@ -1581,10 +1576,6 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
     initGitRepo(repoRoot);
     const globalCfgPath = process.env.PI_TROOP_GLOBAL_CONFIG!;
     const userConfigOpts = { env: { PI_TROOP_GLOBAL_CONFIG: globalCfgPath } };
-    saveGlobalConfig(
-      { maxConcurrency: 1, maxBudgetUsd: 1.0 },
-      userConfigOpts,
-    );
 
     const spawnedTopics: string[] = [];
     const runner = new FakeRunnerAdapter({
@@ -1612,6 +1603,7 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
         cwd: repoRoot,
         runner,
         currentRunCostUsd: 0.6,
+        maxBudgetUsd: 1.0,
         userConfigOpts,
       },
     );
@@ -1696,15 +1688,20 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
     assert.equal(metered[0]?.delta.estimatedCostUsd, 0.5);
   });
 
-  it("sets planBeforeDispatch: false for thorough profile in headless mode (!ctx.hasUI) and true in interactive UI", async () => {
-    const repoRoot = makeTempDir("pi-troop-thorough-headless-");
+  it("forwards models.default and role overrides in troop_scout in both UI and headless sessions", async () => {
+    const repoRoot = makeTempDir("pi-troop-scout-models-");
     initGitRepo(repoRoot);
     const globalCfgPath = process.env.PI_TROOP_GLOBAL_CONFIG!;
     const userConfigOpts = { env: { PI_TROOP_GLOBAL_CONFIG: globalCfgPath } };
-    saveGlobalConfig({ profile: "thorough" }, userConfigOpts);
+    saveGlobalConfig(
+      { models: { default: "openai/gpt-5:medium" } },
+      userConfigOpts,
+    );
 
+    const seenModels: Array<{ model?: string; thinking?: string }> = [];
     const runner = new FakeRunnerAdapter({
-      onSpawn: async (_req, handle) => {
+      onSpawn: async (req, handle) => {
+        seenModels.push({ model: req.model, thinking: req.thinking });
         handle.complete({ output: "ok" });
       },
     });
@@ -1730,7 +1727,7 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
       { queries: [{ topic: "UI check", question: "Check" }] },
       uiCtx,
     );
-    assert.match(uiRes.text, /Profile: thorough \(planBeforeDispatch: true\)/);
+    assert.match(uiRes.text, /Defaults: maxConcurrency=4 \| autoApply=true/);
 
     const { ctx: headlessCtx } = makeFakeCtx({ cwd: repoRoot, hasUI: false });
     const headlessRes = await fakePi.callTool(
@@ -1738,10 +1735,11 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
       { queries: [{ topic: "Headless check", question: "Check" }] },
       headlessCtx,
     );
-    assert.match(
-      headlessRes.text,
-      /Profile: thorough \(planBeforeDispatch: false\)/,
-    );
+    assert.match(headlessRes.text, /Defaults: maxConcurrency=4 \| autoApply=true/);
+    assert.deepEqual(seenModels, [
+      { model: "openai/gpt-5", thinking: "medium" },
+      { model: "openai/gpt-5", thinking: "medium" },
+    ]);
   });
 
   it("pre-suppresses wakeups and awaits handleTerminal on synchronous settlement in troop_control(resume), troop_update, and wait:false dispatchFromPlan", async () => {

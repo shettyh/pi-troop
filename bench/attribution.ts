@@ -193,7 +193,6 @@ export function extractAdaptiveReviewMetrics(
   const singleAgentFastPath = run.status === "aborted" && tasks.length === 0;
 
   return {
-    ...(run.config.profile ? { profile: run.config.profile } : {}),
     ...(run.config.verifierPolicy
       ? { verifierPolicy: run.config.verifierPolicy }
       : {}),

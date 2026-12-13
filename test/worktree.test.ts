@@ -1320,11 +1320,11 @@ describe("Dependency provisioning, traps & applyIntegration", () => {
       assert.equal(blockedRuntime.strategy, "blocked");
       assert.match(
         blockedRuntime.error ?? "",
-        /\/troop resume --worktree-setup/,
+        /Ensure repository dependencies are installed/,
       );
-      assert.match(
+      assert.doesNotMatch(
         blockedRuntime.error ?? "",
-        /\/troop configure set worktreeSetupCommand/,
+        /worktreeSetupCommand|TroopController/,
       );
 
       // 3. setup_command mode without worktreeSetupCommand blocks in pre-flight & runtime
@@ -2378,7 +2378,8 @@ describe("Dependency provisioning, traps & applyIntegration", () => {
       );
       assert.equal(res.strategy, "blocked");
       assert.match(res.error ?? "", /npm ci --offline --ignore-scripts/);
-      assert.match(res.error ?? "", /\/troop resume --worktree-setup/);
+      assert.match(res.error ?? "", /Ensure repository dependencies are installed/);
+      assert.doesNotMatch(res.error ?? "", /worktreeSetupCommand|TroopController/);
 
       await wmFail.cleanupRunWorktrees("r-lock-fail", true);
     } finally {

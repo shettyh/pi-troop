@@ -1,17 +1,17 @@
 # pi-troop
 
-Multi-agent swarm orchestration extension for [Pi](https://pi.dev). **Your main Pi window is the orchestrator** — talk naturally without mode locks or modal plan traps, offload parallel read-only codebase research via `troop_scout`, dispatch parallel Git-worktree workers via `troop_dispatch`, evolve live DAGs atomically mid-wave via `troop_update`, and land verified changes safely with 1-step `/troop undo`.
+Multi-agent swarm orchestration extension for [Pi](https://pi.dev). **Your main Pi window stays the orchestrator** — talk naturally with no mode locks, offload parallel read-only research, dispatch parallel workers in isolated Git worktrees, adjust a live wave mid-flight, and land verified changes safely with 1-step `/troop undo`.
 
 ## Install
 
-`pi-troop` delegates subagent execution through `pi-subagents`, so install both packages in Pi:
+`pi-troop` runs subagents through `pi-subagents`, so install both packages in Pi:
 
 ```bash
 pi install npm:pi-subagents
 pi install npm:pi-troop
 ```
 
-Or try it for a single session without saving to Pi settings:
+Or try it for a single session without changing your Pi settings:
 
 ```bash
 pi -e npm:pi-troop
@@ -21,61 +21,48 @@ Requires **Node.js `>= 24`**, **Git**, **Pi `>= 1.9`**, and **`pi-subagents >= 0
 
 ## Quick Start
 
-Inside a Pi session in your Git repository, **just talk naturally** — no slash-command ceremony, no Troop-locked mode, and no modal review gates:
+Inside a Pi session in your Git repository, **just talk naturally** — no slash-command ceremony, no mode locks, and no modal gates:
 
 ```text
 Migrate the storage layer to an async API across all adapters and update the tests.
 ```
 
-- **Small or tightly coupled task?** Pi edits directly with its normal `edit`/`write`/`bash` tools — zero worktree or merge overhead.
-- **Large or parallelizable work?** Pi orchestrates everything through 5 focused tools while keeping you in a normal conversational Pi window:
-  1. **Parallel read-only research (`troop_scout`)** — Spawns 1..N concurrent read-only `troop-scout` subagents (`read`, `grep`, `find`, `ls`) with no artificial query cap so large codebases are explored thoroughly without bloating your main window's context.
-  2. **Conversational planning when you want it** — Ask *"propose a plan first"* (or use `/troop --plan "<goal>"` or set `profile: "thorough"`), and Pi presents contracts, phases, tasks, and file ownership right in normal chat markdown so you can iterate before dispatching.
-  3. **Async parallel wave execution (`troop_dispatch`)** — Freezes `contracts.md`, validates the DAG and disjoint `ownedPaths` leases fail-fast, and launches parallel `troop-worker` subagents in isolated Git worktrees while streaming zero-token milestone cards to scrollback and updating the live progress widget.
-  4. **Atomic mid-wave updates (`troop_update`)** — Keep talking while workers run: add new multi-task flows, edit queued tasks, amend contracts, steer/retry/skip workers, or handle worker proposals in a single validated SQLite transaction.
-  5. **Autonomous failure triage & fresh-context verification** — Transient retries and stall recycling stay silent in the deterministic engine; persistent failures, `final_verify_failed`, or `contract_blocker`s wake Pi's main window to inspect (`troop_inspect`) and remediate (`troop_update`) under deterministic guardrails (`maxAutoRemediations`, failure-signature stagnation breaker, `maxBudgetUsd`, `protectedPaths`).
-  6. **Smart landing & safe `/troop undo`** — Verified commits auto-land cleanly (`ff` → clean `merge` → non-destructive `troop/result-<runId>` review branch if tracked changes or a conflict would collide), repo memory (`.pi/troop/memory.json`) is updated, and Pi returns immediately to idle with 1-step `/troop undo` available.
+- **Small or tightly coupled task?** Pi edits directly with its normal tools — zero worktree or merge overhead.
+- **Large or parallelizable work?** Pi orchestrates the wave automatically while keeping you in your normal chat window:
+  1. **Parallel read-only research** — Investigates multiple areas of your repository concurrently without filling your main conversation with raw files.
+  2. **Conversational planning when you want it** — Ask *"propose a plan first"* (or run `/troop --plan "<goal>"`) to review shared contracts, tasks, and file ownership right in chat before dispatching.
+  3. **Parallel Git-worktree workers** — Validates task dependencies and disjoint file ownership up front, then runs independent workers concurrently in isolated Git worktrees with live progress in Pi.
+  4. **Mid-wave adjustments** — Keep talking while workers run to add tasks, edit queued work, update shared contracts, steer workers, or retry/skip failed tasks.
+  5. **Automated verification & review** — Auto-detects your repository's test/check commands (`package.json`, `Cargo.toml`, `go.mod`, `pyproject.toml`, or `Makefile`) and runs adaptive fresh-context code review across tasks and the final integrated diff.
+  6. **Smart landing & 1-step undo** — Verified changes land onto your branch automatically (fast-forward, clean merge, or a non-destructive `troop/result-<runId>` review branch if tracked edits or conflicts would collide), with `/troop undo` available to roll back cleanly.
 
-Want an explicit prompt shortcut? `/troop "<goal>"` (or `/troop --plan "<goal>"`) injects the goal right into your main Pi window so it orchestrates with `troop_scout` and `troop_dispatch`.
+Want an explicit prompt shortcut? `/troop "<goal>"` (or `/troop --plan "<goal>"`) sends the goal straight into your main Pi window for swarm orchestration.
 
-## How it works
-
-1. **Main-window orchestration, zero tool lock** — Pi's main agent keeps full conversation context and never strips `edit`, `write`, or `bash` before, during, or after a wave. When idle, `pi-troop` adds **zero** system-prompt overhead; during an active wave, it injects a compact live wave snapshot and soft guardrail guiding wave-related edits through `troop_update`.
-2. **Parallel read-only scouting & shared contracts** — `troop_scout` runs unbounded concurrent read-only research queries (bounded by `maxConcurrency` and budget/timeout) and returns structured findings plus `[TROOP REPO CONTEXT]` (profile, verification commands, dirty-tree status, and `.pi/troop/memory.json`). The main window authors `contracts.md`, optional `phase` labels, semantic task slugs, and disjoint `ownedPaths`.
-3. **Deterministic execution & adaptive adversarial review** — `TroopController` owns SQLite WAL state, Git worktree isolation, serialized merging, `ownedPaths`/`protectedPaths` enforcement, and fresh-context `troop-verifier` review. Under `balanced` (default), `verifierPolicy: "adaptive"` runs targeted per-task reviews with specialized lenses (`security`, `contracts`, `test_gaps`, `concurrency`, `correctness`) plus a holistic `finalAdversarialReview` across the integrated diff. Total spawns (`maxTotalSpawns`) are **unlimited by default**; economic safety relies on `maxBudgetUsd`, per-task retry limits, and the stagnation breaker.
-4. **Safe landing & crash-safe recovery** — Verified integration commits auto-land via `apply("auto")` (`ff` → `merge` → `troop/result-<runId>`), `/reload` recovers active runs automatically, and `/troop undo` rolls back the last landed wave safely when preconditions hold.
-
-For architecture and UX design details, see [RFC-0004: Main-Window Orchestrator](https://github.com/shettyh/pi-troop/blob/main/rfcs/0004-main-window-orchestrator.md).
-
-## Orchestrator Tools & Slash Commands
-
-### Main-Window Orchestrator Tools
-
-Registered only on Pi's main session (never inside spawned subagents when `PI_SUBAGENT_CHILD === "1"`):
-
-| Tool | Mode | Purpose |
-| --- | --- | --- |
-| **`troop_scout`** | Sync, read-only | Run 1..N parallel read-only `troop-scout` queries (`read`/`grep`/`find`/`ls`) and return structured codebase findings + `[TROOP REPO CONTEXT]`. Usable before planning or mid-wave. |
-| **`troop_dispatch`** | Async in UI / Wait in `pi -p` | Validate contracts, DAG acyclicity, disjoint concurrent `ownedPaths`, `protectedPaths`, and project command trust fail-fast; freeze `contracts.md` and launch parallel worktree execution. |
-| **`troop_update`** | Sync atomic tx | Mutate a live or paused wave in one SQLite transaction: amend contracts, add multi-task flows (`addTasks` + `beforeTaskIds`), update mutable tasks, steer/retry/skip workers, or approve/reject proposals. |
-| **`troop_inspect`** | Sync, read-only | Inspect wave `status`, individual `task`, `diff`, audit `logs`, frozen `contracts`, or shared `blackboard` entries. |
-| **`troop_control`** | Sync lifecycle | Run-level switches: `pause`, `resume` (with optional `maxBudgetUsd`), `apply`, `undo`, or `stop` (optional `force`). |
-
-### Minimal `/troop` Slash Commands
-
-Slash commands are deterministic zero-LLM utilities plus one interactive prompt shortcut:
+## Commands
 
 | Command | Description |
 | --- | --- |
-| `/troop [--plan] "<goal>"` | Interactive UI prompt shortcut: sends `<goal>` into Pi's main window to orchestrate with `troop_scout` and `troop_dispatch` (add `--plan` to confirm the plan in chat first). Bare `/troop` shows status when a wave is active or help when idle. |
-| `/troop stop [--force]` | Zero-LLM kill switch to abort any active wave immediately (`--force` also deletes worktrees & temporary branches; alias: `/troop exit`). |
-| `/troop undo` | Safe 1-step rollback of the last landed wave (refuses cleanly with a `git revert` command if `HEAD` moved or tree is dirty). |
-| `/troop configure [show\|set\|unset\|reset] [--project]` | Interactive 6-choice defaults wizard (`profile`, `model` + per-role overrides, `maxBudgetUsd`, `maxConcurrency`, `autoApply`, project `finalVerifyCommands`) plus scriptable sub-actions. |
-| `/troop status [taskRef] [--logs [n]]` | Zero-LLM view of wave progress, phases, task states, budget, single-task details, or recent audit logs. |
-| `/troop diff [taskRef]` | Zero-LLM view of the integration branch diff or a single task's diff. |
-| `/troop help` | Compact command and tool overview. |
+| `/troop [--plan] "<goal>"` | Send `<goal>` into Pi's main window to orchestrate a wave (add `--plan` to confirm the plan in chat first). Bare `/troop` shows status when a wave is active or help when idle. |
+| `/troop configure [show\|set\|unset\|reset]` | Pick models for all roles or override `scout`, `worker`, and `verifier` individually (saved globally in `~/.pi/agent/troop.json`). |
+| `/troop status [taskRef] [--logs [n]]` | Show current wave progress, phases, task states, budget, single-task details, or recent logs. |
+| `/troop diff [taskRef]` | View the wave's integrated diff or a single task's diff. |
+| `/troop undo` | Safely roll back the last landed wave (refuses cleanly with a `git revert` command if `HEAD` moved or your working tree is dirty). |
+| `/troop stop [--force]` | Stop an active wave immediately (`--force` also removes temporary worktrees and branches; alias: `/troop exit`). |
+| `/troop help` | Show a compact command overview. |
 
-See the full [Command, Tool & Configuration Reference](https://github.com/shettyh/pi-troop/blob/main/docs/reference.md) for complete tool parameter schemas, profiles, environment variables, smart landing & undo guarantees, migration notes, and configuration details.
+## Model Configuration
+
+`pi-troop` works out of the box with sensible defaults — the only setting you ever need to configure is which models to use. Run `/troop configure` for an interactive picker, or set models directly:
+
+```bash
+/troop configure set model anthropic/claude-sonnet-4:medium
+/troop configure set verifier.model anthropic/claude-opus-4:high
+/troop configure show
+```
+
+Settings are stored globally in `~/.pi/agent/troop.json` (overridable via `PI_TROOP_GLOBAL_CONFIG`).
+
+See the full [Command, Tool & Configuration Reference](https://github.com/shettyh/pi-troop/blob/main/docs/reference.md) for complete documentation of configuration options, verification and landing guarantees, orchestrator tools, and storage paths.
 
 ## Development
 
@@ -86,7 +73,7 @@ npm test
 npm run bench:smoke
 ```
 
-For deterministic synthetic benchmarks, main-window planning evals (`scout-eval`), and head-to-head A/B comparisons (`compare`), see [`bench/README.md`](https://github.com/shettyh/pi-troop/blob/main/bench/README.md).
+For synthetic benchmarks, planning evaluations (`scout-eval`), and head-to-head A/B comparisons (`compare`), see [`bench/README.md`](https://github.com/shettyh/pi-troop/blob/main/bench/README.md).
 
 ## License
 

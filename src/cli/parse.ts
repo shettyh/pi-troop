@@ -30,9 +30,9 @@ export const TROOP_SUBCOMMAND_SPECS: readonly SubcommandSpec[] = Object.freeze([
   {
     name: "configure",
     usage:
-      "/troop configure [show | set <key> <value> [--project] | unset <key> [--project] | reset [--project]]",
+      "/troop configure [show | set <key> <value> | unset <key> | reset]",
     description:
-      "Configure global (~/.pi/agent/troop.json) or project (.pi/troop.json) defaults and role models",
+      "Configure global (~/.pi/agent/troop.json) default and per-role models",
   },
   {
     name: "help",
@@ -94,29 +94,30 @@ export const RETIRED_FLAG_HINTS: Readonly<Record<string, string>> =
     "--verifier-thinking":
       "configure verifier.model via /troop configure set verifier.model provider/model:high",
     "--max-spawns":
-      "spawns are unlimited by default; use maxBudgetUsd via /troop configure or troop_dispatch for cost control",
+      "spawns are unlimited by default; mention a budget cap in chat for troop_dispatch(maxBudgetUsd) if needed",
     "--force-swarm":
       "Pi decides directly in the main window when to call troop_dispatch; just ask Pi to dispatch a swarm wave",
     "--no-apply":
-      "configure autoApply via /troop configure or ask Pi to pass autoApply: false to troop_dispatch",
+      "ask Pi to pass autoApply: false to troop_dispatch",
     "--apply":
-      "configure autoApply via /troop configure or ask Pi to pass autoApply: true to troop_dispatch",
+      "auto-apply is enabled by default; ask Pi to pass autoApply: true/false to troop_dispatch",
     "--yes":
-      "omit --plan (or set profile=balanced/fast in /troop configure) so Pi dispatches directly without gating",
-    "-y": "omit --plan (or set profile=balanced/fast in /troop configure) so Pi dispatches directly without gating",
-    "--profile": "set profile via /troop configure set profile <fast|balanced|thorough>",
+      "omit --plan so Pi dispatches directly without gating",
+    "-y": "omit --plan so Pi dispatches directly without gating",
+    "--profile":
+      "profiles were retired; pi-troop uses adaptive verification and balanced defaults automatically",
     "--concurrency":
-      "set maxConcurrency via /troop configure set maxConcurrency <n>",
+      "concurrency is managed automatically (default 4 parallel workers)",
     "--max-budget":
-      "set maxBudgetUsd via /troop configure or mention your budget cap in chat for troop_dispatch",
+      "mention your budget cap in chat so Pi passes maxBudgetUsd to troop_dispatch",
     "--trust-project-commands":
-      "confirm interactively on troop_dispatch, or set PI_TROOP_TRUST_PROJECT_COMMANDS=1 in headless mode",
+      "project config (.pi/troop.json) was retired; verification commands are auto-detected",
     "--no-verifier":
-      "verification policy is controlled by profile/verifierPolicy via /troop configure",
+      "verification policy is managed automatically (adaptive per-task + final adversarial review)",
     "--proposal-policy":
-      "set proposalPolicy via /troop configure set proposalPolicy <human_gate|auto_admit>",
+      "worker task proposals are auto-admitted by default",
     "--subagent-timeout":
-      "set subagentTimeoutMs via /troop configure set subagentTimeoutMs <ms|none>",
+      "subagent timeouts are managed automatically",
     "--scout-model":
       "set scout.model via /troop configure set scout.model <provider/model[:thinking]>",
     "--worker-model":
@@ -126,7 +127,7 @@ export const RETIRED_FLAG_HINTS: Readonly<Record<string, string>> =
     "--scout-tool-budget":
       "troop_scout queries are read-only and unbounded by default",
     "--verifier-tool-budget":
-      "set verifierToolBudget via /troop configure set verifierToolBudget <soft/hard|hard|none>",
+      "verifier tool budgets are managed automatically",
   });
 
 function removedSubcommandError(sub: string): TroopCommand {
@@ -148,18 +149,15 @@ export type TroopCommand =
       action: "set";
       key: string;
       value: string;
-      scope: "global" | "project";
     }
   | {
       kind: "configure";
       action: "unset";
       key: string;
-      scope: "global" | "project";
     }
   | {
       kind: "configure";
       action: "reset";
-      scope: "global" | "project";
     }
   | { kind: "status"; taskId?: string; logs?: true; limit?: number }
   | { kind: "diff"; taskId?: string }
@@ -301,73 +299,84 @@ function parseGoalShortcut(tokens: readonly DetailedToken[]): TroopCommand {
   return { kind: "goal", goal, plan };
 }
 
-function extractConfigureScope(
+const PROJECT_CONFIG_RETIRED_ERROR =
+  "Project config (.pi/troop.json) is no longer supported; pi-troop config is global-only in ~/.pi/agent/troop.json.";
+
+function extractConfigurePositionals(
   tail: readonly string[],
   action: "set" | "unset" | "reset",
   usage: string,
-):
-  | { ok: true; scope: "global" | "project"; positionals: string[] }
-  | { ok: false; error: string } {
-  let scope: "global" | "project" = "global";
+): { ok: true; positionals: string[] } | { ok: false; error: string } {
   const positionals: string[] = [];
   for (const tok of tail) {
-    if (tok === "--project") {
-      scope = "project";
-    } else if (tok === "--global") {
-      scope = "global";
-    } else if (action === "reset") {
+    if (tok === "--project" || tok.startsWith("--project=")) {
+      return { ok: false, error: PROJECT_CONFIG_RETIRED_ERROR };
+    }
+    if (tok === "--global") {
+      continue;
+    }
+    if (action === "reset") {
       return {
         ok: false,
         error: `Unknown argument "${tok}" for /troop configure reset. ${usage}`,
       };
-    } else if (
-      tok.startsWith("-") &&
-      (action === "unset" || positionals.length === 0)
-    ) {
+    }
+    if (tok.startsWith("-")) {
       return {
         ok: false,
         error: `Unknown flag "${tok}" for /troop configure ${action}. ${usage}`,
       };
-    } else {
-      positionals.push(tok);
     }
+    positionals.push(tok);
   }
-  return { ok: true, scope, positionals };
+  return { ok: true, positionals };
 }
 
 function parseConfigureCommand(rest: readonly string[]): TroopCommand {
   const usage =
-    "Usage: /troop configure [show | set <key> <value> [--project] | unset <key> [--project] | reset [--project]]";
+    "Usage: /troop configure [show | set <key> <value> | unset <key> | reset]";
   if (rest.length === 0) {
     return { kind: "configure", action: "wizard" };
   }
 
   const [action, ...tail] = rest;
+  if (action === "--project" || action.startsWith("--project=")) {
+    return { kind: "error", message: PROJECT_CONFIG_RETIRED_ERROR };
+  }
+  if (action === "--global" && tail.length === 0) {
+    return { kind: "configure", action: "wizard" };
+  }
+
   if (action === "wizard" || action === "show") {
-    if (tail.length > 0) return { kind: "error", message: usage };
+    for (const tok of tail) {
+      if (tok === "--project" || tok.startsWith("--project=")) {
+        return { kind: "error", message: PROJECT_CONFIG_RETIRED_ERROR };
+      }
+      if (tok === "--global") continue;
+      return { kind: "error", message: usage };
+    }
     return { kind: "configure", action };
   }
 
   if (action === "set" || action === "unset" || action === "reset") {
-    const parsed = extractConfigureScope(tail, action, usage);
+    const parsed = extractConfigurePositionals(tail, action, usage);
     if (!parsed.ok) return { kind: "error", message: parsed.error };
-    const { scope, positionals } = parsed;
+    const { positionals } = parsed;
 
     if (action === "reset") {
-      return { kind: "configure", action: "reset", scope };
+      return { kind: "configure", action: "reset" };
     }
     if (action === "unset") {
       if (positionals.length !== 1) return { kind: "error", message: usage };
-      return { kind: "configure", action: "unset", key: positionals[0], scope };
+      return { kind: "configure", action: "unset", key: positionals[0] };
     }
-    if (positionals.length < 2) return { kind: "error", message: usage };
-    const [key, ...valueParts] = positionals;
+    if (positionals.length !== 2) return { kind: "error", message: usage };
+    const [key, value] = positionals;
     return {
       kind: "configure",
       action: "set",
       key,
-      value: valueParts.join(" "),
-      scope,
+      value,
     };
   }
 

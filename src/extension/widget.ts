@@ -344,7 +344,7 @@ function buildPauseAttentionText(
     case "spawn_ceiling":
       return "spawn ceiling reached — ask Pi to resume or /troop stop";
     case "setup_required":
-      return "worktree setup required — configure worktreeSetupCommand (--project) & resume";
+      return "worktree setup required — fix repo dependencies & resume, or /troop stop";
     case "proposal_review":
       return `${pluralize(Math.max(1, pendingProposals), "pending proposal")} — review in chat via troop_update`;
     case "contract_amendment":

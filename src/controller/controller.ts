@@ -459,7 +459,7 @@ export class TroopController {
           preFlight.reason ??
           "Worktree dependency provisioning requires worktreeSetupCommand";
         throw new Error(
-          `Cannot dispatch wave: ${detail}. Configure worktreeSetupCommand via /troop configure set worktreeSetupCommand "<cmd>" --project and retry.`,
+          `Cannot dispatch wave: ${detail}. Ensure repository dependencies and lockfiles support isolated worktrees and retry.`,
         );
       }
     }

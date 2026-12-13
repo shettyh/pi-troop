@@ -230,7 +230,7 @@ describe("MAST failure attribution and adaptive review telemetry", () => {
       autoAmendmentsUsed: 0,
       createdAt: "2026-12-13T00:00:00.000Z",
       updatedAt: "2026-12-13T00:01:00.000Z",
-      config: resolveRunConfig({ profile: "balanced" }),
+      config: resolveRunConfig(),
       budget: {
         spawnsUsed: 4,
         inputTokens: 1000,
@@ -276,7 +276,6 @@ describe("MAST failure attribution and adaptive review telemetry", () => {
       events,
     );
 
-    assert.equal(review.profile, "balanced");
     assert.equal(review.verifierPolicy, "adaptive");
     assert.equal(review.verifiersRun, 1);
     assert.equal(review.verifiersSkipped, 1);
@@ -332,7 +331,7 @@ describe("MAST failure attribution and adaptive review telemetry", () => {
         contractVersion: 1,
         contractSha256: "abc",
         status: "completed",
-        config: resolveRunConfig({ profile: "balanced" }),
+        config: resolveRunConfig(),
       });
       store.insertTasks([
         {
@@ -641,38 +640,56 @@ describe("scout-eval scorer and replay suite", () => {
       model: "anthropic/claude-sonnet-4-5",
       thinking: "medium",
     });
-    const validated = validatePersistedConfig(cfg, { scope: "global" });
-    assert.equal(validated.profile, "balanced");
-    assert.equal(validated.autoApply, true);
-    assert.equal(validated.roleModels?.["troop-scout"]?.model, "anthropic/claude-sonnet-4-5");
-    assert.equal(validated.roleModels?.["troop-scout"]?.thinking, "medium");
+    const warnings: string[] = [];
+    const validated = validatePersistedConfig(cfg, { warnings });
+    assert.deepEqual(warnings, []);
+    assert.deepEqual(validated, {
+      models: { default: "anthropic/claude-sonnet-4-5:medium" },
+    });
   });
 });
 
 describe("head-to-head A/B compare runner", () => {
   it("parses and validates compare arms", () => {
-    assert.deepEqual(parseCompareArms(undefined), ["single", "troop-balanced"]);
-    assert.deepEqual(
-      parseCompareArms("single,troop-fast,troop-balanced,troop-thorough"),
-      ["single", "troop-fast", "troop-balanced", "troop-thorough"],
-    );
+    assert.deepEqual(parseCompareArms(undefined), ["single", "troop"]);
+    assert.deepEqual(parseCompareArms("single,troop"), ["single", "troop"]);
     assert.throws(() => parseCompareArms("single,invalid-arm"), /Invalid compare arm/);
   });
 
-  it("builds valid RFC-0004 global config and natural prompts (no /troop run)", () => {
-    const cfg = buildArmGlobalConfig("thorough", {
+  it("builds valid Option A global config and natural prompts (no /troop run)", () => {
+    const cfg = buildArmGlobalConfig({
       model: "anthropic/claude-sonnet-4-5",
       thinking: "high",
-      maxBudgetUsd: 12.5,
-      concurrency: 4,
     });
-    const validated = validatePersistedConfig(cfg, { scope: "global" });
-    assert.equal(validated.profile, "thorough");
-    assert.equal(validated.autoApply, true);
-    assert.equal(validated.maxBudgetUsd, 12.5);
-    assert.equal(validated.maxConcurrency, 4);
-    assert.equal(validated.roleModels?.["troop-worker"]?.model, "anthropic/claude-sonnet-4-5");
-    assert.equal(validated.roleModels?.["troop-worker"]?.thinking, "high");
+    const warnings: string[] = [];
+    const validated = validatePersistedConfig(cfg, { warnings });
+    assert.deepEqual(warnings, []);
+    assert.deepEqual(validated, {
+      models: { default: "anthropic/claude-sonnet-4-5:high" },
+    });
+    assert.deepEqual(validatePersistedConfig(buildArmGlobalConfig()), {});
+
+    // Colon-containing model IDs (e.g. Ollama tags) preserve tag when appending :thinking
+    const colonCfg = buildArmGlobalConfig({
+      model: "ollama/qwen2.5:32b",
+      thinking: "HIGH",
+    });
+    assert.deepEqual(validatePersistedConfig(colonCfg), {
+      models: { default: "ollama/qwen2.5:32b:high" },
+    });
+    assert.deepEqual(
+      validatePersistedConfig(
+        buildArmGlobalConfig({
+          model: "anthropic/claude-sonnet-4-5:low",
+          thinking: "high",
+        }),
+      ),
+      { models: { default: "anthropic/claude-sonnet-4-5:high" } },
+    );
+    assert.throws(
+      () => buildArmGlobalConfig({ model: "openai/gpt-5", thinking: "turbo" }),
+      /Invalid thinking level/,
+    );
 
     const plainPrompt = buildComparePrompt("Build feature X", false);
     assert.equal(plainPrompt, "Build feature X");
@@ -688,7 +705,7 @@ describe("head-to-head A/B compare runner", () => {
   it("computes Pass@1, speedup ratio, cost ratio, and MAST scorecard across arms", async () => {
     const report = await runCompare({
       scenarios: [waveFanoutScenario, modularCommerceScenario, antiSwarmOffByOneScenario],
-      arms: ["single", "troop-balanced"],
+      arms: ["single", "troop"],
       model: "anthropic/claude-sonnet-4-5",
       checkFalsePositives: true,
       executor: async (scenario, arm): Promise<CompareArmRunResult> => {
@@ -726,14 +743,14 @@ describe("head-to-head A/B compare runner", () => {
     assert.equal(report.summaries.length, 2);
 
     const single = report.summaries.find((s) => s.arm === "single")!;
-    const balanced = report.summaries.find((s) => s.arm === "troop-balanced")!;
+    const troop = report.summaries.find((s) => s.arm === "troop")!;
     assert.equal(single.passed, 2);
     assert.equal(single.total, 3);
-    assert.equal(balanced.passed, 3);
-    assert.equal(balanced.total, 3);
-    assert.equal(balanced.fastPathCount, 1);
-    assert.equal(balanced.speedupVsSingle, 2);
-    assert.equal(balanced.costRatioVsSingle, 1.5);
+    assert.equal(troop.passed, 3);
+    assert.equal(troop.total, 3);
+    assert.equal(troop.fastPathCount, 1);
+    assert.equal(troop.speedupVsSingle, 2);
+    assert.equal(troop.costRatioVsSingle, 1.5);
 
     const md = formatCompareMarkdown(report);
     assert.ok(md.includes("# pi-troop Head-to-Head A/B Scorecard"));

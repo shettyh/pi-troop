@@ -8,18 +8,10 @@ import type {
   TaskNode,
   TaskRisk,
   ToolBudget,
-  TroopProfile,
   TroopRole,
   VerifierPolicy,
   WorkerExecutionMode,
-  WorktreeNodeModulesMode,
 } from "./types.ts";
-
-export const VALID_PROFILES: readonly TroopProfile[] = Object.freeze([
-  "fast",
-  "balanced",
-  "thorough",
-] as const);
 
 export const VALID_VERIFIER_POLICIES = Object.freeze([
   "off",
@@ -60,75 +52,11 @@ export function isValidTaskRisk(value: unknown): value is TaskRisk {
   );
 }
 
-export interface ProfilePreset {
-  readonly defaultThinking: string;
-  readonly verifierPolicy: VerifierPolicy;
-  readonly finalAdversarialReview: boolean;
-  readonly requireFreshVerifier: boolean;
-  readonly proposalPolicy: ProposalPolicy;
-  readonly planByDefault: boolean;
-  readonly maxAutoRemediations: number;
-  readonly maxAutoAmendments: number;
-}
-
-export const PROFILE_PRESETS: Readonly<Record<TroopProfile, ProfilePreset>> =
-  Object.freeze({
-    fast: Object.freeze({
-      defaultThinking: "low",
-      verifierPolicy: "off" as VerifierPolicy,
-      finalAdversarialReview: false,
-      requireFreshVerifier: false,
-      proposalPolicy: "auto_admit" as ProposalPolicy,
-      planByDefault: false,
-      maxAutoRemediations: 1,
-      maxAutoAmendments: 1,
-    }),
-    balanced: Object.freeze({
-      defaultThinking: "medium",
-      verifierPolicy: "adaptive" as VerifierPolicy,
-      finalAdversarialReview: true,
-      requireFreshVerifier: true,
-      proposalPolicy: "auto_admit" as ProposalPolicy,
-      planByDefault: false,
-      maxAutoRemediations: 2,
-      maxAutoAmendments: 1,
-    }),
-    thorough: Object.freeze({
-      defaultThinking: "high",
-      verifierPolicy: "always" as VerifierPolicy,
-      finalAdversarialReview: true,
-      requireFreshVerifier: true,
-      proposalPolicy: "human_gate" as ProposalPolicy,
-      planByDefault: true,
-      maxAutoRemediations: 2,
-      maxAutoAmendments: 1,
-    }),
-  });
-
-export function isValidProfile(value: unknown): value is TroopProfile {
-  return (
-    typeof value === "string" &&
-    (VALID_PROFILES as readonly string[]).includes(value)
-  );
-}
-
 export const VALID_ROLES = Object.freeze([
   "troop-scout",
   "troop-worker",
   "troop-verifier",
 ] as const satisfies readonly TroopRole[]);
-
-export const VALID_PROPOSAL_POLICIES = Object.freeze([
-  "human_gate",
-  "auto_admit",
-] as const satisfies readonly ProposalPolicy[]);
-
-export const VALID_NODE_MODULES_MODES = Object.freeze([
-  "auto",
-  "setup_command",
-  "cow_clone",
-  "symlink",
-] as const satisfies readonly WorktreeNodeModulesMode[]);
 
 /** Maximum timeoutMs accepted by both pi-subagents delegation and RPC spawn paths (INT32_MAX, ~24.85 days). */
 export const MAX_SUBAGENT_TIMEOUT_MS = 2_147_483_647;
@@ -153,12 +81,12 @@ export const DEFAULT_RUN_CONFIG: Readonly<RunConfig> = Object.freeze({
   finalVerifyCommands: Object.freeze([]) as unknown as string[],
   worktreeNodeModulesMode: "auto",
   requireFreshVerifier: true,
-  verifierPolicy: "always",
-  finalAdversarialReview: false,
+  verifierPolicy: "adaptive",
+  finalAdversarialReview: true,
   autoApply: true,
   scopePolicy: "strict",
   protectedPaths: DEFAULT_PROTECTED_PATHS as unknown as string[],
-  proposalPolicy: "human_gate",
+  proposalPolicy: "auto_admit",
   maxProposedTasksPerRun: 8,
   maxProposalDepth: 2,
   onTaskFailure: "continue_independent",
@@ -235,12 +163,6 @@ export function validateToolBudget(
   return { hard };
 }
 
-export function formatToolBudget(budget: ToolBudget): string {
-  return budget.soft !== undefined
-    ? `${budget.soft}/${budget.hard}`
-    : String(budget.hard);
-}
-
 function cloneRoleModels(
   roleModels: Partial<Record<TroopRole, RoleModelOverride>> | undefined,
 ): Partial<Record<TroopRole, RoleModelOverride>> | undefined {
@@ -252,7 +174,7 @@ function cloneRoleModels(
       result[role] = { ...override };
     }
   }
-  return result;
+  return Object.keys(result).length > 0 ? result : undefined;
 }
 
 function validateAndCloneComplexityModels(
@@ -333,87 +255,45 @@ export function resolveWorkerModelForTask(
     : undefined;
 }
 
-export function resolveRunConfig(partial?: Partial<RunConfig>): RunConfig {
-  let profile: TroopProfile | undefined;
-  let profilePreset: ProfilePreset | undefined;
-  if (partial?.profile !== undefined) {
-    if (!isValidProfile(partial.profile)) {
-      throw new Error(
-        `Invalid profile "${String(partial.profile)}": expected one of ${VALID_PROFILES.join(", ")}`,
-      );
-    }
-    profile = partial.profile;
-    profilePreset = PROFILE_PRESETS[profile];
+function assertNonNegativeInteger(value: unknown, field: string): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new Error(
+      `Invalid ${field} "${String(value)}": expected a non-negative integer`,
+    );
   }
+  return value;
+}
 
+export function resolveRunConfig(partial?: Partial<RunConfig>): RunConfig {
   const maxConcurrency =
     partial?.maxConcurrency ?? DEFAULT_RUN_CONFIG.maxConcurrency;
   const maxQueuedForMerge = partial?.maxQueuedForMerge ?? maxConcurrency;
 
   const proposalPolicy: ProposalPolicy =
-    partial?.proposalPolicy ??
-    profilePreset?.proposalPolicy ??
-    DEFAULT_RUN_CONFIG.proposalPolicy;
+    partial?.proposalPolicy ?? DEFAULT_RUN_CONFIG.proposalPolicy;
   if (proposalPolicy !== "human_gate" && proposalPolicy !== "auto_admit") {
     throw new Error(
       `Invalid proposalPolicy "${String(proposalPolicy)}": expected "human_gate" or "auto_admit"`,
     );
   }
 
-  const maxAutoRemediations =
-    partial?.maxAutoRemediations ??
-    profilePreset?.maxAutoRemediations ??
-    DEFAULT_RUN_CONFIG.maxAutoRemediations ??
-    2;
-  if (
-    typeof maxAutoRemediations !== "number" ||
-    !Number.isInteger(maxAutoRemediations) ||
-    maxAutoRemediations < 0
-  ) {
-    throw new Error(
-      `Invalid maxAutoRemediations "${String(maxAutoRemediations)}": expected a non-negative integer`,
-    );
-  }
-
-  const maxAutoAmendments =
-    partial?.maxAutoAmendments ??
-    profilePreset?.maxAutoAmendments ??
-    DEFAULT_RUN_CONFIG.maxAutoAmendments ??
-    1;
-  if (
-    typeof maxAutoAmendments !== "number" ||
-    !Number.isInteger(maxAutoAmendments) ||
-    maxAutoAmendments < 0
-  ) {
-    throw new Error(
-      `Invalid maxAutoAmendments "${String(maxAutoAmendments)}": expected a non-negative integer`,
-    );
-  }
-
-  const maxProposedTasksPerRun =
+  const maxAutoRemediations = assertNonNegativeInteger(
+    partial?.maxAutoRemediations ?? DEFAULT_RUN_CONFIG.maxAutoRemediations ?? 2,
+    "maxAutoRemediations",
+  );
+  const maxAutoAmendments = assertNonNegativeInteger(
+    partial?.maxAutoAmendments ?? DEFAULT_RUN_CONFIG.maxAutoAmendments ?? 1,
+    "maxAutoAmendments",
+  );
+  const maxProposedTasksPerRun = assertNonNegativeInteger(
     partial?.maxProposedTasksPerRun ??
-    DEFAULT_RUN_CONFIG.maxProposedTasksPerRun;
-  if (
-    typeof maxProposedTasksPerRun !== "number" ||
-    !Number.isInteger(maxProposedTasksPerRun) ||
-    maxProposedTasksPerRun < 0
-  ) {
-    throw new Error(
-      `Invalid maxProposedTasksPerRun "${String(maxProposedTasksPerRun)}": expected a non-negative integer`,
-    );
-  }
-
-  const maxProposalDepth =
-    partial?.maxProposalDepth ?? DEFAULT_RUN_CONFIG.maxProposalDepth;
-  if (
-    typeof maxProposalDepth !== "number" ||
-    !Number.isInteger(maxProposalDepth) ||
-    maxProposalDepth < 0
-  ) {
-    throw new Error(
-      `Invalid maxProposalDepth "${String(maxProposalDepth)}": expected a non-negative integer`,
-    );
-  }
+      DEFAULT_RUN_CONFIG.maxProposedTasksPerRun,
+    "maxProposedTasksPerRun",
+  );
+  const maxProposalDepth = assertNonNegativeInteger(
+    partial?.maxProposalDepth ?? DEFAULT_RUN_CONFIG.maxProposalDepth,
+    "maxProposalDepth",
+  );
 
   const workerExecutionMode: WorkerExecutionMode =
     partial?.workerExecutionMode ?? DEFAULT_RUN_CONFIG.workerExecutionMode;
@@ -426,7 +306,10 @@ export function resolveRunConfig(partial?: Partial<RunConfig>): RunConfig {
     );
   }
 
-  if (partial?.verifierPolicy !== undefined && !isValidVerifierPolicy(partial.verifierPolicy)) {
+  if (
+    partial?.verifierPolicy !== undefined &&
+    !isValidVerifierPolicy(partial.verifierPolicy)
+  ) {
     throw new Error(
       `Invalid verifierPolicy "${String(partial.verifierPolicy)}": expected one of ${VALID_VERIFIER_POLICIES.join(", ")}`,
     );
@@ -442,41 +325,19 @@ export function resolveRunConfig(partial?: Partial<RunConfig>): RunConfig {
 
   const coercedOffFromLegacyFlag =
     partial?.requireFreshVerifier === false && partial?.verifierPolicy !== "off";
-
-  let verifierPolicy: VerifierPolicy;
-  if (coercedOffFromLegacyFlag) {
-    verifierPolicy = "off";
-  } else if (partial?.verifierPolicy !== undefined) {
-    verifierPolicy = partial.verifierPolicy;
-  } else if (partial?.requireFreshVerifier === false) {
-    verifierPolicy = "off";
-  } else if (partial?.requireFreshVerifier === true) {
-    verifierPolicy = profilePreset
-      ? profilePreset.verifierPolicy === "off"
-        ? "always"
-        : profilePreset.verifierPolicy
-      : "always";
-  } else if (profilePreset) {
-    verifierPolicy = profilePreset.verifierPolicy;
-  } else {
-    verifierPolicy = DEFAULT_RUN_CONFIG.requireFreshVerifier ? "always" : "off";
-  }
-
+  const verifierPolicy: VerifierPolicy =
+    partial?.requireFreshVerifier === false
+      ? "off"
+      : (partial?.verifierPolicy ?? DEFAULT_RUN_CONFIG.verifierPolicy);
   const requireFreshVerifier = verifierPolicy !== "off";
-
-  let finalAdversarialReview: boolean;
-  if (coercedOffFromLegacyFlag) {
-    finalAdversarialReview = false;
-  } else if (partial?.finalAdversarialReview !== undefined) {
-    finalAdversarialReview = partial.finalAdversarialReview;
-  } else if (verifierPolicy === "off") {
-    finalAdversarialReview = false;
-  } else {
-    finalAdversarialReview = profilePreset?.finalAdversarialReview ?? false;
-  }
+  const finalAdversarialReview = coercedOffFromLegacyFlag
+    ? false
+    : (partial?.finalAdversarialReview ??
+      (verifierPolicy === "off"
+        ? false
+        : DEFAULT_RUN_CONFIG.finalAdversarialReview));
 
   const config: RunConfig = {
-    ...(profile ? { profile } : {}),
     maxConcurrency,
     maxQueuedForMerge,
     maxRetriesPerTask:

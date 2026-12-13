@@ -1,4 +1,3 @@
-import { PROFILE_PRESETS, formatToolBudget } from "../config.ts";
 import { formatDurationMs, formatUsd, shortSha } from "../format-utils.ts";
 import type {
   BlackboardEntry,
@@ -6,18 +5,10 @@ import type {
   SwarmRun,
   TaskInspection,
   TaskNode,
-  ToolBudget,
   TroopEvent,
   TroopStatusSnapshot,
 } from "../types.ts";
-import {
-  CONFIG_FIELD_SPECS,
-  getEffectiveConfigValue,
-  type ConfigSource,
-  type ConfigurableKey,
-  type EffectiveConfigResult,
-  type UntrustedProjectShellCommands,
-} from "../user-config.ts";
+import type { EffectiveConfigResult } from "../user-config.ts";
 
 export type TroopStatusSnapshotLike = TroopStatusSnapshot;
 
@@ -171,7 +162,7 @@ export function formatPauseReasonMessage(
     case "integrity_error":
       return "paused (integrity_error) — the integration branch changed outside pi-troop (ref CAS mismatch); inspect with /troop diff and /troop status --logs, then /troop stop (resuming is unsafe)";
     case "setup_required":
-      return 'paused (setup_required) — configure worktreeSetupCommand via /troop configure set worktreeSetupCommand "<cmd>" --project, then resume via troop_control(action="resume")';
+      return 'paused (setup_required) — worktree dependency setup failed; fix repository dependencies or lockfile, then resume via troop_control(action="resume") or /troop stop';
     default:
       return `paused (${reason}) — inspect /troop status or resume via troop_control(action="resume")`;
   }
@@ -219,11 +210,7 @@ function buildNextCommandHints(snapshot: TroopStatusSnapshotLike): string[] {
         );
         break;
       case "setup_required":
-        hints.push(
-          '/troop configure set worktreeSetupCommand "<cmd>" --project',
-          'troop_control(action="resume")',
-          "/troop stop",
-        );
+        hints.push('troop_control(action="resume")', "/troop stop");
         break;
       case "integrity_error":
         hints.push("/troop diff", "/troop status --logs", "/troop stop");
@@ -448,150 +435,37 @@ function formatCompactOwnedPaths(
   return `${paths.slice(0, maxShown).join(", ")} (+${paths.length - maxShown} more)`;
 }
 
-function formatConfigDisplayValue(key: ConfigurableKey, value: unknown): string {
-  if (key.endsWith(".model")) {
-    return typeof value === "string" && value.length > 0 ? value : "(inherit)";
-  }
-  if (key === "maxBudgetUsd") {
-    return typeof value === "number" ? formatUsd(value) : "(unlimited)";
-  }
-  if (key === "subagentTimeoutMs") {
-    return typeof value === "number" ? String(value) : "(unlimited)";
-  }
-  if (key === "scoutToolBudget" || key === "verifierToolBudget") {
-    if (value && typeof value === "object" && "hard" in value) {
-      return formatToolBudget(value as ToolBudget);
-    }
-    return "(unlimited)";
-  }
-  if (key === "complexityModels") {
-    return typeof value === "string" && value.trim().length > 0
-      ? value
-      : "(none)";
-  }
-  if (key === "worktreeSetupCommand") {
-    return typeof value === "string" && value.length > 0 ? value : "(none)";
-  }
-  if (Array.isArray(value)) {
-    return value.length > 0 ? value.join(", ") : "(none)";
-  }
-  if (value === undefined) {
-    return "(none)";
-  }
-  return String(value);
-}
-
-export function formatUntrustedProjectCommandsDetails(
-  untrusted: UntrustedProjectShellCommands,
-): string {
-  const lines: string[] = [
-    `Project config: ${untrusted.projectConfigPath}`,
-    `Fingerprint: ${untrusted.fingerprint.slice(0, 12)}`,
-  ];
-  if (untrusted.worktreeSetupCommand) {
-    lines.push(`  worktreeSetupCommand: ${untrusted.worktreeSetupCommand}`);
-  }
-  if (
-    untrusted.perMergeVerifyCommands &&
-    untrusted.perMergeVerifyCommands.length > 0
-  ) {
-    lines.push(
-      `  perMergeVerifyCommands: ${untrusted.perMergeVerifyCommands.join(" ; ")}`,
-    );
-  }
-  if (
-    untrusted.finalVerifyCommands &&
-    untrusted.finalVerifyCommands.length > 0
-  ) {
-    lines.push(
-      `  finalVerifyCommands: ${untrusted.finalVerifyCommands.join(" ; ")}`,
-    );
-  }
-  return lines.join("\n");
-}
-
-function formatConfigRow(
-  key: ConfigurableKey,
-  value: unknown,
-  source: ConfigSource,
-): string {
-  return `  ${key}: ${formatConfigDisplayValue(key, value)} [${source}]`;
-}
-
-const TIER1_CONFIG_KEYS: readonly ConfigurableKey[] = [
-  "profile",
-  "scout.model",
-  "worker.model",
-  "verifier.model",
-  "maxBudgetUsd",
-  "maxConcurrency",
-  "autoApply",
-  "finalVerifyCommands",
-];
-
-const EFFECTIVE_CONFIG_SECTIONS: ReadonlyArray<{
-  title: string;
-  keys: readonly ConfigurableKey[];
-}> = [
-  {
-    title: "Essentials (Tier 1: /troop configure)",
-    keys: TIER1_CONFIG_KEYS,
-  },
-  {
-    title: "Advanced (Tier 2: JSON / CLI overrides)",
-    keys: CONFIG_FIELD_SPECS.map((s) => s.key).filter(
-      (k) => !TIER1_CONFIG_KEYS.includes(k),
-    ),
-  },
-];
-
 export function formatEffectiveConfig(effective: EffectiveConfigResult): string {
-  const { config, sources } = effective;
-  const preset = PROFILE_PRESETS[effective.profile];
+  const models = effective.globalConfig.models;
+  const defaultModel = models?.default;
+  const formatRole = (slot: "scout" | "worker" | "verifier"): string => {
+    const explicit = models?.[slot];
+    if (explicit) return `${explicit} [global]`;
+    if (defaultModel) return `${defaultModel} [from model]`;
+    return "(inherit session) [default]";
+  };
+
   const lines: string[] = [
-    "pi-troop effective configuration",
-    `Global config:  ${effective.globalConfigPath} (${effective.globalConfigExists ? "exists" : "not created"})`,
-    `Project config: ${effective.projectConfigPath ? `${effective.projectConfigPath} (${effective.projectConfigExists ? "exists" : "not created"})` : "(not in a Git repository)"}`,
+    "pi-troop configuration",
+    `Config file: ${effective.globalConfigPath} (${effective.globalConfigExists ? "exists" : "not created"})`,
     "",
-    `Profile: ${effective.profile} [${sources.profile}]`,
-    `  implies: thinking ${preset.defaultThinking} (when a model has no :thinking) · verifierPolicy ${preset.verifierPolicy} · finalAdversarialReview ${preset.finalAdversarialReview} · proposalPolicy ${preset.proposalPolicy} · plan gate ${preset.planByDefault ? "on" : "off"} · maxAutoRemediations ${preset.maxAutoRemediations} · maxAutoAmendments ${preset.maxAutoAmendments}`,
+    "Models:",
+    `  model (default): ${defaultModel ?? "(inherit session)"} [${effective.sources.model}]`,
+    `  scout.model:     ${formatRole("scout")}`,
+    `  worker.model:    ${formatRole("worker")}`,
+    `  verifier.model:  ${formatRole("verifier")}`,
   ];
 
-  for (const section of EFFECTIVE_CONFIG_SECTIONS) {
-    lines.push("", `${section.title}:`);
-    for (const key of section.keys) {
-      if (key === "profile") continue;
-      lines.push(
-        formatConfigRow(
-          key,
-          getEffectiveConfigValue(config, key),
-          sources[key],
-        ),
-      );
-    }
-  }
-
-  if (effective.deprecationWarnings.length > 0) {
-    lines.push("", "[WARNING] Deprecated config (non-fatal):");
-    for (const w of effective.deprecationWarnings) {
+  if (effective.warnings.length > 0) {
+    lines.push("", "[WARNING] Config notes (non-fatal):");
+    for (const w of effective.warnings) {
       lines.push(`  - ${w}`);
     }
   }
 
-  if (effective.untrustedProjectShellCommands) {
-    lines.push(
-      "",
-      "[WARNING] Untrusted project shell commands in .pi/troop.json (NOT applied until trusted):",
-      formatUntrustedProjectCommandsDetails(
-        effective.untrustedProjectShellCommands,
-      ),
-      "Interactive runs prompt once to trust them; headless runs fail unless PI_TROOP_TRUST_PROJECT_COMMANDS=1 is set.",
-    );
-  }
-
   lines.push(
     "",
-    "Commands: /troop configure  |  /troop configure set <key> <value> [--project]  |  /troop configure unset <key> [--project]  |  /troop configure reset [--project]",
+    "Commands: /troop configure  |  /troop configure set <model|scout.model|worker.model|verifier.model> <provider/model[:thinking]>  |  /troop configure unset <key>  |  /troop configure reset",
   );
 
   return lines.join("\n");

@@ -227,6 +227,8 @@ describe("TroopController end-to-end & fault-injection suite", () => {
         runner,
         worktreeManager: wm,
         config: {
+          verifierPolicy: "always",
+          finalAdversarialReview: false,
           perMergeVerifyCommands: ['node -e "process.exit(0)"'],
           finalVerifyCommands: [
             'node -e "const fs=require(\'node:fs\'); if(!fs.existsSync(\'src/index.ts\')) process.exit(1)"',
@@ -550,6 +552,8 @@ describe("TroopController end-to-end & fault-injection suite", () => {
         runner,
         worktreeManager: wm,
         config: {
+          verifierPolicy: "always",
+          finalAdversarialReview: false,
           maxConcurrency: 1,
           maxQueuedForMerge: 1,
           maxVerifierRetries: 1,
@@ -958,7 +962,11 @@ describe("TroopController end-to-end & fault-injection suite", () => {
           repoRoot,
           runner,
           worktreeManager: wm,
-          config: { maxVerifierRetries: 2 },
+          config: {
+            verifierPolicy: "always",
+            finalAdversarialReview: false,
+            maxVerifierRetries: 2,
+          },
         },
       );
       await verifierStarted;
@@ -1163,7 +1171,11 @@ describe("TroopController end-to-end & fault-injection suite", () => {
           repoRoot,
           runner: runner1,
           worktreeManager: wm,
-          config: { maxAutoRemediations: 0 },
+          config: {
+            verifierPolicy: "always",
+            finalAdversarialReview: false,
+            maxAutoRemediations: 0,
+          },
         },
       );
 
@@ -1765,7 +1777,7 @@ describe("TroopController end-to-end & fault-injection suite", () => {
           worktreeManager: wm,
           config: { requireFreshVerifier: false },
         }),
-      /Cannot dispatch wave:.*worktreeSetupCommand.*sync-server\/package/i,
+      /Cannot dispatch wave:.*sync-server\/package.*isolated worktrees/i,
     );
     assert.equal(
       await TroopController.openActive({ repoRoot, runner, worktreeManager: wm }),
@@ -1973,14 +1985,14 @@ describe("TroopController end-to-end & fault-injection suite", () => {
       (a) =>
         a.level === "warning" &&
         a.message.includes('Task "t2"') &&
-        a.message.includes("/troop resume --worktree-setup"),
+        a.message.includes("Ensure repository dependencies are installed"),
     );
     assert.equal(setupAlerts.length, 1);
 
     // Diagnostic and audit event are recorded cleanly
     assert.match(
       c2.getLastDiagnostic() ?? "",
-      /Task "t2".*\/troop resume --worktree-setup/,
+      /Task "t2".*Ensure repository dependencies are installed/,
     );
     const events = c2.store.readEvents();
     const setupAudit = events.find(
@@ -2366,6 +2378,8 @@ describe("TroopController end-to-end & fault-injection suite", () => {
           runner,
           worktreeManager: wm,
           config: {
+            verifierPolicy: "always",
+            finalAdversarialReview: false,
             workerExecutionMode: opts.workerExecutionMode,
             ...(opts.subagentTimeoutMs !== undefined
               ? { subagentTimeoutMs: opts.subagentTimeoutMs }

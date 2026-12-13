@@ -33,7 +33,7 @@ import {
 } from "./types.ts";
 
 const SETUP_RECOVERY_HINT =
-  'Configure worktreeSetupCommand (e.g., via /troop resume --worktree-setup "<cmd>" or /troop configure set worktreeSetupCommand "<cmd>" --project).';
+  "Ensure repository dependencies are installed and lockfiles are consistent, then retry.";
 
 export interface LockfileOfflineSetup {
   readonly lockfile: string;
@@ -528,7 +528,7 @@ function evaluateProvisioningBlockReason(
   }
 
   if (traps.hasWorkspaceTrap || traps.hasManifestTrap) {
-    return `Dependency isolation trap requires worktreeSetupCommand: ${traps.reasons.join("; ")}`;
+    return `Dependency isolation trap prevents safe node_modules reuse: ${traps.reasons.join("; ")}`;
   }
 
   return undefined;
@@ -802,7 +802,7 @@ export async function provisionWorktreeDeps(
           strategy: "blocked",
           syntheticPaths: host.getSyntheticPaths(wtPath),
           traps,
-          error: `Copy-on-Write clone unavailable;${autoSuffix} ${SETUP_RECOVERY_HINT} Or opt into worktreeNodeModulesMode='symlink'.`,
+          error: `Copy-on-Write clone unavailable;${autoSuffix} ${SETUP_RECOVERY_HINT}`,
         }));
       }
       cloned.push(relNm);

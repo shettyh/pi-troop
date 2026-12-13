@@ -4,7 +4,7 @@
 
 - **Fast deterministic CI smoke runs (runs anywhere, including CI)** — `npm run bench:smoke` and `test/bench.test.ts` feed each scenario's reference plan directly into `TroopController.createFromPlan` (and `TroopController.mutateDag` for contract-amendment recovery) using `WorktreeManager` + `FakeRunnerAdapter` with **zero `troop-scout` spawns, no `pi` CLI, no `pi-subagents`, and no LLM credentials required**.
 - **Main-window planning eval (`scout-eval`)** — evaluates main-window planning and swarm-vs-solo routing across 16 cases using `PI_TROOP_DRY_RUN_DISPATCH=1` (or 100% offline with `--replay`).
-- **Head-to-head live A/B compare (`compare`)** — compares single-agent Pi (`pi -p --mode json`) against `pi-troop` profiles (`troop-fast`, `troop-balanced`, `troop-thorough`) from identical `baseCommit`s using isolated temp `PI_TROOP_GLOBAL_CONFIG` files and plain natural prompts.
+- **Head-to-head live A/B compare (`compare`)** — compares single-agent Pi (`pi -p --mode json`) against `pi-troop` (`troop`) from identical `baseCommit`s using isolated temp `PI_TROOP_GLOBAL_CONFIG` files and plain natural prompts.
 - **Interactive live Pi dogfooding (`init` -> `pi -e .` -> `grade`)** — materialize a clean Git repo, run a real session in Pi, and grade against hidden acceptance tests while extracting objective SQLite/event metrics.
 
 Requires **Node.js `>= 24.0.0`** (native TypeScript execution + `node:sqlite`) and `git` / `tar`.
@@ -68,7 +68,7 @@ All subcommands are invoked via `node bench/cli.ts <subcommand> [options]`. Valu
 | `grade` | `<scenarioId> --repo <path> [--ref <ref>] [--run-id <runId>] [--check-fp] [--json]` | Export `<ref>` (default `HEAD`) to a clean temp dir, overlay hidden acceptance tests, run `gradeCommands`, and print report + `SwarmRunMetrics` (including adaptive review stats & MAST failure attribution). | `0` if all grade commands pass, `1` if any fail or on error. |
 | `smoke` | `[scenarioId] [--json]` | Run the deterministic RFC-0004 reference smoke pipeline (`createFromPlan` + `mutateDag`) for all scenarios (or a single `<scenarioId>`) using `FakeRunnerAdapter` and print a summary table. | `0` if every scenario passes baseline, pre-grade fail, completed run, and post-grade; `1` otherwise. |
 | `scout-eval` | `[--replay] [--case <id1,id2>] [--category <cat>] [--model <m>] [--thinking <t>] [--concurrency <n>] [--timeout <ms>] [--pi-subagents <path>] [--out <path>] [--json]` | Evaluate main-window planning & routing across 16 cases using `PI_TROOP_DRY_RUN_DISPATCH=1` (or `--replay` offline against reference drafts), scoring routing precision/recall, DAG parallelism, `ownedPaths` tightness, semantic slugs, and contract coverage. | `0` if all cases succeed with valid schema, `1` otherwise. |
-| `compare` | `[scenarioId1,scenarioId2] [--arms single,troop-balanced] [--model <m>] [--thinking <t>] [--max-budget <usd>] [--concurrency <n>] [--timeout <ms>] [--force-swarm] [--check-fp] [--pi-subagents <path>] [--keep-repos] [--out <path>] [--json]` | Head-to-head live A/B runner comparing `single` (`pi -p --mode json`) vs `troop-fast` / `troop-balanced` / `troop-thorough` from identical `baseCommit`s via isolated temp `PI_TROOP_GLOBAL_CONFIG` files and plain natural prompts, emitting a Markdown + JSON scorecard. | `0` if every arm passes all selected scenarios, `1` otherwise. |
+| `compare` | `[scenarioId1,scenarioId2] [--arms single,troop] [--model <m>] [--thinking <t>] [--timeout <ms>] [--force-swarm] [--check-fp] [--pi-subagents <path>] [--keep-repos] [--out <path>] [--json]` | Head-to-head live A/B runner comparing `single` (`pi -p --mode json`) vs `troop` from identical `baseCommit`s via isolated temp `PI_TROOP_GLOBAL_CONFIG` files and plain natural prompts, emitting a Markdown + JSON scorecard. | `0` if every arm passes all selected scenarios, `1` otherwise. |
 | `help` | *(also `--help`, `-h`)* | Print CLI usage summary. | `0`. |
 
 ## Built-in Scenarios
@@ -94,7 +94,7 @@ All subcommands are invoked via `node bench/cli.ts <subcommand> [options]`. Valu
 Evaluates **RFC-0004 main-window planning quality & swarm-vs-solo routing** across all 16 cases (9 dogfood scenarios + 7 extra parallel/refactor/anti-swarm traps):
 
 - **Offline `--replay` mode:** validates and scores each case's reference draft using `validateScoutDraft` with zero LLM calls.
-- **Live mode:** runs `pi -p --mode json` with `pi-troop` loaded, `PI_TROOP_DRY_RUN_DISPATCH=1`, `PI_TROOP_TRUST_PROJECT_COMMANDS=1`, and an isolated temp `PI_TROOP_GLOBAL_CONFIG` against each materialized scenario repo using the plain natural `goal` prompt:
+- **Live mode:** runs `pi -p --mode json` with `pi-troop` loaded, `PI_TROOP_DRY_RUN_DISPATCH=1`, and an isolated temp `PI_TROOP_GLOBAL_CONFIG` against each materialized scenario repo using the plain natural `goal` prompt:
   - When the main window calls `troop_dispatch`, full pre-flight validation runs and `.pi/troop/dry-run-plan.json` is written (without creating Git branches or spawning workers); `scout-eval` parses and scores it as `recommended: true` on routing, parallelism, `ownedPaths` tightness, semantic slugs, and contract coverage.
   - When `.pi/troop/dry-run-plan.json` is **not** written (the main window handled the goal directly as a solo edit), `scout-eval` records a clean `recommended: false` single-agent decision so anti-swarm traps score accurately.
 
@@ -111,15 +111,15 @@ node bench/cli.ts scout-eval \
 
 ### Head-to-Head A/B Compare (`compare`)
 
-Runs identical scenarios from the same `baseCommit` + model under single-agent Pi vs `pi-troop` profiles (`troop-fast`, `troop-balanced`, `troop-thorough`):
+Runs identical scenarios from the same `baseCommit` + model under single-agent Pi (`single`) vs `pi-troop` (`troop`):
 
-- Writes an isolated temp `PI_TROOP_GLOBAL_CONFIG` JSON per arm (`profile`, `roleModels`, `maxBudgetUsd`, `maxConcurrency`, `autoApply: true`) with `PI_TROOP_TRUST_PROJECT_COMMANDS=1` so the materialized scenario repo stays 100% clean.
+- Writes an isolated temp `PI_TROOP_GLOBAL_CONFIG` JSON for the `troop` arm (`{ "models": { "default": "<model>[:<thinking>]" } }`, or `{}` when no `--model` is passed) so the materialized scenario repo stays 100% clean and isolated from `~/.pi/agent/troop.json` while using built-in balanced defaults and auto-apply.
 - Sends the plain natural `scenario.goal` prompt directly to `pi -p --mode json` (no legacy `/troop run` command). Passing `--force-swarm` appends an explicit user instruction telling Pi to execute via `troop_scout` and `troop_dispatch`.
 - Computes `singleAgentFastPath = !latestRunId` (true whenever the main window solved the task directly without dispatching a swarm wave).
 
 ```bash
 node bench/cli.ts compare wave-fanout,anti-swarm-offbyone,modular-commerce \
-  --arms single,troop-fast,troop-balanced \
+  --arms single,troop \
   --model anthropic/claude-sonnet-4-5 \
   --check-fp \
   --out bench/results/compare-sonnet

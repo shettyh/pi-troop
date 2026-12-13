@@ -16,7 +16,6 @@ export {
   formatPauseReasonMessage,
   formatStatusReport,
   formatTaskInspection,
-  formatUntrustedProjectCommandsDetails,
   pluralize,
   type TroopStatusSnapshotLike,
 } from "./cli/format.ts";

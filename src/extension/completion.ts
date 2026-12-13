@@ -268,7 +268,7 @@ export function buildWakeupContent(
       );
     } else {
       lines.push(
-        "INSTRUCTION (HUMAN DECISION REQUIRED — humanDecisionRequired: true): Present the 1-sentence root cause and concrete options to the user (e.g. raise budget via `troop_control(action=\"resume\", maxBudgetUsd=...)`, confirm breaking contract amendment with `allowBreaking: true`, retry/skip via `troop_update`, configure `worktreeSetupCommand` and resume, or `/troop stop`) and wait for their reply.",
+        "INSTRUCTION (HUMAN DECISION REQUIRED — humanDecisionRequired: true): Present the 1-sentence root cause and concrete options to the user (e.g. raise budget via `troop_control(action=\"resume\", maxBudgetUsd=...)`, confirm breaking contract amendment with `allowBreaking: true`, retry/skip via `troop_update`, resolve worktree dependency setup and resume, or `/troop stop`) and wait for their reply.",
       );
     }
   } else {

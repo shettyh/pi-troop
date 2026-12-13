@@ -20,8 +20,6 @@ export type PauseReason =
   | "integrity_error"
   | "setup_required";
 
-export type TroopProfile = "fast" | "balanced" | "thorough";
-
 export type TaskStatus =
   | "pending"
   | "ready"
@@ -71,7 +69,6 @@ export interface RoleModelOverride {
 }
 
 export interface RunConfig {
-  profile?: TroopProfile;
   maxConcurrency: number;
   maxQueuedForMerge?: number;
   maxRetriesPerTask: number;
@@ -91,8 +88,8 @@ export interface RunConfig {
   preserveVerifyCachePaths?: string[];
   worktreeNodeModulesMode: WorktreeNodeModulesMode;
   requireFreshVerifier: boolean;
-  verifierPolicy?: VerifierPolicy;
-  finalAdversarialReview?: boolean;
+  verifierPolicy: VerifierPolicy;
+  finalAdversarialReview: boolean;
   autoApply: boolean;
   scopePolicy: "strict";
   protectedPaths: string[];
