@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.12.1](https://github.com/shettyh/pi-troop/compare/v0.12.0...v0.12.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* harden dirty-tree landing, scout-eval validation, and CLI/RFC cleanup ([33a34d4](https://github.com/shettyh/pi-troop/commit/33a34d4781781cf69601a148b224c5a821ca167d))
+* recover legacy run statuses, fix ceiling/readEvents edge cases, restore coverage ([f32fa09](https://github.com/shettyh/pi-troop/commit/f32fa09c5281ee122e8d715a4a2f1673e4eafa06))
+
 ## [0.12.0](https://github.com/shettyh/pi-troop/compare/v0.11.0...v0.12.0) (2026-12-13)
 
 
