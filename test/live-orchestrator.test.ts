@@ -2026,24 +2026,44 @@ describe("Live Pi Orchestrator UX & Controller-Level Completion", () => {
     await crPi.commands.get("troop")!.handler('"Small fix" --plan', crCtx.ctx);
     assert.deepEqual(crPi.getActiveTools(), initialTools);
 
-    // 4. Failed startScout after warm run unlocks so user is never stranded locked out
+    // 4. Failed startScout after warm run (and during fresh in-flight startScout) locks during scouting and unlocks on rejection
     const failStartPi = makeRichFakePi({ initialActiveTools: initialTools });
     const warmCtrl = makeLiveController(
-      makeSnapshot({ run: makeRun({ status: "completed" }) }),
+      makeSnapshot({ run: makeRun({ status: "contract_review" }) }),
     );
+    let failScoutAttempt = 0;
+    let lockedDuringInFlightScout = false;
+    let blockedToolDuringInFlightScout = false;
     createPiTroopExtension({
       resolveRepoRoot: () => "/tmp/fake-repo",
       registerRoles: () => ({ ok: true, dispose() {} }),
       createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
       createRunner: () => new FakeRunnerAdapter(),
       openActive: async () => null,
-      openLatestRun: async () => warmCtrl.ctrl,
-      startScout: async () => {
+      openLatestRun: async () => null,
+      startScout: async (_goal, opts) => {
+        failScoutAttempt++;
+        if (failScoutAttempt === 1) {
+          lockedDuringInFlightScout =
+            !failStartPi.getActiveTools().includes("edit") &&
+            !failStartPi.getActiveTools().includes("bash");
+          const guardRes = (await failStartPi.fireEvent(
+            "tool_call",
+            { type: "tool_call", toolCallId: "tc-scout", toolName: "bash", input: {} },
+            failCtx.ctx,
+          )) as { block?: boolean } | undefined;
+          blockedToolDuringInFlightScout = guardRes?.block === true;
+          warmCtrl.bindCallbacks(opts.onStateChange);
+          return { controller: warmCtrl.ctrl, draft: makeDraft() };
+        }
         throw new Error("scout failed to launch");
       },
     })(failStartPi.pi);
     const failCtx = makeFakeCtx({ hasUI: true });
-    await failStartPi.commands.get("troop")!.handler("status", failCtx.ctx);
+    await failStartPi.commands.get("troop")!.handler('"Warm Wave 1"', failCtx.ctx);
+    assert.equal(lockedDuringInFlightScout, true);
+    assert.equal(blockedToolDuringInFlightScout, true);
+    await new Promise((r) => setTimeout(r, 20));
     assert.deepEqual(failStartPi.getActiveTools(), expectedLocked);
     await assert.rejects(
       () =>
@@ -2059,6 +2079,113 @@ describe("Live Pi Orchestrator UX & Controller-Level Completion", () => {
       /scout failed to launch/,
     );
     assert.deepEqual(failStartPi.getActiveTools(), initialTools);
+
+    // 4b. Fresh /troop "<goal>" locks during in-flight startScout and restores tools if startScout rejects
+    const freshRejectPi = makeRichFakePi({ initialActiveTools: initialTools });
+    let lockedDuringFreshReject = false;
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => null,
+      openLatestRun: async () => null,
+      startScout: async () => {
+        lockedDuringFreshReject =
+          !freshRejectPi.getActiveTools().includes("edit") &&
+          !freshRejectPi.getActiveTools().includes("bash");
+        throw new Error("initial scout boom");
+      },
+    })(freshRejectPi.pi);
+    const freshRejectCtx = makeFakeCtx({ hasUI: true });
+    await freshRejectPi.commands
+      .get("troop")!
+      .handler('"Rejecting scout"', freshRejectCtx.ctx);
+    assert.equal(lockedDuringFreshReject, true);
+    assert.deepEqual(freshRejectPi.getActiveTools(), initialTools);
+    assert.equal(
+      await freshRejectPi.fireEvent(
+        "tool_call",
+        { type: "tool_call", toolCallId: "tc-post-reject", toolName: "edit", input: {} },
+        freshRejectCtx.ctx,
+      ),
+      undefined,
+    );
+
+    // 4c. Post-/troop stop inspection (/troop diff, /troop status, troop_inspect) & cold failed-run status NEVER re-lock tools
+    const postStopPi = makeRichFakePi({ initialActiveTools: initialTools });
+    const postStopCtrl = makeLiveController(
+      makeSnapshot({ run: makeRun({ id: "post-stop-1", status: "contract_review" }) }),
+    );
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => null,
+      openLatestRun: async () => postStopCtrl.ctrl,
+      startScout: async (_g, opts) => {
+        postStopCtrl.bindCallbacks(opts.onStateChange);
+        return { controller: postStopCtrl.ctrl, draft: makeDraft() };
+      },
+    })(postStopPi.pi);
+    const postStopCtx = makeFakeCtx({ hasUI: true });
+    await postStopPi.commands.get("troop")!.handler('"Wave then stop"', postStopCtx.ctx);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(postStopPi.getActiveTools(), expectedLocked);
+    await postStopPi.commands.get("troop")!.handler("stop", postStopCtx.ctx);
+    assert.deepEqual(postStopPi.getActiveTools(), initialTools);
+    assert.ok(
+      postStopCtrl.calls.some((c) => c.method === "shutdown"),
+      "terminal /troop stop should call ctrl.shutdown()",
+    );
+
+    // Now inspect via /troop diff, /troop status, and troop_inspect -> MUST stay unlocked!
+    await postStopPi.commands.get("troop")!.handler("diff", postStopCtx.ctx);
+    await postStopPi.commands.get("troop")!.handler("status", postStopCtx.ctx);
+    await postStopPi.tools
+      .get("troop_inspect")!
+      .execute("insp-post", { action: "status" }, undefined, undefined, postStopCtx.ctx as any);
+    assert.deepEqual(postStopPi.getActiveTools(), initialTools);
+    assert.equal(
+      await postStopPi.fireEvent(
+        "tool_call",
+        { type: "tool_call", toolCallId: "tc-post-inspect", toolName: "bash", input: {} },
+        postStopCtx.ctx,
+      ),
+      undefined,
+    );
+    const postStopPrompt = (await postStopPi.fireEvent(
+      "before_agent_start",
+      {
+        type: "before_agent_start",
+        messageType: "user",
+        prompt: "explain diff",
+        systemPrompt: "BASE",
+      },
+      postStopCtx.ctx,
+    )) as { systemPrompt?: string } | undefined;
+    assert.ok(postStopPrompt?.systemPrompt);
+    assert.match(postStopPrompt.systemPrompt, /Troop mode is not locked/i);
+    assert.doesNotMatch(postStopPrompt.systemPrompt, /Direct file edits and shell execution.*are locked/i);
+
+    // Cold session inspecting a historical failed run via /troop status stays unlocked
+    const coldFailPi = makeRichFakePi({ initialActiveTools: initialTools });
+    const coldFailCtrl = makeLiveController(
+      makeSnapshot({ run: makeRun({ id: "cold-fail", status: "failed" }) }),
+    );
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => null,
+      openLatestRun: async () => coldFailCtrl.ctrl,
+    })(coldFailPi.pi);
+    const coldFailCtx = makeFakeCtx({ hasUI: true });
+    await coldFailPi.commands.get("troop")!.handler("status", coldFailCtx.ctx);
+    assert.deepEqual(coldFailPi.getActiveTools(), initialTools);
+    assert.equal(coldFailPi.setActiveToolsCalls.length, 0);
 
     // 5. If setActiveTools throws, defense-in-depth tool_call guardrail still blocks
     const throwingPi = makeRichFakePi({
@@ -2384,14 +2511,142 @@ describe("Live Pi Orchestrator UX & Controller-Level Completion", () => {
       undefined,
     );
 
-    // 4. Direct unit check on buildFollowupContext bounds
+    // 4. Persisted undone run after /reload (!appliedHeadSha && preApplyHeadSha) hydrates as undone:
+    //    prompt does NOT tell LLM to apply/stack, and followup does NOT pass baseRef.
+    const reloadedUndoneSnap = makeSnapshot({
+      run: makeRun({
+        id: "run-reloaded-undone",
+        status: "completed",
+        targetBranch: "main",
+        preApplyHeadSha: "1111111111111111111111111111111111111111",
+        appliedHeadSha: undefined,
+      }),
+    });
+    const reloadedUndonePrompt = buildTroopOrchestratorContext(
+      reloadedUndoneSnap,
+      null,
+    );
+    assert.ok(reloadedUndonePrompt);
+    assert.match(reloadedUndonePrompt, /Landing: undone on main/);
+    assert.doesNotMatch(reloadedUndonePrompt, /Completed run is NOT yet applied/);
+
+    const richReloadUndone = makeRichFakePi();
+    const reloadUndoneCtrl = makeLiveController(reloadedUndoneSnap);
+    const reloadUndoneW2 = makeLiveController(
+      makeSnapshot({ run: makeRun({ id: "run-reloaded-undone-w2", status: "contract_review" }) }),
+    );
+    let capturedReloadUndoneBaseRef: string | undefined = "sentinel";
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => null,
+      openLatestRun: async () => reloadUndoneCtrl.ctrl,
+      startScout: async (_goal, opts) => {
+        capturedReloadUndoneBaseRef = opts.baseRef;
+        reloadUndoneW2.bindCallbacks(opts.onStateChange);
+        return { controller: reloadUndoneW2.ctrl, draft: makeDraft() };
+      },
+    })(richReloadUndone.pi);
+    const uiReloadUndone = makeFakeCtx({ hasUI: true });
+    await richReloadUndone.commands.get("troop")!.handler("status", uiReloadUndone.ctx);
+    await richReloadUndone.tools
+      .get("troop_steer")!
+      .execute(
+        "fup-reload-undone",
+        { action: "followup", message: "Fresh follow-up after reload" },
+        undefined,
+        undefined,
+        uiReloadUndone.ctx as any,
+      );
+    assert.equal(capturedReloadUndoneBaseRef, undefined);
+
+    // 5. Genuinely unapplied completed run after /reload (!appliedHeadSha && !preApplyHeadSha, landing=null):
+    //    prompt and startFollowupRun BOTH consistently treat run.integrationBranch as unapplied & stackable!
+    const reloadedUnappliedSnap = makeSnapshot({
+      run: makeRun({
+        id: "run-reloaded-unapplied",
+        status: "completed",
+        integrationBranch: "troop/run-reloaded-unapplied/integration",
+        preApplyHeadSha: undefined,
+        appliedHeadSha: undefined,
+      }),
+    });
+    const reloadedUnappliedPrompt = buildTroopOrchestratorContext(
+      reloadedUnappliedSnap,
+      null,
+    );
+    assert.ok(reloadedUnappliedPrompt);
+    assert.match(
+      reloadedUnappliedPrompt,
+      /troop\/run-reloaded-unapplied\/integration/,
+    );
+    const richReloadUnapplied = makeRichFakePi();
+    const reloadUnappliedCtrl = makeLiveController(reloadedUnappliedSnap);
+    const reloadUnappliedW2 = makeLiveController(
+      makeSnapshot({ run: makeRun({ id: "run-reloaded-unapplied-w2", status: "contract_review" }) }),
+    );
+    let capturedReloadUnappliedBaseRef: string | undefined;
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => null,
+      openLatestRun: async () => reloadUnappliedCtrl.ctrl,
+      startScout: async (_goal, opts) => {
+        capturedReloadUnappliedBaseRef = opts.baseRef;
+        reloadUnappliedW2.bindCallbacks(opts.onStateChange);
+        return { controller: reloadUnappliedW2.ctrl, draft: makeDraft() };
+      },
+    })(richReloadUnapplied.pi);
+    const uiReloadUnapplied = makeFakeCtx({ hasUI: true });
+    await richReloadUnapplied.commands
+      .get("troop")!
+      .handler("status", uiReloadUnapplied.ctx);
+    await richReloadUnapplied.tools
+      .get("troop_steer")!
+      .execute(
+        "fup-reload-unapplied",
+        { action: "followup", message: "Stack after reload" },
+        undefined,
+        undefined,
+        uiReloadUnapplied.ctx as any,
+      );
+    assert.equal(
+      capturedReloadUnappliedBaseRef,
+      "troop/run-reloaded-unapplied/integration",
+    );
+
+    // 6. Direct unit check on buildFollowupContext bounds and latest-N highlight slicing
+    const manyHighlights = Array.from({ length: 15 }, (_, i) => ({
+      authorTaskId: `t${i}`,
+      category: "decision",
+      title: `Decision ${i}`,
+      body: `Detail ${i}`,
+    }));
     const ctxBounded = buildFollowupContext(
       makeSnapshot({ contractsMarkdown: longContracts }),
-      undefined,
+      {
+        runId: "r-many",
+        goal: "Many highlights",
+        status: "completed",
+        blackboardHighlights: manyHighlights,
+      },
       "troop/result-x",
     );
     assert.equal(ctxBounded.stackedOnUnappliedBranch, "troop/result-x");
     assert.ok((ctxBounded.previousContractsExcerpt?.length ?? 0) <= 4000);
+    assert.equal(ctxBounded.previousBlackboardHighlights?.length, 10);
+    assert.equal(
+      ctxBounded.previousBlackboardHighlights?.[0]?.title,
+      "Decision 5",
+    );
+    assert.equal(
+      ctxBounded.previousBlackboardHighlights?.[9]?.title,
+      "Decision 14",
+    );
   });
 
   it("integrates end-to-end with real TroopController: fallback_branch Wave 1 -> stacked Wave 2 with followupContext -> apply with unrelated untracked file -> undo -> stop restores tools", async () => {

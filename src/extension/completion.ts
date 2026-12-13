@@ -422,6 +422,18 @@ export class TroopLifecycleCoordinator {
           : {}),
         appliedHeadSha: snapshot.run.appliedHeadSha,
       };
+    } else if (
+      snapshot.run.status === "completed" &&
+      snapshot.run.preApplyHeadSha
+    ) {
+      this.lastLanding = {
+        runId: snapshot.run.id,
+        status: "undone",
+        ...(snapshot.run.targetBranch
+          ? { targetBranch: snapshot.run.targetBranch }
+          : {}),
+        preApplyHeadSha: snapshot.run.preApplyHeadSha,
+      };
     } else if (this.lastLanding && this.lastLanding.runId !== snapshot.run.id) {
       this.lastLanding = null;
     }

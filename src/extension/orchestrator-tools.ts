@@ -131,26 +131,89 @@ export function computeLockedActiveTools(
   return out;
 }
 
+const UNAPPLIED_LANDING_STATUSES = new Set([
+  "fallback_branch",
+  "skipped",
+  "failed",
+]);
+
+export function resolveEffectiveLandingState(
+  snapshot: TroopStatusSnapshotLike | null,
+  landing: TroopLandingState | null,
+): TroopLandingState | null {
+  if (!snapshot) return null;
+  const { run } = snapshot;
+  if (landing && landing.runId === run.id) {
+    return landing;
+  }
+  if (run.appliedHeadSha) {
+    return {
+      runId: run.id,
+      status: "applied",
+      ...(run.targetBranch ? { targetBranch: run.targetBranch } : {}),
+      ...(run.preApplyHeadSha
+        ? { preApplyHeadSha: run.preApplyHeadSha }
+        : {}),
+      appliedHeadSha: run.appliedHeadSha,
+    };
+  }
+  if (run.status === "completed" && run.preApplyHeadSha) {
+    return {
+      runId: run.id,
+      status: "undone",
+      ...(run.targetBranch ? { targetBranch: run.targetBranch } : {}),
+      preApplyHeadSha: run.preApplyHeadSha,
+    };
+  }
+  return null;
+}
+
+export function resolveUnappliedCompletedBranch(
+  snapshot: TroopStatusSnapshotLike | null,
+  landing: TroopLandingState | null,
+): string | undefined {
+  if (!snapshot || snapshot.run.status !== "completed") {
+    return undefined;
+  }
+  const { run } = snapshot;
+  if (run.appliedHeadSha) {
+    return undefined;
+  }
+  const effective = resolveEffectiveLandingState(snapshot, landing);
+  if (effective) {
+    if (!UNAPPLIED_LANDING_STATUSES.has(effective.status)) {
+      return undefined;
+    }
+    return (
+      effective.branchName?.trim() ||
+      run.integrationBranch?.trim() ||
+      undefined
+    );
+  }
+  if (!run.preApplyHeadSha) {
+    return run.integrationBranch?.trim() || undefined;
+  }
+  return undefined;
+}
+
+export function isTroopActiveStatus(status: string | undefined): boolean {
+  return typeof status === "string" && ACTIVE_RUN_STATUSES.has(status);
+}
+
 export function buildBlockedToolReason(
   toolName: string,
   snapshot: TroopStatusSnapshotLike | null,
   landing: TroopLandingState | null,
 ): string {
   const runPart = snapshot
-    ? `run ${snapshot.run.id} (${snapshot.run.status})`
-    : "an active Troop session";
-  const effectiveLanding =
-    landing && snapshot && landing.runId === snapshot.run.id ? landing : null;
-  const unappliedHint =
-    snapshot?.run.status === "completed" &&
-    !snapshot.run.appliedHeadSha &&
-    (effectiveLanding?.status === "fallback_branch" ||
-      effectiveLanding?.status === "skipped" ||
-      effectiveLanding?.status === "failed")
-      ? ' To apply the completed branch, call `troop_control(action: "apply")` instead of running git commands.'
-      : "";
+    ? `pi-troop run ${snapshot.run.id} (${snapshot.run.status})`
+    : "a pi-troop session";
+  const unappliedBranch = resolveUnappliedCompletedBranch(snapshot, landing);
+  const unappliedHint = unappliedBranch
+    ? ' To apply the completed branch, call `troop_control(action: "apply")` instead of running git commands.'
+    : "";
   return (
-    `Tool "${toolName}" is locked while pi-troop ${runPart} is active. ` +
+    `Tool "${toolName}" is locked while ${runPart} is active. ` +
     `Use \`troop_control\` (apply, undo, pause, resume, skip_task, approve_proposal, reject_proposal, amend_contract, diagnose, stop), ` +
     `\`troop_steer\` (steer_task, retry_task, followup), or \`troop_inspect\` (status, task, diff, logs, contracts) ` +
     `and read-only tools instead.${unappliedHint} ` +
@@ -195,12 +258,14 @@ export function buildFollowupContext(
     MAX_FOLLOWUP_DIFFSTAT_CHARS,
   );
 
-  const highlights: NonNullable<
+  const allHighlights: NonNullable<
     TroopFollowupContextLike["previousBlackboardHighlights"]
   > = [];
   if (prevSummary?.blackboardHighlights) {
-    for (const h of prevSummary.blackboardHighlights) {
-      if (highlights.length >= MAX_FOLLOWUP_HIGHLIGHTS) break;
+    const recentCandidates = prevSummary.blackboardHighlights.slice(
+      -MAX_FOLLOWUP_HIGHLIGHTS * 3,
+    );
+    for (const h of recentCandidates) {
       const authorTaskId = h.authorTaskId ?? h.taskId;
       const category = h.category ?? h.kind;
       const title = truncateFollowupText(
@@ -212,7 +277,7 @@ export function buildFollowupContext(
         MAX_FOLLOWUP_HIGHLIGHT_BODY_CHARS,
       );
       if (!title && !body) continue;
-      highlights.push({
+      allHighlights.push({
         ...(authorTaskId ? { authorTaskId } : {}),
         ...(category ? { category } : {}),
         ...(title ? { title } : {}),
@@ -220,6 +285,7 @@ export function buildFollowupContext(
       });
     }
   }
+  const highlights = allHighlights.slice(-MAX_FOLLOWUP_HIGHLIGHTS);
 
   const taskSummaries: NonNullable<
     TroopFollowupContextLike["previousTaskSummaries"]
@@ -276,6 +342,7 @@ export function buildFollowupContext(
 export function buildTroopOrchestratorContext(
   snapshot: TroopStatusSnapshotLike | null,
   landing: TroopLandingState | null,
+  opts?: { locked?: boolean },
 ): string | undefined {
   if (!snapshot || snapshot.run.status === "aborted") {
     return undefined;
@@ -317,20 +384,7 @@ export function buildTroopOrchestratorContext(
     lines.push(`Pending contract blockers: ${snapshot.pendingContractBlockersCount}`);
   }
 
-  const effectiveLanding: TroopLandingState | null =
-    landing && landing.runId === run.id
-      ? landing
-      : run.appliedHeadSha
-        ? {
-            runId: run.id,
-            status: "applied",
-            ...(run.targetBranch ? { targetBranch: run.targetBranch } : {}),
-            ...(run.preApplyHeadSha
-              ? { preApplyHeadSha: run.preApplyHeadSha }
-              : {}),
-            appliedHeadSha: run.appliedHeadSha,
-          }
-        : null;
+  const effectiveLanding = resolveEffectiveLandingState(snapshot, landing);
 
   if (effectiveLanding) {
     if (effectiveLanding.status === "applied") {
@@ -379,6 +433,24 @@ export function buildTroopOrchestratorContext(
     }
   }
 
+  const isLocked = opts?.locked !== false;
+  const unappliedBranch = resolveUnappliedCompletedBranch(snapshot, landing);
+
+  if (!isLocked && !isActive) {
+    lines.push(
+      "",
+      "Orchestrator instructions (historical Troop run — Troop mode is not locked):",
+      "- This is a historical terminal run inspected after exiting Troop mode; direct editing/shell tools remain unlocked.",
+      "- Use `troop_inspect` (`status`, `task`, `diff`, `logs`, `contracts`) for read-only inspection, `troop_control` (`apply`, `undo`) for landing/rollback, or `troop_steer(action: \"followup\")` to start a new Troop-locked wave.",
+    );
+    if (unappliedBranch) {
+      lines.push(
+        `- Unapplied completed run: commits remain on \`${unappliedBranch}\`. To land them, call \`troop_control(action: "apply")\`, or call \`troop_steer(action: "followup")\` to stack a new wave on top of \`${unappliedBranch}\`.`,
+      );
+    }
+    return lines.join("\n");
+  }
+
   lines.push(
     "",
     "Orchestrator instructions (Troop-locked mode):",
@@ -393,18 +465,10 @@ export function buildTroopOrchestratorContext(
       "- In-flight steering & retries: route changes or hints to workers via `troop_steer(action: \"steer_task\" | \"retry_task\")`.",
     );
   } else if (run.status === "completed") {
-    const isUnapplied =
-      !run.appliedHeadSha &&
-      (effectiveLanding === null ||
-        effectiveLanding.status === "fallback_branch" ||
-        effectiveLanding.status === "skipped" ||
-        effectiveLanding.status === "failed");
-    if (isUnapplied) {
-      const branchLabel =
-        effectiveLanding?.branchName ?? run.integrationBranch;
+    if (unappliedBranch) {
       lines.push(
-        `- Completed run is NOT yet applied (commits are on \`${branchLabel}\`): to land changes onto the user's branch, ALWAYS call \`troop_control(action: "apply")\` (NEVER run raw \`git merge\` or shell commands).`,
-        `- Follow-up work: for ANY follow-up implementation, tweak, or bugfix (even a small 1-file change), ALWAYS call \`troop_steer(action: "followup")\` — Wave 2 will stack directly on top of \`${branchLabel}\`, size the plan to the request, build in a worktree, verify, and land cleanly with \`/troop undo\`.`,
+        `- Completed run is NOT yet applied (commits are on \`${unappliedBranch}\`): to land changes onto the user's branch, ALWAYS call \`troop_control(action: "apply")\` (NEVER run raw \`git merge\` or shell commands).`,
+        `- Follow-up work: for ANY follow-up implementation, tweak, or bugfix (even a small 1-file change), ALWAYS call \`troop_steer(action: "followup")\` — Wave 2 will stack directly on top of \`${unappliedBranch}\`, size the plan to the request, build in a worktree, verify, and land cleanly with \`/troop undo\`.`,
       );
     } else if (effectiveLanding?.status === "applied") {
       lines.push(
@@ -466,6 +530,7 @@ export function registerTroopOrchestratorHooksAndTools(
       const block = buildTroopOrchestratorContext(
         host.getActiveOrWarmSnapshot(),
         host.getLandingState(),
+        { locked: host.isTroopSessionLocked() },
       );
       if (!block) return undefined;
       return {
@@ -1083,6 +1148,11 @@ export function registerTroopOrchestratorHooksAndTools(
             } catch {
               // Best-effort forced cleanup.
             }
+          }
+          try {
+            await ctrl.shutdown();
+          } catch {
+            // Ignore shutdown cleanup errors on stop.
           }
           host.clearController(ctx);
           return textResult(

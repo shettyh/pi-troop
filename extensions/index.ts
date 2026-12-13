@@ -32,8 +32,10 @@ import {
 import {
   buildFollowupContext,
   computeLockedActiveTools,
+  isTroopActiveStatus,
   isTroopLockableStatus,
   registerTroopOrchestratorHooksAndTools,
+  resolveUnappliedCompletedBranch,
 } from "../src/extension/orchestrator-tools.ts";
 import {
   runContractAmendmentGate,
@@ -72,11 +74,6 @@ export type { PiTroopExtensionDeps, TroopControllerLike };
 
 const WIDGET_KEY = "pi-troop";
 const DEFAULT_SESSION_START_RETRY_DELAYS_MS: readonly number[] = [250, 1000];
-const UNAPPLIED_LANDING_STATUSES = new Set([
-  "fallback_branch",
-  "skipped",
-  "failed",
-]);
 
 function isTransientSessionStartRpcError(err: unknown): boolean {
   if (err && typeof err === "object") {
@@ -290,10 +287,13 @@ export function createPiTroopExtension(
     function syncToolLockForSnapshot(
       snapshot: TroopStatusSnapshotLike | null,
     ): void {
-      if (snapshot && isTroopLockableStatus(snapshot.run.status)) {
-        engageToolLock();
-      } else if (!snapshot || snapshot.run.status === "aborted") {
+      if (!snapshot || snapshot.run.status === "aborted") {
         releaseToolLock();
+      } else if (
+        isTroopActiveStatus(snapshot.run.status) ||
+        (toolLockEngaged && isTroopLockableStatus(snapshot.run.status))
+      ) {
+        engageToolLock();
       }
     }
 
@@ -395,7 +395,11 @@ export function createPiTroopExtension(
         onStateChange: (snapshot) => {
           if (snapshot.run.status === "aborted") {
             releaseToolLock();
-          } else if (controller && isTroopLockableStatus(snapshot.run.status)) {
+          } else if (
+            controller &&
+            (isTroopActiveStatus(snapshot.run.status) ||
+              (toolLockEngaged && isTroopLockableStatus(snapshot.run.status)))
+          ) {
             engageToolLock();
           }
           lifecycle.handleStateChange(controller, snapshot, activeCtx);
@@ -490,6 +494,7 @@ export function createPiTroopExtension(
         ...makeControllerCallbacks(),
       };
       let opened = await deps.openActive(openOpts);
+      const openedActive = Boolean(opened);
       if (!opened && opts?.allowTerminal) {
         opened = await deps.openLatestRun(openOpts);
       }
@@ -508,7 +513,7 @@ export function createPiTroopExtension(
       controller = opened;
       const snap = controller.getSnapshot();
       lifecycle.syncBaseline(snap);
-      if (isTroopLockableStatus(snap.run.status)) {
+      if (openedActive && isTroopLockableStatus(snap.run.status)) {
         engageToolLock();
       }
       if (snap.run.status !== "aborted" && snap.run.status !== "failed") {
@@ -695,6 +700,11 @@ export function createPiTroopExtension(
           // Best-effort forced cleanup.
         }
       }
+      try {
+        await ctrl.shutdown();
+      } catch {
+        // Ignore shutdown cleanup errors on stop.
+      }
       controller = null;
       lifecycle.clearWarmState();
       releaseToolLock();
@@ -843,20 +853,10 @@ export function createPiTroopExtension(
 
       // Collect warm follow-up context and any unapplied review/integration branch
       // BEFORE tearing down the previous controller.
-      const landingForPrev =
-        prevLanding && prevSnap && prevLanding.runId === prevSnap.run.id
-          ? prevLanding
-          : null;
-      const stackedBaseRef =
-        prevSnap &&
-        prevSnap.run.status === "completed" &&
-        !prevSnap.run.appliedHeadSha &&
-        landingForPrev !== null &&
-        UNAPPLIED_LANDING_STATUSES.has(landingForPrev.status)
-          ? landingForPrev.branchName?.trim() ||
-            prevSnap.run.integrationBranch?.trim() ||
-            undefined
-          : undefined;
+      const stackedBaseRef = resolveUnappliedCompletedBranch(
+        prevSnap,
+        prevLanding,
+      );
 
       let prevSummary: TroopCompletionSummaryLike | undefined;
       if (
@@ -904,6 +904,7 @@ export function createPiTroopExtension(
 
       let startedCtrl: TroopControllerLike;
       let draft: ScoutDraft;
+      engageToolLock();
       try {
         const res = await deps.startScout(goal, {
           repoRoot,
@@ -932,6 +933,7 @@ export function createPiTroopExtension(
       );
       lifecycle.syncBaseline(initialSnap);
       syncToolLockForSnapshot(initialSnap);
+      refreshWidget(ctx, initialSnap);
 
       await startedCtrl.approveAndFreeze(draft);
       const startedSnap = startedCtrl.getSnapshot();
@@ -1346,6 +1348,7 @@ export function createPiTroopExtension(
             ctx.ui.notify("Scouting repository...", "info");
             let startedCtrl: TroopControllerLike;
             let draft: ScoutDraft;
+            engageToolLock();
             try {
               const res = await deps.startScout(cmd.goal, {
                 repoRoot,
