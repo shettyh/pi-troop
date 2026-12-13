@@ -837,29 +837,90 @@ export async function runMergeLane(
   }
 
   // ---- Step 5: Atomic CAS Integration ----
-  const step5Disposition = await host.withLock<
-    "proceed" | "aborted" | "skip"
-  >(async () => {
+  const step5Check = await host.withLock<{
+    disposition: "proceed" | "aborted" | "stale_contract" | "skip";
+    effectiveContractVersion?: number;
+    liveContractVersion?: number;
+  }>(async () => {
     if (host.isClosed()) {
-      return "skip";
+      return { disposition: "skip" };
     }
     const liveRun = host.requireRun();
     const live = host.store.getTask(task.id);
     if (!live || live.status !== "verifying") {
-      return "skip";
+      return { disposition: "skip" };
     }
     if (verifySignal.aborted || isRunTerminal(liveRun.status)) {
-      return "aborted";
+      return { disposition: "aborted" };
+    }
+    const effectiveContractVersion =
+      live.activeContractVersion ?? meta.contractVersion;
+    if (effectiveContractVersion < liveRun.contractVersion) {
+      return {
+        disposition: "stale_contract",
+        effectiveContractVersion,
+        liveContractVersion: liveRun.contractVersion,
+      };
     }
     host.store.updateTask(task.id, { candidateCommitSha });
-    return "proceed";
+    return { disposition: "proceed", effectiveContractVersion };
   });
 
-  if (step5Disposition !== "proceed") {
+  if (step5Check.disposition !== "proceed") {
     if (!host.isClosed()) {
       await resetVerifyClean();
     }
-    if (step5Disposition === "aborted") {
+    if (step5Check.disposition === "stale_contract") {
+      await host.withLock(async () => {
+        if (host.isClosed()) return;
+        const liveRun = host.requireRun();
+        const live = host.store.getTask(task.id);
+        if (!live || live.status !== "verifying") return;
+        if (isRunTerminal(liveRun.status)) return;
+        const staleFromVersion =
+          step5Check.effectiveContractVersion ?? meta.contractVersion;
+        const liveVersion =
+          step5Check.liveContractVersion ?? liveRun.contractVersion;
+        const staleSummary = `Stale contractVersion v${staleFromVersion} < v${liveVersion} at Step 5 commit`;
+        await host.worktree.rollbackWorkerWorktree(
+          host.runId,
+          task.id,
+          expectedIntegrationSha,
+        );
+        host.store.transaction(() => {
+          resetStaleContractTaskInTx(
+            host.store,
+            live,
+            attemptNum,
+            staleFromVersion,
+            expectedIntegrationSha,
+            staleSummary,
+            `Contract amended to v${liveVersion}; prior work under v${staleFromVersion} was reset cleanly before integration.`,
+            nowIso(),
+          );
+          host.applyRecomputedStates();
+        });
+        host.appendAudit({
+          type: "attempt_recorded",
+          taskId: task.id,
+          attempt: attemptNum,
+          outcome: "contract_blocked",
+          summary: staleSummary,
+          verifiedIntegrationSha: expectedIntegrationSha,
+        });
+        if (live.leaseHeld) {
+          host.appendAudit({
+            type: "lease_released",
+            taskId: task.id,
+            ownedPaths: [...live.ownedPaths],
+            reason: "stale_contract_version",
+          });
+        }
+        host.emitStateChange();
+      });
+      return;
+    }
+    if (step5Check.disposition === "aborted") {
       await host.withLock(async () => {
         if (host.isClosed()) return;
         const liveRun = host.requireRun();
@@ -917,7 +978,7 @@ export async function runMergeLane(
     task,
     attemptNum,
     runId: task.activeRunId,
-    contractVersion: meta.contractVersion,
+    contractVersion: step5Check.effectiveContractVersion ?? meta.contractVersion,
     baseIntegrationSha: meta.baseIntegrationSha,
     attemptBaseSha,
     expectedIntegrationSha,
@@ -1023,7 +1084,7 @@ async function runFreshVerifierStep(
         diagnostic:
           preCheck.blocked === "budget_exceeded"
             ? "Budget ceiling reached before spawning troop-verifier"
-            : `Spawn ceiling reached before spawning troop-verifier (cap: ${preCheck.effectiveMaxSpawns})`,
+            : `Spawn ceiling reached before spawning troop-verifier${preCheck.effectiveMaxSpawns !== undefined ? ` (cap: ${preCheck.effectiveMaxSpawns})` : ""}`,
       };
     }
 
@@ -1305,7 +1366,7 @@ async function runFinalVerifierStep(
         diagnostic:
           preCheck.blocked === "budget_exceeded"
             ? "Budget ceiling reached before spawning final troop-verifier"
-            : `Spawn ceiling reached before spawning final troop-verifier (cap: ${preCheck.effectiveMaxSpawns})`,
+            : `Spawn ceiling reached before spawning final troop-verifier${preCheck.effectiveMaxSpawns !== undefined ? ` (cap: ${preCheck.effectiveMaxSpawns})` : ""}`,
       };
     }
 

@@ -465,6 +465,7 @@ export async function approveAndFreezeContract(
         validation.value.tasks.map((t) => ({
           id: t.id,
           title: t.title,
+          phase: t.phase,
           description: t.description,
           dependsOn: [...t.dependsOn],
           ownedPaths: [...t.ownedPaths],
@@ -687,6 +688,7 @@ export async function applyDiagnosisDraft(
           {
             id: t.id,
             title: t.title,
+            phase: t.phase,
             description: t.description,
             dependsOn: [...t.dependsOn],
             ownedPaths: [...t.ownedPaths],
@@ -1042,6 +1044,7 @@ async function applyContractAmendmentCore(
           {
             id: t.id,
             title: t.title,
+            phase: t.phase,
             description: t.description,
             dependsOn: [...t.dependsOn],
             ownedPaths: [...t.ownedPaths],

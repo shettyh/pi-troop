@@ -636,24 +636,53 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
     controllersToClose.push(controller);
     await controller.approveAndFreeze(initialDraft);
 
-    const settled = await controller.waitUntilSettled();
-    assert.equal(settled.status, "completed");
-    assert.equal(settled.autoRemediationsUsed, 1);
-    assert.equal(finalReviewCount, 2);
-    assert.equal(diagnoseLabelSeen, "scout (diagnose)");
-    assert.match(diagnosePromptSeen, /src\/handler\.ts:2/);
+    const paused = await controller.waitUntilSettled();
+    assert.equal(paused.status, "paused");
+    assert.equal(paused.pauseReason, "final_verify_failed");
+    assert.equal(diagnoseLabelSeen, "");
+    const triage = controller.getSnapshot().triageContext;
+    assert.ok(triage);
+    assert.equal(triage.pauseReason, "final_verify_failed");
+    assert.equal(triage.stagnated, false);
+    assert.equal(triage.humanDecisionRequired, false);
+    assert.equal(triage.remediationsRemaining, 2);
+    assert.match(triage.diagnostic ?? "", /src\/handler\.ts:2/);
     assert.match(
-      diagnosePromptSeen,
+      triage.diagnostic ?? "",
       /Passes raw number instead of string to parse\(\)/,
     );
     assert.match(
-      diagnosePromptSeen,
+      triage.diagnostic ?? "",
       /Pass String\(raw\) into parse\(\) in src\/handler\.ts/,
     );
     assert.match(finalVerifierPrompts[0], /# Final Holistic Adversarial Review/);
     assert.match(finalVerifierPrompts[0], /## Adversarial Review Lenses/);
     assert.match(finalVerifierPrompts[0], /src\/parser\.ts/);
     assert.match(finalVerifierPrompts[0], /src\/handler\.ts/);
+
+    // Main-window autonomous triage via mutateDag fixes the seam and re-verifies
+    const fixRes = await controller.mutateDag({
+      addTasks: [
+        {
+          id: "fix-seam",
+          title: "Fix seam",
+          description: "Pass String(n) into parse()",
+          dependsOn: [],
+          ownedPaths: ["src/handler.ts"],
+          acceptanceCriteria: ["handler passes string to parse()"],
+          complexity: "high",
+          risk: "high",
+        },
+      ],
+      resume: true,
+      isAutonomousTurn: true,
+    });
+    assert.equal(fixRes.ok, true);
+
+    const settled = await controller.waitUntilSettled();
+    assert.equal(settled.status, "completed");
+    assert.equal(settled.autoRemediationsUsed, 1);
+    assert.equal(finalReviewCount, 2);
 
     const finalVerdictEvents = controller.store
       .readEvents()
@@ -680,23 +709,6 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
     const stagRunner = new FakeRunnerAdapter({
       onSpawn: async (req, handle) => {
         if (req.agent === "troop-scout") {
-          if (req.nodeId.startsWith("diagnose:")) {
-            stagFixCount++;
-            handle.complete({
-              structuredOutput: {
-                ...remediationDraft,
-                tasks: [
-                  {
-                    ...remediationDraft.tasks[0],
-                    id: `fix-stag-${stagFixCount}`,
-                    complexity: "low",
-                    risk: "low",
-                  },
-                ],
-              },
-            });
-            return;
-          }
           handle.complete({
             structuredOutput: { ...initialDraft, tasks: [initialDraft.tasks[0]] },
           });
@@ -726,6 +738,7 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
           return;
         }
         const taskId = req.nodeId.split(":")[0];
+        stagFixCount++;
         writeRelFile(
           req.cwd,
           taskId === "parser" ? "src/parser.ts" : "src/handler.ts",
@@ -748,10 +761,53 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
       });
     controllersToClose.push(stagCtrl);
     await stagCtrl.approveAndFreeze(stagDraft);
+    const stagPause1 = await stagCtrl.waitUntilSettled();
+    assert.equal(stagPause1.status, "paused");
+    assert.equal(stagPause1.pauseReason, "final_verify_failed");
+    assert.equal(stagCtrl.getSnapshot().triageContext?.stagnated, false);
+
+    // 1st autonomous remediation proceeds and persists signature
+    const rem1 = await stagCtrl.mutateDag({
+      addTasks: [
+        {
+          id: "fix-stag-1",
+          title: "Ineffective fix",
+          description: "Touch src/handler.ts",
+          ownedPaths: ["src/handler.ts"],
+          acceptanceCriteria: ["Done"],
+          complexity: "low",
+          risk: "low",
+        },
+      ],
+      resume: true,
+      isAutonomousTurn: true,
+    });
+    assert.equal(rem1.ok, true);
+
     const stagSettled = await stagCtrl.waitUntilSettled();
     assert.equal(stagSettled.status, "paused");
     assert.equal(stagSettled.pauseReason, "final_verify_failed");
     assert.equal(stagSettled.autoRemediationsUsed, 1);
+    assert.equal(stagCtrl.getSnapshot().triageContext?.stagnated, true);
+    assert.equal(stagCtrl.getSnapshot().triageContext?.humanDecisionRequired, true);
+
+    // 2nd autonomous remediation with identical signature is halted by stagnation breaker
+    const rem2 = await stagCtrl.mutateDag({
+      addTasks: [
+        {
+          id: "fix-stag-2",
+          title: "Blocked fix",
+          description: "Should not run",
+          ownedPaths: ["src/handler.ts"],
+          acceptanceCriteria: ["Done"],
+        },
+      ],
+      resume: true,
+      isAutonomousTurn: true,
+    });
+    assert.equal(rem2.ok, false);
+    assert.equal(rem2.humanDecisionRequired, true);
+    assert.equal(stagCtrl.store.getTask("fix-stag-2"), undefined);
     assert.ok(
       stagCtrl
         .store.readEvents()
@@ -1260,9 +1316,32 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
     );
     controllersToClose.push(upCtrl);
     await upCtrl.approveAndFreeze(draft);
+    const upPaused = await upCtrl.waitUntilSettled();
+    assert.equal(upPaused.status, "paused");
+    assert.equal(upPaused.pauseReason, "final_verify_failed");
+    assert.equal(upDiagnoseCalls, 0);
+    assert.equal(upCtrl.getSnapshot().triageContext?.humanDecisionRequired, false);
+
+    const upFix = await upCtrl.mutateDag({
+      addTasks: [
+        {
+          id: "fix-upstream",
+          title: "Fix upstream bug",
+          description: "Patch src/handler.ts",
+          ownedPaths: ["src/handler.ts"],
+          acceptanceCriteria: ["Fixes upstream bug"],
+          complexity: "low",
+          risk: "low",
+        },
+      ],
+      resume: true,
+      isAutonomousTurn: true,
+    });
+    assert.equal(upFix.ok, true);
+
     const upSettled = await upCtrl.waitUntilSettled();
     assert.equal(upSettled.status, "completed");
-    assert.equal(upDiagnoseCalls, 1);
+    assert.equal(upSettled.autoRemediationsUsed, 1);
     assert.equal(upFinalCalls, 2);
   });
 

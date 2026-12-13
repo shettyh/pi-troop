@@ -9,6 +9,7 @@ import {
   classifyBlocksTargets,
   countFailedAttempts,
   countInterruptedAttempts,
+  findConcurrentOwnedPathConflicts,
   isMergeEligible,
   isTaskSpliceable,
   recomputeTaskStates,
@@ -1615,11 +1616,127 @@ describe("Lease scheduler, anti-starvation, and merge-queue backpressure", () =>
       const patched = migrated.updateTask("old-t1", {
         complexity: "high",
         risk: "medium",
+        phase: "Phase 1: Core",
       });
       assert.equal(patched.complexity, "high");
       assert.equal(patched.risk, "medium");
+      assert.equal(patched.phase, "Phase 1: Core");
+
+      const cleared = migrated.updateTask("old-t1", { phase: null });
+      assert.equal("phase" in cleared, false);
     } finally {
       migrated.close();
     }
+  });
+
+  it("persists tasks.phase, supports readBlackboard(taskId, limit), and detects concurrent ownedPaths conflicts across transitive DAG reachability", () => {
+    const repo = makeTempRepo();
+    const store = new TroopStore(repo, "phase-and-bb");
+    try {
+      store.createRun({ goal: "Phase test", baseCommit: "abc123" });
+      store.insertTasks([
+        {
+          id: "t1",
+          title: "Interfaces",
+          phase: "Phase 1: Interfaces",
+          description: "Define interfaces",
+          dependsOn: [],
+          ownedPaths: ["src/types.ts"],
+          acceptanceCriteria: ["ok"],
+        },
+        {
+          id: "t2",
+          title: "Impl",
+          description: "Implement",
+          dependsOn: ["t1"],
+          ownedPaths: ["src/impl.ts"],
+          acceptanceCriteria: ["ok"],
+        },
+      ]);
+      assert.equal(store.getTask("t1")?.phase, "Phase 1: Interfaces");
+      assert.equal(store.getTask("t2")?.phase, undefined);
+
+      // Blackboard filtering by taskId and bounded limit (most recent in chronological order)
+      store.postBlackboardEntry({
+        taskId: "t1",
+        attempt: 1,
+        kind: "discovery",
+        summary: "first t1",
+      });
+      store.postBlackboardEntry({
+        taskId: "t2",
+        attempt: 1,
+        kind: "decision",
+        summary: "first t2",
+      });
+      store.postBlackboardEntry({
+        taskId: "t1",
+        attempt: 1,
+        kind: "warning",
+        summary: "second t1",
+      });
+      store.postBlackboardEntry({
+        taskId: "t1",
+        attempt: 1,
+        kind: "interface_note",
+        summary: "third t1",
+      });
+
+      const t1Latest2 = store.readBlackboard({
+        includeProvisional: true,
+        taskId: "t1",
+        limit: 2,
+      });
+      assert.deepEqual(
+        t1Latest2.map((e) => e.summary),
+        ["second t1", "third t1"],
+      );
+    } finally {
+      store.close();
+    }
+
+    // Concurrent ownedPaths conflict detection:
+    // 1. Transitive dependency edge A -> M -> B prevents conflict
+    assert.deepEqual(
+      findConcurrentOwnedPathConflicts([
+        { id: "a", dependsOn: [], ownedPaths: ["src/shared.ts"], status: "pending" },
+        { id: "m", dependsOn: ["a"], ownedPaths: ["src/mid.ts"], status: "pending" },
+        { id: "b", dependsOn: ["m"], ownedPaths: ["src/**"], status: "pending" },
+      ]),
+      [],
+    );
+
+    // 2. Unordered non-terminal tasks with overlapping paths are flagged
+    const conflicts = findConcurrentOwnedPathConflicts([
+      { id: "a", dependsOn: [], ownedPaths: ["src/foo.ts"], status: "ready" },
+      { id: "b", dependsOn: [], ownedPaths: ["src/**"], status: "pending" },
+      { id: "c", dependsOn: [], ownedPaths: ["docs/readme.md"], status: "pending" },
+    ]);
+    assert.equal(conflicts.length, 1);
+    assert.equal(conflicts[0]!.taskA, "a");
+    assert.equal(conflicts[0]!.taskB, "b");
+    assert.deepEqual(conflicts[0]!.overlappingPatterns, [
+      { patternA: "src/foo.ts", patternB: "src/**" },
+    ]);
+
+    // 3. Already-integrated and skipped tasks are ignored
+    assert.deepEqual(
+      findConcurrentOwnedPathConflicts([
+        { id: "done", dependsOn: [], ownedPaths: ["src/a.ts"], status: "integrated" },
+        { id: "skip", dependsOn: [], ownedPaths: ["src/a.ts"], status: "skipped" },
+        { id: "fix", dependsOn: [], ownedPaths: ["src/a.ts"], status: "pending" },
+      ]),
+      [],
+    );
+
+    // 4. Case-insensitive APFS overlap detection
+    const ciConflicts = findConcurrentOwnedPathConflicts(
+      [
+        { id: "a", dependsOn: [], ownedPaths: ["src/Foo.ts"], status: "pending" },
+        { id: "b", dependsOn: [], ownedPaths: ["src/foo.ts"], status: "pending" },
+      ],
+      { caseInsensitive: true },
+    );
+    assert.equal(ciConflicts.length, 1);
   });
 });

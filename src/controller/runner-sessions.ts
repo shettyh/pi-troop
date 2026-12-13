@@ -22,6 +22,7 @@ function sanitizeActivityText(raw: string, maxLen: number): string {
 
 interface PendingDelegationWaiter {
   requestId: string;
+  nodeId: string;
   runId?: string;
   role: TroopRole;
   taskId?: string;
@@ -274,6 +275,16 @@ export class RunnerSessionTracker {
     }
   }
 
+  collectDelegationRunIdsByPrefix(nodeIdPrefix: string): string[] {
+    const runIds: string[] = [];
+    for (const waiter of this.pendingDelegations.values()) {
+      if (waiter.runId && waiter.nodeId.startsWith(nodeIdPrefix)) {
+        runIds.push(waiter.runId);
+      }
+    }
+    return runIds;
+  }
+
   collectActiveRunIds(extraStoreRunIds: Iterable<string> = []): string[] {
     const runIds = new Set<string>();
     for (const meta of this.activeWorkersByRequest.values()) {
@@ -317,6 +328,7 @@ export class RunnerSessionTracker {
       req.agent === "troop-verifier" ? req.nodeId.split(":")[0] : undefined;
     const waiter: PendingDelegationWaiter = {
       requestId: req.requestId,
+      nodeId: req.nodeId,
       role: req.agent,
       taskId: taskIdFromNode,
       resolve: resolveWaiter,

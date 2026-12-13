@@ -2915,18 +2915,8 @@ describe("TroopController end-to-end & fault-injection suite", () => {
     assert.equal(completed.budget.spawnsUsed, 3);
     assert.equal(controller.store.getTask("t2")!.status, "integrated");
 
-    // 4. checkCeilingsLocked enforces dynamic maxTotalSpawns (Math.max(32, initialTaskCount * 5))
-    //    when config.maxTotalSpawns is unset, while leaving maxBudgetUsd unlimited when unset
-    assert.equal(
-      checkCeilingsLocked(
-        {
-          ...completed,
-          budget: { ...completed.budget, spawnsUsed: 31, estimatedCostUsd: 999 },
-        },
-        2,
-      ),
-      null,
-    );
+    // 4. checkCeilingsLocked leaves maxTotalSpawns and maxBudgetUsd genuinely unlimited
+    //    when unset, and enforces both strictly when explicitly configured
     assert.equal(
       checkCeilingsLocked(
         {
@@ -2935,27 +2925,25 @@ describe("TroopController end-to-end & fault-injection suite", () => {
         },
         2,
       ),
-      "spawn_ceiling",
-    );
-    assert.equal(
-      checkCeilingsLocked(
-        {
-          ...completed,
-          budget: { ...completed.budget, spawnsUsed: 49, estimatedCostUsd: 999 },
-        },
-        10,
-      ),
       null,
     );
     assert.equal(
       checkCeilingsLocked(
         {
           ...completed,
-          budget: { ...completed.budget, spawnsUsed: 50, estimatedCostUsd: 999 },
+          budget: { ...completed.budget, spawnsUsed: 500, estimatedCostUsd: 999 },
         },
         10,
       ),
-      "spawn_ceiling",
+      null,
+    );
+    assert.equal(
+      checkCeilingsLocked({
+        ...completed,
+        config: { ...completed.config, maxTotalSpawns: 100 },
+        budget: { ...completed.budget, spawnsUsed: 99 },
+      }),
+      null,
     );
     assert.equal(
       checkCeilingsLocked({
