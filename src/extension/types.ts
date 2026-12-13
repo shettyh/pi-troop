@@ -176,6 +176,13 @@ export interface TroopControllerLike {
   shutdown(): Promise<void>;
 }
 
+export type StartScoutOptions = TroopControllerOptions & {
+  config?: Partial<RunConfig>;
+  baseRef?: string;
+  sessionContext?: string;
+  followupContext?: TroopFollowupContextLike;
+};
+
 export interface PiTroopExtensionDeps {
   resolveRepoRoot(cwd: string): string | null;
   registerRoles(pi: PiLike): RuntimeRolesRegistrationResult;
@@ -189,11 +196,7 @@ export interface PiTroopExtensionDeps {
   ): RunnerAdapter & { dispose?: () => void };
   startScout(
     goal: string,
-    opts: TroopControllerOptions & {
-      config?: Partial<RunConfig>;
-      baseRef?: string;
-      followupContext?: TroopFollowupContextLike;
-    },
+    opts: StartScoutOptions,
   ): Promise<{ controller: TroopControllerLike; draft: ScoutDraft }>;
   openActive(
     opts: TroopControllerOptions,
@@ -214,11 +217,24 @@ export interface ExtensionFlowHooks {
     ctx: ExtensionCommandContext,
     snapshot: TroopStatusSnapshotLike | null,
   ): void;
-  clearController(ctx: ExtensionCommandContext): void;
+  clearController(
+    ctx: ExtensionCommandContext,
+    opts?: { alreadyShutDown?: boolean },
+  ): void;
   onRunSettled?(
     ctx: ExtensionCommandContext,
     ctrl: TroopControllerLike,
   ): Promise<void>;
+  handoffToSingleAgent?(
+    ctx: ExtensionCommandContext,
+    info: {
+      runId: string;
+      goal: string;
+      draft: ScoutDraft;
+      automatic: boolean;
+      omitSuggestedCommands?: boolean;
+    },
+  ): void;
 }
 
 export function formatError(err: unknown): string {

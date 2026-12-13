@@ -28,6 +28,7 @@ import {
 import {
   handleConfigureCommand,
   resolveRunEffectiveOverrides,
+  resolveRunEffectiveOverridesWithTrust,
 } from "../src/extension/configure-ui.ts";
 import {
   buildFollowupContext,
@@ -42,7 +43,17 @@ import {
   runContractReviewGate,
   runProposalsInteractiveLoop,
 } from "../src/extension/review-flows.ts";
-import { registerTroopScrollbackRenderers } from "../src/extension/scrollback.ts";
+import {
+  emitTroopMilestone,
+  emitTroopWakeup,
+  registerTroopScrollbackRenderers,
+} from "../src/extension/scrollback.ts";
+import {
+  clipStrict,
+  extractSessionContextForScout,
+  sanitizeSingleLine,
+} from "../src/extension/session-context.ts";
+import { buildSingleAgentHandoffMessage } from "../src/extension/single-agent.ts";
 import { createTroopWidgetFactory } from "../src/extension/widget.ts";
 import {
   formatError,
@@ -63,9 +74,11 @@ import {
   type RuntimeRolesRegistrationResult,
 } from "../src/runner/pi-subagents.ts";
 import { listRuns } from "../src/store.ts";
+import { resolveTaskByRef } from "../src/task-lookup.ts";
 import type { RunConfig, RunnerAdapter, ScoutDraft } from "../src/types.ts";
 import {
   DEFAULT_RUN_CONFIG,
+  loadEffectiveConfig,
   profilePlansByDefault,
 } from "../src/user-config.ts";
 import type { DiffStatAndPatchResult } from "../src/worktree.ts";
@@ -74,6 +87,8 @@ export type { PiTroopExtensionDeps, TroopControllerLike };
 
 const WIDGET_KEY = "pi-troop";
 const DEFAULT_SESSION_START_RETRY_DELAYS_MS: readonly number[] = [250, 1000];
+const MAX_FOLLOWUP_PRIOR_RUN_CHARS = 1200;
+const MAX_FOLLOWUP_SESSION_CONTEXT_CHARS = 3500;
 
 function isTransientSessionStartRpcError(err: unknown): boolean {
   if (err && typeof err === "object") {
@@ -241,6 +256,7 @@ export function createPiTroopExtension(
       sessionGen: number;
     } | null = null;
     const runAutoApplyOverrides = new Map<string, boolean>();
+    const runDeclinedProjectCommands = new Set<string>();
     let toolLockEngaged = false;
     let savedOriginalTools: string[] | null = null;
 
@@ -297,6 +313,65 @@ export function createPiTroopExtension(
       }
     }
 
+    function getRunIdSafe(
+      ctrl: TroopControllerLike | null,
+    ): string | undefined {
+      if (!ctrl) return undefined;
+      try {
+        return ctrl.getSnapshot().run.id;
+      } catch {
+        return undefined;
+      }
+    }
+
+    function cleanupRunMetadata(runId: string | undefined): void {
+      if (!runId) return;
+      runAutoApplyOverrides.delete(runId);
+      runDeclinedProjectCommands.delete(runId);
+    }
+
+    function clearControllerRef(
+      ctx: ExtensionContext,
+      opts?: { alreadyShutDown?: boolean; runId?: string },
+    ): void {
+      const prev = controller;
+      const prevRunId = getRunIdSafe(prev);
+      cleanupRunMetadata(prevRunId);
+      cleanupRunMetadata(opts?.runId);
+      controller = null;
+      if (prev && !opts?.alreadyShutDown) {
+        try {
+          void Promise.resolve(prev.shutdown?.()).catch(() => {});
+        } catch {
+          // Best-effort shutdown when called synchronously.
+        }
+      }
+      lifecycle.clearWarmState();
+      releaseToolLock();
+      refreshWidget(ctx, null);
+    }
+
+    async function shutdownAndClearController(
+      ctx: ExtensionContext,
+      ctrl: TroopControllerLike,
+    ): Promise<void> {
+      const runId = getRunIdSafe(ctrl);
+      try {
+        await ctrl.shutdown?.();
+      } catch {
+        // Best-effort shutdown to release SQLite FD & runner listener.
+      }
+      const prev = controller;
+      if (prev && prev !== ctrl) {
+        try {
+          await prev.shutdown?.();
+        } catch {
+          // Best-effort shutdown of previous controller reference.
+        }
+      }
+      clearControllerRef(ctx, { alreadyShutDown: true, runId });
+    }
+
     function refreshWidget(
       ctx: ExtensionContext | null,
       snapshot: TroopStatusSnapshotLike | null,
@@ -344,11 +419,8 @@ export function createPiTroopExtension(
         syncToolLockForSnapshot(snapshot);
         refreshWidget(ctx, snapshot);
       },
-      clearController: (ctx) => {
-        controller = null;
-        lifecycle.clearWarmState();
-        releaseToolLock();
-        refreshWidget(ctx, null);
+      clearController: (ctx, opts) => {
+        clearControllerRef(ctx, opts);
       },
       onRunSettled: async (ctx, ctrl) => {
         const finalSnap = ctrl.getSnapshot();
@@ -363,6 +435,37 @@ export function createPiTroopExtension(
         }
         refreshWidget(ctx, finalSnap);
         ctx.ui.notify(formatStatusReport(finalSnap), "warning");
+      },
+      handoffToSingleAgent: (
+        ctx,
+        { runId, goal, draft, automatic, omitSuggestedCommands },
+      ) => {
+        const rationale = sanitizeSingleLine(draft.swarmRecommendation.rationale);
+        emitTroopMilestone(pi, {
+          runId,
+          kind: "single_agent_routed",
+          title: automatic
+            ? "Routed to single-agent fast-path"
+            : "Switched to single-agent mode",
+          ...(rationale ? { detail: rationale } : {}),
+          integratedCount: 0,
+          totalTasks: draft.tasks.length,
+        });
+        emitTroopWakeup(
+          pi,
+          ctx,
+          buildSingleAgentHandoffMessage(goal, draft, {
+            omitSuggestedCommands: omitSuggestedCommands === true,
+          }),
+          {
+            runId,
+            goal,
+            status: "single_agent_routed",
+            integratedCount: 0,
+            totalTasks: draft.tasks.length,
+            failedCount: 0,
+          },
+        );
       },
     };
 
@@ -466,6 +569,7 @@ export function createPiTroopExtension(
         uiCtx.ui.setStatus(WIDGET_KEY, undefined);
       }
       runAutoApplyOverrides.clear();
+      runDeclinedProjectCommands.clear();
       lifecycle.reset();
       releaseToolLock();
       activeCtx = null;
@@ -700,15 +804,7 @@ export function createPiTroopExtension(
           // Best-effort forced cleanup.
         }
       }
-      try {
-        await ctrl.shutdown();
-      } catch {
-        // Ignore shutdown cleanup errors on stop.
-      }
-      controller = null;
-      lifecycle.clearWarmState();
-      releaseToolLock();
-      refreshWidget(ctx, null);
+      await shutdownAndClearController(ctx, ctrl);
       ctx.ui.notify(
         `Stopped pi-troop run ${snap.run.id}${force ? " (cleaned worktrees & branches)" : ""}.`,
         "warning",
@@ -888,7 +984,13 @@ export function createPiTroopExtension(
       // Tear down previous terminal controller (shutdown() does not delete git branches,
       // so stackedBaseRef stays intact for Wave 2 to resolve baseCommit).
       if (prevCtrl) {
-        await prevCtrl.shutdown();
+        const prevRunId = getRunIdSafe(prevCtrl);
+        cleanupRunMetadata(prevRunId);
+        try {
+          await prevCtrl.shutdown?.();
+        } catch {
+          // Best-effort shutdown before starting follow-up wave.
+        }
         controller = null;
         lifecycle.clearWarmState();
         refreshWidget(ctx, null);
@@ -902,6 +1004,39 @@ export function createPiTroopExtension(
         ? `Follow-up to "${prevGoal}": ${message}`
         : message;
 
+      const recentChatContext = extractSessionContextForScout(ctx, {
+        maxChars: 1800,
+        maxMessages: 6,
+      });
+      const followupSessionContextParts: string[] = [];
+      if (!followupContext && prevWarm) {
+        const sanitizedGoal = sanitizeSingleLine(prevWarm.run.goal);
+        const taskSummary = prevWarm.tasks
+          .slice(0, 12)
+          .map(
+            (t) =>
+              `${sanitizeSingleLine(t.id)} [${sanitizeSingleLine(t.status)}] ${sanitizeSingleLine(t.title)}`,
+          )
+          .join("; ");
+        const priorRunHeader = clipStrict(
+          `Prior run (${sanitizeSingleLine(prevWarm.run.id)}, ${sanitizeSingleLine(prevWarm.run.status)}): ${sanitizedGoal}${taskSummary ? `\nPrior tasks: ${taskSummary}` : ""}`,
+          MAX_FOLLOWUP_PRIOR_RUN_CHARS,
+        );
+        if (priorRunHeader) {
+          followupSessionContextParts.push(priorRunHeader);
+        }
+      }
+      if (recentChatContext) {
+        followupSessionContextParts.push(recentChatContext);
+      }
+      const followupSessionContext =
+        followupSessionContextParts.length > 0
+          ? clipStrict(
+              followupSessionContextParts.join("\n\n"),
+              MAX_FOLLOWUP_SESSION_CONTEXT_CHARS,
+            )
+          : undefined;
+
       let startedCtrl: TroopControllerLike;
       let draft: ScoutDraft;
       engageToolLock();
@@ -913,6 +1048,9 @@ export function createPiTroopExtension(
           config: withAutoWorkerExecutionMode(mergedConfig, runner),
           ...(stackedBaseRef ? { baseRef: stackedBaseRef } : {}),
           ...(followupContext ? { followupContext } : {}),
+          ...(followupSessionContext
+            ? { sessionContext: followupSessionContext }
+            : {}),
           ...makeControllerCallbacks(),
         });
         startedCtrl = res.controller;
@@ -935,7 +1073,22 @@ export function createPiTroopExtension(
       syncToolLockForSnapshot(initialSnap);
       refreshWidget(ctx, initialSnap);
 
-      await startedCtrl.approveAndFreeze(draft);
+      try {
+        await startedCtrl.approveAndFreeze(draft);
+      } catch (err) {
+        try {
+          await startedCtrl.abort();
+        } catch {
+          // Best-effort abort of failed contract freeze.
+        }
+        try {
+          await startedCtrl.clean({ deleteBranches: true });
+        } catch {
+          // Best-effort cleanup of scout draft artifacts.
+        }
+        await shutdownAndClearController(ctx, startedCtrl);
+        throw err;
+      }
       const startedSnap = startedCtrl.getSnapshot();
       lifecycle.notifyPlanStarted(startedSnap);
       syncToolLockForSnapshot(startedSnap);
@@ -973,10 +1126,7 @@ export function createPiTroopExtension(
         refreshWidget(ctx, snapshot);
       },
       clearController: (ctx) => {
-        controller = null;
-        lifecycle.clearWarmState();
-        releaseToolLock();
-        refreshWidget(ctx, null);
+        clearControllerRef(ctx);
       },
       startFollowupRun,
       emitUndoMilestone: (runId, res) =>
@@ -1034,11 +1184,24 @@ export function createPiTroopExtension(
         add("Review contracts", async () => {
           const draft = requireContractReviewDraft(ctx, ctrl, "review");
           if (!draft) return;
+          const hubRepoRoot = deps.resolveRepoRoot(ctx.cwd);
+          const omitSuggestedCommands =
+            runDeclinedProjectCommands.has(run.id) ||
+            Boolean(
+              hubRepoRoot &&
+                loadEffectiveConfig(hubRepoRoot, deps.userConfigOpts)
+                  .untrustedProjectShellCommands,
+            );
           await runContractReviewGate(
             ctx,
             ctrl,
             draft,
-            { mode: "plan", yes: false, autoApply: run.config.autoApply },
+            {
+              mode: "plan",
+              yes: false,
+              autoApply: run.config.autoApply,
+              omitSuggestedCommands,
+            },
             flowHooks,
           );
         });
@@ -1306,7 +1469,10 @@ export function createPiTroopExtension(
               return;
             }
 
-            const mergedConfig = await resolveRunEffectiveOverrides(
+            const {
+              overrides: mergedConfig,
+              projectCommandsDeclined,
+            } = await resolveRunEffectiveOverridesWithTrust(
               ctx,
               repoRoot,
               cmd.configOverrides,
@@ -1321,10 +1487,7 @@ export function createPiTroopExtension(
                 prevStatus === "failed" ||
                 prevStatus === "aborted"
               ) {
-                await controller.shutdown();
-                controller = null;
-                lifecycle.clearWarmState();
-                refreshWidget(ctx, null);
+                await shutdownAndClearController(ctx, controller);
               }
             } else if (
               lifecycle.getWarmSnapshot() ||
@@ -1333,7 +1496,6 @@ export function createPiTroopExtension(
               lifecycle.clearWarmState();
               refreshWidget(ctx, null);
             }
-
             // `thorough` (planByDefault) gates interactive goal runs on contract
             // review unless --yes was passed explicitly. Headless runs never gate.
             const mode: "plan" | "run" =
@@ -1346,6 +1508,7 @@ export function createPiTroopExtension(
                 : cmd.kind;
 
             ctx.ui.notify("Scouting repository...", "info");
+            const sessionContext = extractSessionContextForScout(ctx);
             let startedCtrl: TroopControllerLike;
             let draft: ScoutDraft;
             engageToolLock();
@@ -1355,6 +1518,7 @@ export function createPiTroopExtension(
                 cwd: ctx.cwd,
                 runner,
                 config: withAutoWorkerExecutionMode(mergedConfig, runner),
+                ...(sessionContext ? { sessionContext } : {}),
                 ...makeControllerCallbacks(),
               });
               startedCtrl = res.controller;
@@ -1373,6 +1537,9 @@ export function createPiTroopExtension(
               startedSnap.run.id,
               mergedConfig.autoApply ?? DEFAULT_RUN_CONFIG.autoApply,
             );
+            if (projectCommandsDeclined) {
+              runDeclinedProjectCommands.add(startedSnap.run.id);
+            }
             flowHooks.syncAndRefresh(ctx, startedSnap);
 
             await runContractReviewGate(
@@ -1384,6 +1551,8 @@ export function createPiTroopExtension(
                 yes: mode === "run" && cmd.kind === "run" ? cmd.yes : false,
                 autoApply:
                   mergedConfig.autoApply ?? DEFAULT_RUN_CONFIG.autoApply,
+                forceSwarm: cmd.forceSwarm === true,
+                omitSuggestedCommands: projectCommandsDeclined,
               },
               flowHooks,
             );
@@ -1427,7 +1596,9 @@ export function createPiTroopExtension(
               } catch (err) {
                 refreshWidget(ctx, ctrl.getSnapshot());
                 ctx.ui.notify(
-                  `Contract freeze failed: ${formatError(err)}. Run bare /troop to review/edit the draft, or /troop abort.`,
+                  ctx.hasUI
+                    ? `Contract freeze failed: ${formatError(err)}. Run bare /troop to review/edit the draft, or /troop abort.`
+                    : `Contract freeze failed: ${formatError(err)}. Run /troop abort to discard the draft.`,
                   "error",
                 );
                 break;
@@ -1442,12 +1613,17 @@ export function createPiTroopExtension(
             }
 
             case "status": {
+              const snap = ctrl.getSnapshot();
               if (cmd.taskId !== undefined) {
-                const inspection = ctrl.inspectTask(cmd.taskId);
+                const resolved = resolveTaskByRef(snap.tasks, cmd.taskId);
+                if (!resolved.ok) {
+                  ctx.ui.notify(resolved.error, "error");
+                  break;
+                }
+                const inspection = ctrl.inspectTask(resolved.task.id);
                 ctx.ui.notify(formatTaskInspection(inspection), "info");
                 break;
               }
-              const snap = ctrl.getSnapshot();
               if (cmd.logs) {
                 const events = ctrl.getRecentAuditEvents(cmd.limit);
                 ctx.ui.notify(
@@ -1465,7 +1641,19 @@ export function createPiTroopExtension(
             }
 
             case "diff": {
-              const diffOut = await ctrl.diff(cmd.taskId);
+              let resolvedTaskId: string | undefined;
+              if (cmd.taskId !== undefined) {
+                const resolved = resolveTaskByRef(
+                  ctrl.getSnapshot().tasks,
+                  cmd.taskId,
+                );
+                if (!resolved.ok) {
+                  ctx.ui.notify(resolved.error, "error");
+                  break;
+                }
+                resolvedTaskId = resolved.task.id;
+              }
+              const diffOut = await ctrl.diff(resolvedTaskId);
               ctx.ui.notify(formatDiffResult(diffOut), "info");
               break;
             }
@@ -1521,14 +1709,14 @@ export function createPiTroopExtension(
                 if (!ok) return;
               }
               await ctrl.abort();
-              flowHooks.clearController(ctx);
+              await shutdownAndClearController(ctx, ctrl);
               ctx.ui.notify("Swarm run aborted.", "warning");
               break;
             }
 
             case "clean": {
               await ctrl.clean({ deleteBranches: cmd.deleteBranches });
-              flowHooks.clearController(ctx);
+              await shutdownAndClearController(ctx, ctrl);
               ctx.ui.notify(
                 `Cleaned up run worktrees${cmd.deleteBranches ? " and branches" : ""}.`,
                 "info",

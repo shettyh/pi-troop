@@ -12,7 +12,11 @@ import { assertNoForbiddenProposalFields } from "./bridge.ts";
 import {
   DEFAULT_PROTECTED_PATHS,
   VALID_ID_REGEX,
+  VALID_TASK_COMPLEXITIES,
+  VALID_TASK_RISKS,
   assertValidId,
+  isValidTaskComplexity,
+  isValidTaskRisk,
   resolveRunConfig,
   sha256,
 } from "./config.ts";
@@ -46,7 +50,9 @@ import type {
   RunUsage,
   SwarmRun,
   TaskAttempt,
+  TaskComplexity,
   TaskNode,
+  TaskRisk,
   TaskStatus,
   TroopEvent,
   WorkerRetryContext,
@@ -109,6 +115,8 @@ export interface TaskNodeInput {
   verifyCommands?: string[];
   skipPerMergeVerify?: boolean;
   skipVerifier?: boolean;
+  complexity?: TaskComplexity;
+  risk?: TaskRisk;
   proposalDepth?: number;
   leaseHeld?: boolean;
   unblockDependentsOnSkip?: boolean;
@@ -134,6 +142,8 @@ export interface UpdateTaskPatch {
   verifyCommands?: string[] | null;
   skipPerMergeVerify?: boolean;
   skipVerifier?: boolean;
+  complexity?: TaskComplexity | null;
+  risk?: TaskRisk | null;
   proposalDepth?: number;
   leaseHeld?: boolean;
   unblockDependentsOnSkip?: boolean;
@@ -279,6 +289,8 @@ const TASK_PATCH_COLUMNS: ReadonlyArray<
   ["verifyCommands", "verify_commands_json", "nullable_json"],
   ["skipPerMergeVerify", "skip_per_merge_verify", "bool"],
   ["skipVerifier", "skip_verifier", "bool"],
+  ["complexity", "complexity", "nullable"],
+  ["risk", "risk", "nullable"],
   ["proposalDepth", "proposal_depth", "raw"],
   ["leaseHeld", "lease_held", "bool"],
   ["unblockDependentsOnSkip", "unblock_dependents_on_skip", "bool"],
@@ -630,16 +642,27 @@ export class TroopStore {
         `INSERT INTO tasks (
           id, ord, title, description, depends_on_json, owned_paths_json,
           acceptance_criteria_json, verify_commands_json, skip_per_merge_verify,
-          skip_verifier, proposal_depth, lease_held, unblock_dependents_on_skip,
-          status, active_contract_version, integrated_contract_version,
-          retry_reset_attempt, pending_spawn_request_id, active_run_id,
-          attempt_base_sha, worktree_path, worktree_branch, candidate_commit_sha,
+          skip_verifier, complexity, risk, proposal_depth, lease_held,
+          unblock_dependents_on_skip, status, active_contract_version,
+          integrated_contract_version, retry_reset_attempt,
+          pending_spawn_request_id, active_run_id, attempt_base_sha,
+          worktree_path, worktree_branch, candidate_commit_sha,
           steering_notes_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
 
       for (const task of tasks) {
         assertValidId(task.id, "taskId");
+        if (task.complexity !== undefined && !isValidTaskComplexity(task.complexity)) {
+          throw new Error(
+            `Invalid task complexity "${String(task.complexity)}" for task "${task.id}": expected one of ${VALID_TASK_COMPLEXITIES.join(", ")}`,
+          );
+        }
+        if (task.risk !== undefined && !isValidTaskRisk(task.risk)) {
+          throw new Error(
+            `Invalid task risk "${String(task.risk)}" for task "${task.id}": expected one of ${VALID_TASK_RISKS.join(", ")}`,
+          );
+        }
         stmt.run(
           task.id,
           nextOrd++,
@@ -653,6 +676,8 @@ export class TroopStore {
             : null,
           task.skipPerMergeVerify ? 1 : 0,
           task.skipVerifier ? 1 : 0,
+          task.complexity ?? null,
+          task.risk ?? null,
           task.proposalDepth ?? 0,
           task.leaseHeld ? 1 : 0,
           task.unblockDependentsOnSkip ? 1 : 0,
@@ -809,6 +834,25 @@ export class TroopStore {
         .get(taskId) as { id: string } | undefined;
       if (!current) {
         throw new Error(`Task "${taskId}" does not exist`);
+      }
+
+      if (
+        patch.complexity !== undefined &&
+        patch.complexity !== null &&
+        !isValidTaskComplexity(patch.complexity)
+      ) {
+        throw new Error(
+          `Invalid task complexity "${String(patch.complexity)}" for task "${taskId}": expected one of ${VALID_TASK_COMPLEXITIES.join(", ")}`,
+        );
+      }
+      if (
+        patch.risk !== undefined &&
+        patch.risk !== null &&
+        !isValidTaskRisk(patch.risk)
+      ) {
+        throw new Error(
+          `Invalid task risk "${String(patch.risk)}" for task "${taskId}": expected one of ${VALID_TASK_RISKS.join(", ")}`,
+        );
       }
 
       const sets: string[] = [];

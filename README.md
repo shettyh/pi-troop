@@ -41,16 +41,17 @@ From there, the workflow stays inside a **Troop-locked orchestrator session** un
 Want to review the plan first or customize defaults?
 
 - **Review contracts before coding:** `/troop --plan "Migrate storage layer to async API"` — shows a readable contracts excerpt with `[Approve & run] [View full contracts.md] [Edit contracts.md in $EDITOR] [Revise with feedback] [Abort]`; approving runs and auto-applies exactly like a normal run.
+- **Single-agent fast-path & override:** If the scout determines a task is small or tightly coupled (`recommended: false`), interactive `/troop "<goal>"` automatically hands the goal, scout rationale, and contract notes back to Pi's main agent directly in-session (zero worktree/merge overhead). Pass `--force-swarm` to force a swarm anyway.
 - **Keep changes on an integration branch:** `/troop --no-apply "Migrate storage layer to async API"`
 - **Pick an intent profile:** `/troop --profile thorough "..."` (`fast` | `balanced` *(default)* | `thorough`).
 - **Customize defaults:** `/troop configure` opens a 6-choice wizard: profile, model (one `provider/model[:thinking]` for all roles, with per-role customization), budget, concurrency, auto-apply, and project-scoped verification commands.
 
 ## How it works
 
-1. **Scout & lock contracts** — A read-only scout inspects your repository and designs a task DAG with shared interface contracts and non-overlapping file ownership.
-2. **Run workers in parallel** — Independent tasks execute concurrently in isolated Git worktrees while Pi's main agent remains live to answer questions, steer workers (`troop_steer`), or handle checkpoints (`troop_control`).
-3. **Verify & merge serially** — Finished tasks merge one by one onto an integration branch, checked for strict file scope, test/build commands, and fresh-context verification.
-4. **Land cleanly & summarize** — Verified commits auto-apply safely onto your branch (or fall back non-destructively to `troop/result-<runId>`), temporary worktrees are cleaned up, and Pi summarizes the result with `/troop undo` guidance.
+1. **Scout with chat context & repo memory** — A read-only scout automatically inherits recent Pi chat turns, mentioned files, and bounded cross-run repository memory (`.pi/troop/memory.json`) to design a task DAG with short semantic slugs (e.g. `auth-api`, `sync-tests`), shared interface contracts, and non-overlapping file ownership. Small tasks route straight to Pi's single-agent fast-path.
+2. **Run workers in parallel with complexity routing** — Independent tasks execute concurrently in isolated Git worktrees (optionally tiered by task `complexity` via `complexityModels`) while Pi's main agent remains live to answer questions, steer workers (`troop_steer`), or handle checkpoints (`troop_control`).
+3. **Adaptive verification & serial merges** — Finished tasks merge one by one onto an integration branch with strict file scope and test/build checks. Under `balanced` (default), `verifierPolicy: "adaptive"` runs fresh-context per-task review with specialized lenses (`security`, `contracts`, `test_gaps`, `concurrency`, `correctness`) when risk/diff warrants it, followed by a holistic final adversarial review (`finalAdversarialReview`) across the integrated diff.
+4. **Land cleanly & summarize** — Verified commits auto-apply safely onto your branch (or fall back non-destructively to `troop/result-<runId>`), temporary worktrees are cleaned up, repo memory is updated, and Pi summarizes the result with `/troop undo` guidance.
 
 For architecture and UX design details, see [RFC-0001](https://github.com/shettyh/pi-troop/blob/main/rfcs/0001-swarm-architecture.md), [RFC-0002](https://github.com/shettyh/pi-troop/blob/main/rfcs/0002-persistent-troop-session.md), and [RFC-0003](https://github.com/shettyh/pi-troop/blob/main/rfcs/0003-ux-simplification-and-autonomy.md).
 
@@ -60,10 +61,10 @@ For architecture and UX design details, see [RFC-0001](https://github.com/shetty
 
 | Command | Description |
 | --- | --- |
-| `/troop "<goal>"` | Start a swarm (`--plan`, `--no-apply`, `--yes`, `--profile <fast\|balanced\|thorough>`, `--max-budget <usd\|none>`, `--concurrency <n>`, `--trust-project-commands`) |
+| `/troop "<goal>"` | Start a swarm (`--plan`, `--no-apply`, `--yes`, `--profile <fast\|balanced\|thorough>`, `--max-budget <usd\|none>`, `--concurrency <n>`, `--trust-project-commands`; advanced flags like `--force-swarm` in `/troop help --all`) |
 | `/troop` | Open the contextual TUI hub for the active run (recovery actions, apply/undo, pause/resume, stop) or show compact help when idle |
-| `/troop status [taskId] [--logs [limit]]` | Run progress, task states with inline failure reasons, and budget; drill into one task or recent audit logs |
-| `/troop diff [taskId]` | Inspect the integration branch diff or a single task's diff |
+| `/troop status [taskRef] [--logs [limit]]` | Run progress, task states with inline failure reasons, and budget; drill into one task (exact ID, prefix, or title keyword) or recent audit logs |
+| `/troop diff [taskRef]` | Inspect the integration branch diff or a single task's diff (accepts exact ID, prefix, or title keyword) |
 | `/troop undo` | Safe 1-step rollback of the last auto-applied run (refuses safely if tree is dirty or `HEAD` moved) |
 | `/troop stop [--force]` | Zero-LLM kill switch to abort any active run, exit Troop-locked mode, and restore direct editing/shell tools (`--force` also cleans worktrees & branches; alias: `exit`) |
 | `/troop configure [show\|set\|unset\|reset] [--project]` | 6-choice defaults wizard, plus scriptable sub-actions |
@@ -77,7 +78,7 @@ When a Troop run is active or warm in your session, Pi's main agent automaticall
 
 - **`troop_inspect`** — Read-only inspection of run status, individual tasks, diffs, audit logs, and frozen contracts.
 - **`troop_steer`** — Steer running or queued workers in plain English (live RPC steer in `rpc_detached`, or graceful cancel-with-note + retry in `delegation`), retry failed tasks with hints, or launch follow-up waves.
-- **`troop_control`** — Pause, resume (with optional budget bump), skip tasks, approve/reject proposals, apply, undo, or stop a run conversationally.
+- **`troop_control`** — Pause, resume (with optional budget bump), skip tasks, approve/reject proposals, amend contracts, diagnose failures, apply, undo, or stop a run conversationally.
 
 See the full [Command & Configuration Reference](https://github.com/shettyh/pi-troop/blob/main/docs/reference.md) for tool parameters, flags, profiles, smart landing & undo guarantees, configuration files, and extension details.
 

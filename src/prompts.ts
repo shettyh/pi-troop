@@ -1,11 +1,13 @@
 export type { TroopFollowupContext, WorkerRetryContext } from "./types.ts";
 export {
   buildAmendScoutPrompt,
+  buildFinalVerifierPrompt,
   buildScoutPrompt,
   buildVerifierPrompt,
   buildWorkerPrompt,
   selectRetryFailureContext,
   type AmendScoutPromptInput,
+  type FinalVerifierPromptInput,
   type ResolvedRetryState,
   type ScoutPromptInput,
   type VerifierPromptInput,
@@ -22,6 +24,7 @@ export {
 export {
   parseAndValidateContractAmendmentDraft,
   validateContractAmendmentDraft,
+  validateFinalVerifierVerdict,
   validateScoutDraft,
   validateVerifierVerdict,
   type ValidateContractAmendmentOptions,

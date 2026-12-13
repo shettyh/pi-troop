@@ -1,18 +1,34 @@
 import { randomUUID } from "node:crypto";
+import { countFailedAttempts } from "../dag.ts";
 import {
   VERIFIER_VERDICT_JSON_SCHEMA,
+  buildFinalVerifierPrompt,
   buildVerifierPrompt,
   selectRetryFailureContext,
+  validateFinalVerifierVerdict,
   validateVerifierVerdict,
 } from "../prompts.ts";
 import { arbitrateAttemptProposalsOnIntegrate } from "../proposals.ts";
+import {
+  evaluatePerTaskReviewGate,
+  selectReviewLenses,
+} from "../review-policy.ts";
 import { isRunTerminal } from "../store.ts";
+import {
+  formatFinalReviewSpawnLabel,
+  formatVerifierSpawnLabel,
+} from "../task-lookup.ts";
 import type {
   AttemptOutcome,
   PauseReason,
+  ReviewLens,
+  RunConfig,
   SwarmRun,
+  TaskComplexity,
   TaskNode,
+  TaskRisk,
   VerifierEscalation,
+  VerifierPolicy,
   VerifierVerdict,
 } from "../types.ts";
 import type { RunVerifyCommandsResult } from "../worktree.ts";
@@ -34,6 +50,72 @@ import {
 } from "./worker-lifecycle.ts";
 
 const MAX_VERIFIER_BACKOFF_MS = 2_000;
+
+function resolveEffectiveVerifierPolicy(
+  config: Pick<RunConfig, "verifierPolicy" | "requireFreshVerifier">,
+): VerifierPolicy {
+  return config.verifierPolicy ?? (config.requireFreshVerifier ? "always" : "off");
+}
+
+function highestTaskRisk(tasks: readonly TaskNode[]): TaskRisk | undefined {
+  let rank = 0;
+  for (const t of tasks) {
+    if (t.risk === "high") return "high";
+    if (t.risk === "medium") rank = Math.max(rank, 2);
+    else if (t.risk === "low") rank = Math.max(rank, 1);
+  }
+  if (rank === 2) return "medium";
+  if (rank === 1) return "low";
+  return undefined;
+}
+
+function highestTaskComplexity(
+  tasks: readonly TaskNode[],
+): TaskComplexity | undefined {
+  let rank = 0;
+  for (const t of tasks) {
+    if (t.complexity === "high") return "high";
+    if (t.complexity === "medium") rank = Math.max(rank, 2);
+    else if (t.complexity === "low") rank = Math.max(rank, 1);
+  }
+  if (rank === 2) return "medium";
+  if (rank === 1) return "low";
+  return undefined;
+}
+
+function formatFinalReviewFailureDiagnostic(
+  verdict: VerifierVerdict,
+  lenses: readonly ReviewLens[],
+): { diagnostic: string; errorText: string } {
+  const lines: string[] = [];
+  if (verdict.blockers.length > 0) {
+    for (const b of verdict.blockers) {
+      const loc = b.line !== undefined ? `${b.path}:${b.line}` : b.path;
+      lines.push(
+        `- [${b.category}] ${loc}: ${b.description}\n  Required fix: ${b.requiredFix}`,
+      );
+    }
+  }
+  if (verdict.escalation) {
+    const esc = verdict.escalation;
+    const extra = [
+      esc.upstreamTaskId ? `upstreamTaskId=${esc.upstreamTaskId}` : "",
+      esc.affectedPaths?.length
+        ? `affectedPaths=${esc.affectedPaths.join(", ")}`
+        : "",
+    ]
+      .filter(Boolean)
+      .join(", ");
+    lines.push(
+      `- [escalation:${esc.kind}] ${esc.summary}${extra ? ` (${extra})` : ""}`,
+    );
+  }
+  const errorText =
+    lines.join("\n") || "Final adversarial review rejected the integrated diff.";
+  const lensTag = lenses.length > 0 ? ` (lenses: ${lenses.join(", ")})` : "";
+  const diagnostic = `Final adversarial review failed${lensTag}:\n${errorText}`;
+  return { diagnostic, errorText };
+}
 
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
   if (ms <= 0 || signal.aborted) {
@@ -634,19 +716,60 @@ export async function runMergeLane(
     }
   }
 
-  // ---- Step 4: Fresh-Context Adversarial Review ----
-  const skipVerifier =
-    !run.config.requireFreshVerifier ||
-    (pinnedFlags?.skipVerifier ?? Boolean(task.skipVerifier));
+  // ---- Step 4: Adaptive Per-Task Adversarial Review ----
+  const effectivePolicy = resolveEffectiveVerifierPolicy(run.config);
+  const taskSkipVerifier =
+    pinnedFlags?.skipVerifier ?? Boolean(task.skipVerifier);
+
+  const gateSnap = await host.withLock(async () => {
+    const liveRun = host.requireRun();
+    const liveTask = host.store.getTask(task.id) ?? task;
+    const pendingProposalsCount = host.store.listProposals({
+      status: "pending",
+      taskId: task.id,
+      attempt: attemptNum,
+    }).length;
+    const contractsMarkdown =
+      effectivePolicy === "off" || taskSkipVerifier
+        ? undefined
+        : verifyPinnedContractsLocked(host);
+    return { liveRun, liveTask, pendingProposalsCount, contractsMarkdown };
+  });
+
+  const gateDecision = evaluatePerTaskReviewGate({
+    policy: effectivePolicy,
+    taskSkipVerifier,
+    taskSkipPerMergeVerify: skipPerMerge,
+    taskRisk: gateSnap.liveTask.risk,
+    taskComplexity: gateSnap.liveTask.complexity,
+    taskOwnedPaths: gateSnap.liveTask.ownedPaths,
+    taskAcceptanceCriteria: gateSnap.liveTask.acceptanceCriteria,
+    perMergeVerifyCommandsRan: allStep3Cmds.length,
+    priorFailedAttemptCount: countFailedAttempts(gateSnap.liveTask),
+    steeringNotesCount: gateSnap.liveTask.steeringNotes?.length ?? 0,
+    contractVersion: gateSnap.liveRun.contractVersion,
+    pendingProposalsCount: gateSnap.pendingProposalsCount,
+    diffText,
+    contractsMarkdown: gateSnap.contractsMarkdown,
+  });
 
   let finalVerdict: VerifierVerdict | undefined;
 
-  if (!skipVerifier) {
+  if (!gateDecision.shouldReview) {
+    host.appendAudit({
+      type: "verifier_skipped",
+      taskId: task.id,
+      attempt: attemptNum,
+      policy: effectivePolicy,
+      reasons: gateDecision.reasons,
+    });
+  } else {
     const reviewOutcome = await runFreshVerifierStep(host, {
-      task,
+      task: gateSnap.liveTask,
       attemptNum,
       verifyWt,
       diffText,
+      reviewLenses: gateDecision.lenses,
       stepAbortSignal: verifySignal,
     });
 
@@ -814,6 +937,7 @@ async function runFreshVerifierStep(
     attemptNum: number;
     verifyWt: string;
     diffText: string;
+    reviewLenses: readonly ReviewLens[];
     stepAbortSignal: AbortSignal;
   },
 ): Promise<
@@ -826,7 +950,8 @@ async function runFreshVerifierStep(
       escalation?: VerifierEscalation;
     }
 > {
-  const { task, attemptNum, verifyWt, diffText, stepAbortSignal } = args;
+  const { task, attemptNum, verifyWt, diffText, reviewLenses, stepAbortSignal } =
+    args;
   const priorRejected = [...task.attempts]
     .reverse()
     .find((a) => a.outcome === "verifier_rejected" && a.verdict)?.verdict;
@@ -913,6 +1038,7 @@ async function runFreshVerifierStep(
       priorVerdict: priorRejected,
       schemaFeedback,
       pendingProposals: preCheck.pendingProposals,
+      reviewLenses,
     });
 
     const roleModel = preCheck.run!.config.roleModels?.["troop-verifier"];
@@ -927,7 +1053,7 @@ async function runFreshVerifierStep(
       task: prompt,
       cwd: verifyWt,
       context: "fresh",
-      label: `troop verify ${task.id} #${attemptNum}${retry > 0 ? ` (retry ${retry})` : ""}`,
+      label: formatVerifierSpawnLabel(task.id, attemptNum, retry),
       model: roleModel?.model,
       thinking: roleModel?.thinking,
       ...(preCheck.run!.config.subagentTimeoutMs !== undefined
@@ -1043,6 +1169,7 @@ async function runFreshVerifierStep(
       taskId: task.id,
       attempt: attemptNum,
       verdict,
+      lenses: [...reviewLenses],
       verifierRetry: retry,
     });
 
@@ -1090,6 +1217,237 @@ async function runFreshVerifierStep(
     kind: "return_to_queue_and_pause",
     pauseReason: "verifier_error",
     diagnostic: `troop-verifier exhausted retries for task "${task.id}"`,
+  };
+}
+
+async function runFinalVerifierStep(
+  host: ControllerHost,
+  args: {
+    verifyWt: string;
+    diffText: string;
+    lenses: readonly ReviewLens[];
+    stepAbortSignal: AbortSignal;
+  },
+): Promise<
+  | { kind: "passed"; verdict: VerifierVerdict }
+  | { kind: "rejected"; verdict: VerifierVerdict }
+  | {
+      kind: "contract_gap_escalation";
+      escalation: VerifierEscalation;
+      diagnostic: string;
+    }
+  | { kind: "aborted" }
+  | { kind: "ceiling_blocked"; pauseReason: PauseReason; diagnostic: string }
+  | { kind: "verifier_error"; diagnostic: string }
+> {
+  const { verifyWt, diffText, lenses, stepAbortSignal } = args;
+  const maxRetries = Math.min(
+    2,
+    Math.max(0, host.requireRun().config.maxVerifierRetries),
+  );
+  const baseBackoffMs = host.getVerifierRetryBackoffMs();
+  let schemaFeedback: string | undefined;
+  let forceStructuredOutputOnlyTurn = false;
+
+  const isInterrupted = () =>
+    host.isClosed() ||
+    stepAbortSignal.aborted ||
+    host.getPendingDrainPauseReason() !== null ||
+    isRunTerminal(host.requireRun().status);
+
+  for (let retry = 0; retry <= maxRetries; retry++) {
+    if (isInterrupted()) {
+      return { kind: "aborted" };
+    }
+
+    const preCheck = await host.withLock(async () => {
+      const currentRun = host.requireRun();
+      if (currentRun.status !== "verifying_final") {
+        return { aborted: true as const };
+      }
+      const initialTaskCount = host.getInitialTaskCount();
+      const ceiling = checkCeilingsLocked(currentRun, initialTaskCount);
+      if (ceiling) {
+        return {
+          aborted: false as const,
+          blocked: ceiling as PauseReason,
+          effectiveMaxSpawns: getEffectiveMaxTotalSpawns(
+            currentRun,
+            initialTaskCount,
+          ),
+        };
+      }
+
+      const contractsMarkdown = verifyPinnedContractsLocked(host);
+      const allTasks = host.store.listTasks();
+      const blackboardEntries = host.store.readBlackboard({
+        includeProvisional: false,
+      });
+      host.store.addBudgetUsage(undefined, true);
+      return {
+        aborted: false as const,
+        blocked: null,
+        run: currentRun,
+        contractsMarkdown,
+        allTasks,
+        blackboardEntries,
+      };
+    });
+
+    if (preCheck.aborted) {
+      return { kind: "aborted" };
+    }
+
+    if (preCheck.blocked) {
+      return {
+        kind: "ceiling_blocked",
+        pauseReason: preCheck.blocked,
+        diagnostic:
+          preCheck.blocked === "budget_exceeded"
+            ? "Budget ceiling reached before spawning final troop-verifier"
+            : `Spawn ceiling reached before spawning final troop-verifier (cap: ${preCheck.effectiveMaxSpawns})`,
+      };
+    }
+
+    const prompt = buildFinalVerifierPrompt({
+      run: preCheck.run!,
+      tasks: preCheck.allTasks!,
+      contractsMarkdown: preCheck.contractsMarkdown!,
+      blackboardEntries: preCheck.blackboardEntries!,
+      diffText,
+      subdirPrefix: host.worktree.subdirPrefix,
+      reviewLenses: lenses,
+      schemaFeedback,
+    });
+
+    const roleModel = preCheck.run!.config.roleModels?.["troop-verifier"];
+    const verifierToolBudget = forceStructuredOutputOnlyTurn
+      ? { hard: 1, block: "*" as const }
+      : toDelegationToolBudget(preCheck.run!.config.verifierToolBudget);
+    const event = await host.sessions.runDelegation({
+      ownerRunId: host.runId,
+      nodeId: `final:verify:${retry}`,
+      requestId: randomUUID(),
+      agent: "troop-verifier",
+      task: prompt,
+      cwd: verifyWt,
+      context: "fresh",
+      label: formatFinalReviewSpawnLabel(retry),
+      model: roleModel?.model,
+      thinking: roleModel?.thinking,
+      ...(preCheck.run!.config.subagentTimeoutMs !== undefined
+        ? { timeoutMs: preCheck.run!.config.subagentTimeoutMs }
+        : {}),
+      outputSchema: VERIFIER_VERDICT_JSON_SCHEMA,
+      ...(verifierToolBudget !== undefined
+        ? { toolBudget: verifierToolBudget }
+        : {}),
+    });
+
+    if (event.usage) {
+      await host.withLock(async () => {
+        const totalBudget = host.store.addBudgetUsage(event.usage, false);
+        host.appendAudit({
+          type: "budget_updated",
+          role: "troop-verifier",
+          runnerRunId: event.runId,
+          usage: event.usage!,
+          totalBudget,
+        });
+      });
+    }
+
+    if (event.type !== "completed") {
+      if (isInterrupted()) {
+        return { kind: "aborted" };
+      }
+      const errText = event.error ?? "unknown error";
+      const hitToolBudget = /tool\s*budget|max\s*tool/i.test(errText);
+      forceStructuredOutputOnlyTurn = hitToolBudget;
+      schemaFeedback = hitToolBudget
+        ? `Previous final verifier attempt exhausted tool budget (${errText}). Do NOT call tools; emit ONLY the final VerifierVerdict JSON structured_output immediately.`
+        : `Final verifier run ended with "${event.type}": ${errText}`;
+      if (retry < maxRetries) {
+        const backoffMs = Math.min(
+          MAX_VERIFIER_BACKOFF_MS,
+          baseBackoffMs * 2 ** retry,
+        );
+        const okToContinue = await sleepAbortable(backoffMs, stepAbortSignal);
+        if (!okToContinue || isInterrupted()) {
+          return { kind: "aborted" };
+        }
+        continue;
+      }
+      return {
+        kind: "verifier_error",
+        diagnostic: `Final troop-verifier failed after ${retry + 1} attempt(s): ${schemaFeedback}`,
+      };
+    }
+
+    const validated = validateFinalVerifierVerdict(event.structuredOutput);
+    if (!validated.ok) {
+      schemaFeedback = validated.errors.join("\n");
+      if (retry < maxRetries) {
+        const backoffMs = Math.min(
+          MAX_VERIFIER_BACKOFF_MS,
+          baseBackoffMs * 2 ** retry,
+        );
+        const okToContinue = await sleepAbortable(backoffMs, stepAbortSignal);
+        if (!okToContinue || isInterrupted()) {
+          return { kind: "aborted" };
+        }
+        continue;
+      }
+      return {
+        kind: "verifier_error",
+        diagnostic: `Final troop-verifier returned invalid VerifierVerdict after ${retry + 1} attempt(s):\n${schemaFeedback}`,
+      };
+    }
+
+    const verdict = validated.value;
+    host.appendAudit({
+      type: "final_verifier_verdict",
+      verdict,
+      lenses: [...lenses],
+      verifierRetry: retry,
+    });
+
+    if (verdict.pass) {
+      return { kind: "passed", verdict };
+    }
+    if (verdict.escalation?.kind === "contract_gap") {
+      const esc = verdict.escalation;
+      const detail = [
+        `Final verifier escalated (${esc.kind}): ${esc.summary}`,
+        esc.upstreamTaskId ? `Upstream task: ${esc.upstreamTaskId}` : "",
+        esc.affectedPaths?.length
+          ? `Affected paths: ${esc.affectedPaths.join(", ")}`
+          : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+      await host.withLock(async () => {
+        host.store.postBlackboardEntry({
+          taskId: "controller",
+          kind: "warning",
+          summary: detail.slice(0, 2000),
+          paths: esc.affectedPaths,
+        });
+      });
+
+      return {
+        kind: "contract_gap_escalation",
+        escalation: esc,
+        diagnostic: detail,
+      };
+    }
+    return { kind: "rejected", verdict };
+  }
+
+  return {
+    kind: "verifier_error",
+    diagnostic: "Final troop-verifier exhausted retries",
   };
 }
 
@@ -1187,6 +1545,7 @@ export async function runFinalVerification(
       const diag = failed
         ? `Final verification command "${failed.command}" failed (exit ${failed.exitCode}):\n${errorText}`
         : `Final verification left unexpected dirty paths: ${verifyRes.dirtyPaths.join(", ")}`;
+      await resetVerifyClean();
       await host.withLock(async () => {
         if (host.isClosed()) return;
         host.handleFinalVerifyFailedLocked(
@@ -1199,16 +1558,125 @@ export async function runFinalVerification(
     }
   }
 
+  // ---- Holistic Final Adversarial Review ----
+  if (run.config.finalAdversarialReview === true) {
+    if (host.isClosed() || verifySignal.aborted) {
+      await pauseFinalVerificationOnAbort();
+      return;
+    }
+
+    const combinedDiff =
+      run.baseCommit === expectedSha
+        ? { stat: "", patch: "", truncated: false }
+        : await host.worktree.diffStatAndPatch(run.baseCommit, expectedSha);
+
+    if (combinedDiff.patch.trim().length > 0) {
+      const lensContext = await host.withLock(async () => {
+        const contractsMarkdown = verifyPinnedContractsLocked(host);
+        const allTasks = host.store.listTasks();
+        return { contractsMarkdown, allTasks };
+      });
+
+      const lenses = selectReviewLenses({
+        changedFiles: [],
+        diffText: combinedDiff.patch,
+        ownedPaths: lensContext.allTasks.flatMap((t) => t.ownedPaths),
+        taskRisk: highestTaskRisk(lensContext.allTasks),
+        taskComplexity: highestTaskComplexity(lensContext.allTasks),
+        contractsMarkdown: lensContext.contractsMarkdown,
+        acceptanceCriteria: lensContext.allTasks.flatMap(
+          (t) => t.acceptanceCriteria,
+        ),
+        isFinalReview: true,
+      });
+
+      const finalOutcome = await runFinalVerifierStep(host, {
+        verifyWt,
+        diffText: combinedDiff.patch,
+        lenses,
+        stepAbortSignal: verifySignal,
+      });
+
+      if (finalOutcome.kind === "aborted") {
+        await pauseFinalVerificationOnAbort();
+        return;
+      }
+
+      if (finalOutcome.kind === "ceiling_blocked") {
+        await resetVerifyClean();
+        await host.withLock(async () => {
+          if (host.isClosed()) return;
+          host.setLastDiagnostic(finalOutcome.diagnostic);
+          host.emitAlert(finalOutcome.diagnostic, "warning");
+          if (host.requireRun().status === "verifying_final") {
+            host.transitionToPausedLocked(finalOutcome.pauseReason);
+          }
+        });
+        return;
+      }
+
+      if (finalOutcome.kind === "verifier_error") {
+        await resetVerifyClean();
+        await host.withLock(async () => {
+          if (host.isClosed()) return;
+          host.setLastDiagnostic(finalOutcome.diagnostic);
+          host.emitAlert(finalOutcome.diagnostic, "warning");
+          if (host.requireRun().status === "verifying_final") {
+            host.transitionToPausedLocked("verifier_error");
+          }
+        });
+        return;
+      }
+
+      if (finalOutcome.kind === "contract_gap_escalation") {
+        await resetVerifyClean();
+        await host.withLock(async () => {
+          if (host.isClosed()) return;
+          host.setLastDiagnostic(finalOutcome.diagnostic);
+          host.emitAlert(finalOutcome.diagnostic, "warning");
+          if (host.requireRun().status === "verifying_final") {
+            host.transitionToPausedLocked("contract_amendment");
+          }
+        });
+        return;
+      }
+
+      if (finalOutcome.kind === "rejected") {
+        const { diagnostic, errorText } = formatFinalReviewFailureDiagnostic(
+          finalOutcome.verdict,
+          lenses,
+        );
+        await resetVerifyClean();
+        await host.withLock(async () => {
+          if (host.isClosed()) return;
+          host.handleFinalVerifyFailedLocked(
+            diagnostic,
+            "final_adversarial_review",
+            errorText,
+          );
+        });
+        return;
+      }
+    }
+  }
+
+  if (host.isClosed() || verifySignal.aborted) {
+    await pauseFinalVerificationOnAbort();
+    return;
+  }
+
+  let abortedLate = false;
   await host.withLock(async () => {
     if (host.isClosed()) return;
     const live = host.requireRun();
     if (live.status !== "verifying_final") return;
     if (verifySignal.aborted) {
-      const reason = host.getPendingDrainPauseReason() ?? "user";
-      host.setPendingDrainPauseReason(null);
-      host.transitionToPausedLocked(reason);
+      abortedLate = true;
       return;
     }
     await host.completeRunLocked();
   });
+  if (abortedLate) {
+    await pauseFinalVerificationOnAbort();
+  }
 }

@@ -1,5 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { computeDynamicMaxTotalSpawns } from "../config.ts";
+import {
+  computeDynamicMaxTotalSpawns,
+  resolveWorkerModelForTask,
+} from "../config.ts";
 import {
   countFailedAttempts,
   countInterruptedAttempts,
@@ -12,6 +15,7 @@ import {
 } from "../prompts.ts";
 import { placeAttemptProposalHolds } from "../proposals.ts";
 import type { TroopStore } from "../store.ts";
+import { formatWorkerSpawnLabel } from "../task-lookup.ts";
 import type {
   AttemptOutcome,
   BlackboardEntry,
@@ -692,8 +696,8 @@ async function dispatchSingleWorkerLocked(
     retryContext,
   });
 
-  const roleModel = run.config.roleModels?.["troop-worker"];
-  const label = `troop ${task.id} #${attemptNum}`;
+  const roleModel = resolveWorkerModelForTask(run.config, updatedTask);
+  const label = formatWorkerSpawnLabel(task.id, attemptNum);
   const spawnReq: SpawnRequest = {
     ownerRunId: host.runId,
     nodeId: `${task.id}:work:${attemptNum}`,

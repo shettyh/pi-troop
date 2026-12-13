@@ -970,6 +970,64 @@ describe("Phase 2 amendment scout schema, prompt builder, and draft validation",
       );
     }
   });
+
+  it("validates and preserves complexity and risk on amendment reconciliationTasks", () => {
+    const okRes = parseAndValidateContractAmendmentDraft(
+      {
+        summary: "Update auth contract",
+        amendedContractsMarkdown: "# Contracts v2\n",
+        reconciliationTasks: [
+          {
+            id: "fix-auth",
+            title: "Reconcile auth token check",
+            description: "Update token check for v2 contract",
+            dependsOn: ["t0"],
+            ownedPaths: ["src/auth/types.ts"],
+            acceptanceCriteria: ["Matches v2 contract"],
+            complexity: "high",
+            risk: "high",
+          },
+        ],
+        staleTaskDispositions: [],
+      },
+      "# Contracts v1\n",
+      ["t0"],
+      [],
+    );
+    assert.equal(okRes.ok, true);
+    if (okRes.ok) {
+      assert.equal(okRes.value.reconciliationTasks[0].complexity, "high");
+      assert.equal(okRes.value.reconciliationTasks[0].risk, "high");
+    }
+
+    const badRes = parseAndValidateContractAmendmentDraft(
+      {
+        summary: "Bad metadata",
+        amendedContractsMarkdown: "# Contracts v2\n",
+        reconciliationTasks: [
+          {
+            id: "fix-auth",
+            title: "Bad",
+            description: "desc",
+            dependsOn: [],
+            ownedPaths: ["src/auth/types.ts"],
+            acceptanceCriteria: ["ok"],
+            complexity: "tiny",
+            risk: "huge",
+          },
+        ],
+        staleTaskDispositions: [],
+      },
+      "# Contracts v1\n",
+      ["t0"],
+      [],
+    );
+    assert.equal(badRes.ok, false);
+    if (!badRes.ok) {
+      assert.ok(badRes.errors.some((e) => e.includes("reconciliationTasks[0].complexity")));
+      assert.ok(badRes.errors.some((e) => e.includes("reconciliationTasks[0].risk")));
+    }
+  });
 });
 
 describe("truncateAtWordBoundary (contract_blocker alert formatting)", () => {

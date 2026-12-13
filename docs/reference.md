@@ -8,10 +8,10 @@ This document covers the live conversational workflow, primary `/troop` commands
 
 `pi-troop` keeps **Pi's own main agent alive** as a **Troop-locked live orchestrator** during and after a swarm run — routing all mutations, follow-ups, and git landing actions through Troop until you explicitly exit with `/troop stop`:
 
-1. **Launch:** Run `/troop "<goal>"` (add `--plan` to review contracts before execution, or `--no-apply` to keep commits on the integration branch).
-2. **Troop-locked tool session:** Whenever a Troop run is active or warm (`scouting`, `contract_review`, `running`, `verifying_final`, `paused`, `completed`, `failed`), `pi-troop` snapshots your original active tool list once via `pi.getActiveTools()`, removes direct mutating/shell tools (`edit`, `write`, `bash`, `powershell`, and mutating aliases) via `pi.setActiveTools()`, and engages a defense-in-depth `pi.on("tool_call")` guardrail. Read-only tools (`read`, `grep`, `find`, `ls`) plus `troop_inspect`, `troop_steer`, and `troop_control` stay active. Running `/troop stop` (or `troop_control(action: "stop")`), `/troop abort`, `/troop clean`, or ending the session restores your exact saved tool list. Inside spawned worker subagents (`PI_SUBAGENT_CHILD === "1"`), `pi-troop` exits immediately so workers retain full editing/shell tools inside their isolated worktrees.
-3. **Durable mid-run scrollback milestones:** Meaningful run events (scouting plan started, task integrated, failure/escalation/pause checkpoint, final verification started, landing outcome) are written directly to Pi's chat scrollback as compact `pi-troop-milestone` cards. Because they use `pi.appendEntry`, they remain durable in your scrollback with **zero LLM token bloat**.
-4. **Steer, inspect, follow up & recover in plain English:** While a run is active or warm in the session, `pi.on("before_agent_start")` injects a compact live snapshot (goal, status, tasks, pause reason, budget, landing status) plus Troop-first orchestrator rules. Just type naturally in Pi chat:
+1. **Launch with automatic chat context & single-agent fast-path:** Run `/troop "<goal>"` (add `--plan` to review contracts before execution, `--no-apply` to keep commits on the integration branch, or `--force-swarm` to override single-agent routing). Recent Pi chat turns and mentioned repo-relative file paths are summarized and passed to the scout automatically (excluding raw tool dumps and internal `pi-troop` entries). If the scout recommends single-agent execution (`recommended: false`), interactive runs abort the draft cleanly, release the Troop tool lock, and hand the goal, rationale, and contract notes back to Pi's main agent in-session; headless runs collapse multi-task drafts into a single scoped worker task.
+2. **Troop-locked tool session:** Whenever a Troop run is active or warm (`scouting`, `contract_review`, `running`, `verifying_final`, `paused`, `completed`, `failed`), `pi-troop` snapshots your original active tool list once via `pi.getActiveTools()`, removes direct mutating/shell tools (`edit`, `write`, `bash`, `powershell`, and mutating aliases) via `pi.setActiveTools()`, and engages a defense-in-depth `pi.on("tool_call")` guardrail. Read-only tools (`read`, `grep`, `find`, `ls`) plus `troop_inspect`, `troop_steer`, and `troop_control` stay active. Running `/troop stop` (or `troop_control(action: "stop")`), `/troop abort`, `/troop clean`, exiting to single-agent fast-path, or ending the session restores your exact saved tool list. Inside spawned worker subagents (`PI_SUBAGENT_CHILD === "1"`), `pi-troop` exits immediately so workers retain full editing/shell tools inside their isolated worktrees.
+3. **Durable mid-run scrollback milestones & semantic slugs:** Meaningful run events (scouting plan started, single-agent fast-path routing, task integrated, failure/escalation/pause checkpoint, final verification started, landing outcome) are written directly to Pi's chat scrollback as compact `pi-troop-milestone` cards with **zero LLM token bloat**. Tasks use short semantic slugs (e.g. `auth-api`, `sync-tests`), and the widget displays active reviewers as `◆ review <taskId>`.
+4. **Steer, inspect, follow up & recover in plain English:** While a run is active or warm in the session, `pi.on("before_agent_start")` injects a compact live snapshot (goal, status, tasks, pause reason, budget, landing status) plus Troop-first orchestrator rules. Task references in `/troop status`, `/troop diff`, `troop_inspect`, `troop_steer`, and `troop_control` resolve by exact ID, case-insensitive ID, unique prefix (e.g. `auth` → `auth-api`), or unique title keyword:
    - *"How is task 2 going? Show me its diff."* → `troop_inspect` + read-only tools
    - *"Tell the storage worker to keep the sync fallback export."* → `troop_steer`
    - *"Raise budget to $15 and continue"*, *"Skip docs"*, *"Apply the review branch"*, or *"Exit Troop mode"* → `troop_control`
@@ -28,8 +28,8 @@ This document covers the live conversational workflow, primary `/troop` commands
 | --- | --- |
 | `/troop "<goal>" [flags]` | Default 1-command run: scouts the repo, freezes contracts, runs workers in parallel, verifies, and auto-applies cleanly. See [Goal Flags](#goal-flags) |
 | `/troop` | Bare contextual TUI hub (`ctx.ui.select`) when a run exists in interactive Pi: contract review, status/diff, pause/resume, budget bumps, recovery actions for escalated failures (retry with hint, skip & continue, amendment review), apply/undo, stop, configure, help. Prints compact primary help when idle or headless |
-| `/troop status [taskId] [--logs [limit]]` | Run progress, task states (with inline 1-line failure reasons), and budget usage. Pass `taskId` to drill into one task, `--logs [limit]` for recent audit log entries |
-| `/troop diff [taskId]` | Inspect the integration branch diff or a single task's diff |
+| `/troop status [taskRef] [--logs [limit]]` | Run progress, task states (with inline 1-line failure reasons), and budget usage. Pass `taskRef` (exact ID, unique prefix, or unique title keyword) to drill into one task, `--logs [limit]` for recent audit log entries |
+| `/troop diff [taskRef]` | Inspect the integration branch diff or a single task's diff (accepts exact ID, unique prefix, or unique title keyword) |
 | `/troop undo` | Safe 1-step rollback of the last applied run (refuses cleanly with an exact `git revert` command if branch changed, tree is dirty, or `HEAD` moved) |
 | `/troop stop [--force]` | Zero-LLM kill switch: aborts the active run immediately without prompting (`--force` also cleans up worktrees and temporary branches). Alias: `/troop exit` |
 | `/troop configure [show\|set\|unset\|reset] [--project]` | 6-choice setup wizard; sub-actions for scripting (see [Configuration](#configuration)) |
@@ -46,9 +46,19 @@ With `--plan` (or `planByDefault` under the `thorough` profile in interactive Pi
 - `[Edit contracts.md in $EDITOR]` — edits the raw markdown directly (no embedded JSON)
 - `[Revise with feedback]` — plain-text feedback triggers a re-scout
 - `[Abort]`
-- `[Run single-agent instead]` — offered when the scout does not recommend a swarm
+- `[Run single-agent instead (Recommended)]` — placed first when the scout does not recommend a swarm; aborts/cleans the draft and hands off directly to Pi's main agent in-session
 
 Pressing Esc asks `[Keep draft paused | Abort draft]` so drafts are never silently stranded. Headless scripts use `/troop approve` or `/troop abort`.
+
+### Adaptive Verification & Specialized Review Lenses
+
+`pi-troop` supports three verifier policies via `verifierPolicy`:
+
+- **`off`** (`fast` profile) — skips fresh-context LLM review; relies on strict file scope and verification commands.
+- **`adaptive`** (`balanced` default) — runs per-task fresh-context verification selectively based on task risk, diff size/blast radius, contract/interface touches, and failure history (logging `verifier_skipped` in audit logs when a low-risk task is safely fast-tracked), then runs a holistic **final adversarial review** (`finalAdversarialReview: true`) across the integrated diff before landing.
+- **`always`** (`thorough` profile) — verifies every task plus holistic final adversarial review.
+
+Both per-task and final reviews select specialized **review lenses** (`security`, `contracts`, `test_gaps`, `concurrency`, `correctness`) tailored to the changed paths and diff characteristics, recorded in `verifier_verdict` and `final_verifier_verdict` audit events.
 
 ### Pause Checkpoints
 
@@ -87,7 +97,7 @@ Read-only inspection of the active or latest Troop run.
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `action` | `"status" \| "task" \| "diff" \| "logs" \| "contracts"` | What to inspect |
-| `taskId` | `string` *(optional)* | Target task ID for `"task"` or single-task `"diff"` |
+| `taskId` | `string` *(optional)* | Target task ID, unique prefix, or unique title keyword for `"task"` or single-task `"diff"` |
 | `limit` | `number` *(optional)* | Max recent audit log entries for `"logs"` |
 
 ### `troop_steer`
@@ -97,7 +107,7 @@ Steer active/queued workers, retry failed tasks with hints, or kick off a follow
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `action` | `"steer_task" \| "retry_task" \| "followup"` | Steering operation |
-| `taskId` | `string` *(optional)* | Target task ID (required for `"steer_task"` and `"retry_task"`) |
+| `taskId` | `string` *(optional)* | Target task ID, unique prefix, or unique title keyword (required for `"steer_task"` and `"retry_task"`) |
 | `message` | `string` | Plain-English steering instruction, retry hint, or follow-up goal |
 
 - **`steer_task`:** Sends a live RPC steer when the worker is running in `rpc_detached` mode. In `delegation` mode (not live-steerable), it persists your note on the task, gracefully cancels the active worker, re-queues the task without burning failure escalation, and injects your note directly into the worker's prompt. On `pending`/`queued` tasks, it attaches the note for prompt injection on dispatch.
@@ -110,10 +120,11 @@ Deterministic lifecycle and checkpoint control invoked by Pi on your behalf. Nev
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `action` | `"pause" \| "resume" \| "skip_task" \| "approve_proposal" \| "reject_proposal" \| "apply" \| "undo" \| "stop"` | Control operation |
-| `taskId` | `string` *(optional)* | Task ID for `"skip_task"` |
+| `action` | `"pause" \| "resume" \| "skip_task" \| "approve_proposal" \| "reject_proposal" \| "amend_contract" \| "diagnose" \| "apply" \| "undo" \| "stop"` | Control operation |
+| `taskId` | `string` *(optional)* | Task ID, unique prefix, or unique title keyword for `"skip_task"` |
 | `proposalId` | `string` *(optional)* | Proposal ID for `"approve_proposal"` / `"reject_proposal"` |
-| `reason` | `string` *(optional)* | Optional reason (e.g. for `"reject_proposal"`) |
+| `reason` | `string` *(optional)* | Optional reason (for `"reject_proposal"`) or feedback (for `"amend_contract"`) |
+| `allowBreaking` | `boolean` *(optional)* | For `"amend_contract"`: set `true` only after user confirms resetting already-integrated tasks |
 | `maxBudgetUsd` | `number` *(optional)* | New USD budget ceiling when calling `"resume"` |
 | `stopActive` | `boolean` *(optional)* | Stop active workers immediately on `"pause"` |
 | `unblockDependents` | `boolean` *(optional)* | Unblock dependent tasks on `"skip_task"` |
@@ -139,6 +150,7 @@ Advanced flags:
 
 | Flag | Description |
 | --- | --- |
+| `--force-swarm` | Force swarm execution even when the scout recommends single-agent (disables interactive fast-path handoff and headless single-task collapse) |
 | `--subagent-timeout <ms\|none>` | Hard per-subagent timeout in ms (`1..2147483647`; default: unlimited) |
 | `--scout-tool-budget <soft/hard\|hard\|none>` | Read/search tool-call cap for `troop-scout` (default: unlimited) |
 | `--verifier-tool-budget <soft/hard\|hard\|none>` | Read/search tool-call cap for `troop-verifier` (default: unlimited) |
@@ -224,6 +236,8 @@ Manage settings with `/troop configure`:
 | Setting | `fast` | `balanced` *(default)* | `thorough` |
 | --- | --- | --- | --- |
 | Default thinking (when a model has no `:thinking` suffix) | `low` | `medium` | `high` |
+| `verifierPolicy` | `off` | `adaptive` | `always` |
+| `finalAdversarialReview` | `false` | `true` | `true` |
 | `requireFreshVerifier` | `false` | `true` | `true` |
 | `proposalPolicy` | `auto_admit` | `auto_admit` | `human_gate` |
 | Plan gate by default (interactive only) | `false` | `false` | `true` |
@@ -233,9 +247,9 @@ Manage settings with `/troop configure`:
 ### Configurable Keys
 
 - **Tier 1 (wizard):** `profile`, `scout.model`, `worker.model`, `verifier.model`, `maxConcurrency`, `maxBudgetUsd`, `autoApply`, `finalVerifyCommands`
-- **Tier 2 (JSON / `configure set` escape hatches):** `proposalPolicy`, `requireFreshVerifier`, `maxAutoRemediations`, `maxAutoAmendments`, `scoutToolBudget`, `verifierToolBudget`, `subagentTimeoutMs`, `worktreeNodeModulesMode`, `worktreeSetupCommand`, `perMergeVerifyCommands`, `protectedPaths`, `preserveVerifyCachePaths`
+- **Tier 2 (JSON / `configure set` escape hatches):** `verifierPolicy`, `finalAdversarialReview`, `complexityModels`, `proposalPolicy`, `requireFreshVerifier`, `maxAutoRemediations`, `maxAutoAmendments`, `scoutToolBudget`, `verifierToolBudget`, `subagentTimeoutMs`, `worktreeNodeModulesMode`, `worktreeSetupCommand`, `perMergeVerifyCommands`, `protectedPaths`, `preserveVerifyCachePaths`
 
-Model keys accept `provider/model[:thinking]` (e.g. `anthropic/claude-sonnet-4:high`). `maxBudgetUsd`, `subagentTimeoutMs`, `scoutToolBudget`, and `verifierToolBudget` default to **unlimited**. Configure `maxBudgetUsd` with a positive USD amount (e.g. `15.5`), `subagentTimeoutMs` with a hard per-subagent timeout in milliseconds (`1..2147483647`; when unlimited, `pi-troop` explicitly sends `2147483647` ms so `pi-subagents` never applies its 30-minute default timeout), and `scoutToolBudget`/`verifierToolBudget` with `<soft>/<hard>` (e.g. `25/40`), `<hard>` (e.g. `40`), or a JSON object (`{"soft":25,"hard":40}` or `{"hard":40}`). These caps accept `none`/`unlimited` (saved as `null`, allowing project config or CLI flags to override a global cap back to unlimited while `unset` inherits).
+Model keys accept `provider/model[:thinking]` (e.g. `anthropic/claude-sonnet-4:high`). Optional **`complexityModels`** maps task complexity (`low`, `medium`, `high`) to worker model/thinking overrides (e.g. `{"low": {"model": "anthropic/claude-haiku-4", "thinking": "low"}, "high": {"model": "anthropic/claude-opus-4", "thinking": "high"}}`), letting the scout route boilerplate tasks to faster models and high-complexity tasks to stronger models while inheriting `worker.model` for unspecified tiers. `maxBudgetUsd`, `subagentTimeoutMs`, `scoutToolBudget`, and `verifierToolBudget` default to **unlimited**. Configure `maxBudgetUsd` with a positive USD amount (e.g. `15.5`), `subagentTimeoutMs` with a hard per-subagent timeout in milliseconds (`1..2147483647`; when unlimited, `pi-troop` explicitly sends `2147483647` ms so `pi-subagents` never applies its 30-minute default timeout), and `scoutToolBudget`/`verifierToolBudget` with `<soft>/<hard>` (e.g. `25/40`), `<hard>` (e.g. `40`), or a JSON object (`{"soft":25,"hard":40}` or `{"hard":40}`). These caps accept `none`/`unlimited` (saved as `null`, allowing project config or CLI flags to override a global cap back to unlimited while `unset` inherits).
 
 Legacy config files containing retired keys still load without error; those values are ignored (see [Removed in Phase B](#removed-in-phase-b)).
 
@@ -248,6 +262,7 @@ Shell commands configured in `<repoRoot>/.pi/troop.json` (`worktreeSetupCommand`
 ## Persistence
 
 - **Run state:** Stored per run under `<repoRoot>/.pi/troop/<runId>/` (`state.sqlite`, `contracts.md`, `events.jsonl`; automatically added to `.git/info/exclude` so your working tree stays clean). Persists `targetBranch`, `preApplyHeadSha`, and `appliedHeadSha` for deterministic `/troop undo`, plus per-task steering notes.
+- **Cross-run repo memory:** Stored at `<repoRoot>/.pi/troop/memory.json` (git-excluded). Captures bounded, high-signal conventions, verification commands, and architectural gotchas across runs so future scouts avoid rediscovering repo quirks.
 - **Worktrees:** Isolated worker and verification worktrees live in your OS cache directory (`~/Library/Caches/pi-troop/worktrees` on macOS, `~/.cache/pi-troop/worktrees` on Linux).
 - **Config:** Saved in `~/.pi/agent/troop.json` (global) and `<repoRoot>/.pi/troop.json` (project).
 

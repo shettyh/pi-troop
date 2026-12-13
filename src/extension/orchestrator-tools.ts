@@ -12,6 +12,8 @@ import {
   type TroopStatusSnapshotLike,
 } from "../cli-format.ts";
 import { formatUsd, shortSha } from "../format-utils.ts";
+import { resolveTaskByRef } from "../task-lookup.ts";
+import type { TaskNode } from "../types.ts";
 import {
   applyAutoWithFallback,
   resolveAppliedStrategy,
@@ -456,6 +458,7 @@ export function buildTroopOrchestratorContext(
     "Orchestrator instructions (Troop-locked mode):",
     "- Troop is the active entrypoint for all work in this session until the user exits with `/troop stop`.",
     "- WORKSPACE SAFETY GUARDRAIL: Direct file edits and shell execution (`edit`, `write`, `bash`, `powershell`) are locked while this Troop session is active or warm — do NOT directly edit, write, or modify repository files or run shell commands in the main working tree.",
+    "- Tasks use short semantic slugs (e.g. `auth-api`); `troop_inspect`, `troop_steer`, and `troop_control` accept exact IDs, unique prefixes, or unique title keywords.",
     "- Read-only questions, status checks, and diff/code explanations: answer directly using `troop_inspect` (`status`, `task`, `diff`, `logs`, `contracts`) and read-only tools (`read`, `grep`, `find`, `ls`).",
     "- Lifecycle and git actions (`apply`, `undo`, `pause`, `resume`, `skip_task`, `approve_proposal`, `reject_proposal`, `amend_contract`, `diagnose`, `stop`): ALWAYS use `troop_control`.",
   );
@@ -510,6 +513,17 @@ function formatDiffSummary(diff: {
   }
   if (diff.truncated) parts.push("... [diff truncated]");
   return parts.join("\n\n") || "(no diff)";
+}
+
+function resolveTaskIdOrThrow(
+  tasks: readonly TaskNode[],
+  ref: string,
+): string {
+  const resolved = resolveTaskByRef(tasks, ref);
+  if (!resolved.ok) {
+    throw new Error(resolved.error);
+  }
+  return resolved.task.id;
 }
 
 function textResult<T>(text: string, details: T) {
@@ -578,7 +592,7 @@ export function registerTroopOrchestratorHooksAndTools(
       taskId: Type.Optional(
         Type.String({
           description:
-            "Task ID (required for action='task', optional for action='diff').",
+            "Task ID, unique prefix, or unique title keyword (required for action='task', optional for action='diff').",
         }),
       ),
       limit: Type.Optional(
@@ -621,20 +635,28 @@ export function registerTroopOrchestratorHooksAndTools(
               'troop_inspect(action="task") requires a non-empty taskId.',
             );
           }
-          const inspection = ctrl.inspectTask(params.taskId.trim());
+          const resolvedTaskId = resolveTaskIdOrThrow(
+            snap.tasks,
+            params.taskId.trim(),
+          );
+          const inspection = ctrl.inspectTask(resolvedTaskId);
           return textResult(formatTaskInspection(inspection), {
             ok: true,
             action: "task",
-            taskId: params.taskId.trim(),
+            taskId: resolvedTaskId,
             status: inspection.task.status,
           });
         }
         case "diff": {
-          const diff = await ctrl.diff(params.taskId?.trim() || undefined);
+          const rawTaskRef = params.taskId?.trim();
+          const resolvedTaskId = rawTaskRef
+            ? resolveTaskIdOrThrow(snap.tasks, rawTaskRef)
+            : undefined;
+          const diff = await ctrl.diff(resolvedTaskId);
           return textResult(formatDiffSummary(diff), {
             ok: true,
             action: "diff",
-            taskId: params.taskId?.trim(),
+            taskId: resolvedTaskId,
             truncated: diff.truncated,
           });
         }
@@ -681,7 +703,7 @@ export function registerTroopOrchestratorHooksAndTools(
       taskId: Type.Optional(
         Type.String({
           description:
-            "Target task ID (required for steer_task and retry_task).",
+            "Target task ID, unique prefix, or unique title keyword (required for steer_task and retry_task).",
         }),
       ),
       message: Type.String({
@@ -711,8 +733,8 @@ export function registerTroopOrchestratorHooksAndTools(
         );
       }
 
-      const taskId = params.taskId?.trim();
-      if (!taskId) {
+      const rawTaskRef = params.taskId?.trim();
+      if (!rawTaskRef) {
         throw new Error(
           `troop_steer(action="${params.action}") requires a non-empty taskId.`,
         );
@@ -725,6 +747,8 @@ export function registerTroopOrchestratorHooksAndTools(
           action: params.action,
         });
       }
+
+      const taskId = resolveTaskIdOrThrow(ctrl.getSnapshot().tasks, rawTaskRef);
 
       if (params.action === "steer_task") {
         const steerRes = (await ctrl.steerTask(
@@ -801,7 +825,10 @@ export function registerTroopOrchestratorHooksAndTools(
         },
       ),
       taskId: Type.Optional(
-        Type.String({ description: "Task ID (required for skip_task)." }),
+        Type.String({
+          description:
+            "Task ID, unique prefix, or unique title keyword (required for skip_task).",
+        }),
       ),
       proposalId: Type.Optional(
         Type.String({
@@ -905,12 +932,16 @@ export function registerTroopOrchestratorHooksAndTools(
         }
 
         case "skip_task": {
-          const taskId = params.taskId?.trim();
-          if (!taskId) {
+          const rawTaskRef = params.taskId?.trim();
+          if (!rawTaskRef) {
             throw new Error(
               'troop_control(action="skip_task") requires a non-empty taskId.',
             );
           }
+          const taskId = resolveTaskIdOrThrow(
+            ctrl.getSnapshot().tasks,
+            rawTaskRef,
+          );
           const unblockDependents = Boolean(params.unblockDependents);
           await ctrl.skipTask(taskId, { unblockDependents });
           const snap = ctrl.getSnapshot();

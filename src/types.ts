@@ -54,6 +54,19 @@ export type TaskFailurePolicy = "continue_independent" | "pause_immediately";
 
 export type WorkerExecutionMode = "delegation" | "rpc_detached";
 
+export type VerifierPolicy = "off" | "adaptive" | "always";
+
+export type TaskComplexity = "low" | "medium" | "high";
+
+export type TaskRisk = "low" | "medium" | "high";
+
+export type ReviewLens =
+  | "security"
+  | "contracts"
+  | "test_gaps"
+  | "concurrency"
+  | "correctness";
+
 export interface RoleModelOverride {
   model?: string;
   thinking?: string;
@@ -80,6 +93,8 @@ export interface RunConfig {
   preserveVerifyCachePaths?: string[];
   worktreeNodeModulesMode: WorktreeNodeModulesMode;
   requireFreshVerifier: boolean;
+  verifierPolicy?: VerifierPolicy;
+  finalAdversarialReview?: boolean;
   autoApply: boolean;
   scopePolicy: "strict";
   protectedPaths: string[];
@@ -89,6 +104,7 @@ export interface RunConfig {
   onTaskFailure: TaskFailurePolicy;
   workerExecutionMode: WorkerExecutionMode;
   roleModels?: Partial<Record<TroopRole, RoleModelOverride>>;
+  complexityModels?: Partial<Record<TaskComplexity, RoleModelOverride>>;
 }
 
 export interface BudgetState {
@@ -202,6 +218,8 @@ export interface TaskNode {
   verifyCommands?: string[];
   skipPerMergeVerify?: boolean;
   skipVerifier?: boolean;
+  complexity?: TaskComplexity;
+  risk?: TaskRisk;
   proposalDepth?: number;
   leaseHeld: boolean;
   unblockDependentsOnSkip?: boolean;
@@ -414,6 +432,8 @@ export interface ScoutTaskDraft {
   verifyCommands?: string[];
   skipPerMergeVerify?: boolean;
   skipVerifier?: boolean;
+  complexity?: TaskComplexity;
+  risk?: TaskRisk;
 }
 
 export interface ScoutDraft {
@@ -579,6 +599,20 @@ export type TroopEvent =
       taskId: string;
       attempt: number;
       verdict: VerifierVerdict;
+      lenses?: ReviewLens[];
+      verifierRetry: number;
+    })
+  | (TroopEventBase & {
+      type: "verifier_skipped";
+      taskId: string;
+      attempt: number;
+      policy: VerifierPolicy;
+      reasons: string[];
+    })
+  | (TroopEventBase & {
+      type: "final_verifier_verdict";
+      verdict: VerifierVerdict;
+      lenses: ReviewLens[];
       verifierRetry: number;
     })
   | (TroopEventBase & {

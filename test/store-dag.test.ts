@@ -1436,4 +1436,190 @@ describe("Lease scheduler, anti-starvation, and merge-queue backpressure", () =>
       store.close();
     }
   });
+
+  it("persists task complexity and risk columns, migrates legacy task tables, and records new verifier events", () => {
+    const repo = makeTempRepo();
+    const store = new TroopStore(repo, "task-meta");
+    try {
+      store.createRun({ goal: "Task complexity & risk", baseCommit: "abc123" });
+      const inserted = store.insertTasks([
+        {
+          id: "t-low",
+          title: "Low complexity task",
+          description: "Simple change",
+          dependsOn: [],
+          ownedPaths: ["src/a.ts"],
+          acceptanceCriteria: ["ok"],
+          complexity: "low",
+          risk: "low",
+        },
+        {
+          id: "t-unset",
+          title: "Unset metadata task",
+          description: "No metadata",
+          dependsOn: [],
+          ownedPaths: ["src/b.ts"],
+          acceptanceCriteria: ["ok"],
+        },
+      ]);
+
+      assert.equal(inserted[0]!.complexity, "low");
+      assert.equal(inserted[0]!.risk, "low");
+      assert.equal(inserted[1]!.complexity, undefined);
+      assert.equal(inserted[1]!.risk, undefined);
+      assert.equal("complexity" in inserted[1]!, false);
+      assert.equal("risk" in inserted[1]!, false);
+
+      const added = store.addTask({
+        id: "t-high",
+        title: "High risk task",
+        description: "Auth flow",
+        dependsOn: [],
+        ownedPaths: ["src/auth.ts"],
+        acceptanceCriteria: ["secure"],
+        complexity: "high",
+        risk: "high",
+      });
+      assert.equal(added.complexity, "high");
+      assert.equal(added.risk, "high");
+
+      const updated = store.updateTask("t-unset", {
+        complexity: "medium",
+        risk: "high",
+      });
+      assert.equal(updated.complexity, "medium");
+      assert.equal(updated.risk, "high");
+
+      const cleared = store.updateTask("t-unset", {
+        complexity: null,
+        risk: null,
+      });
+      assert.equal("complexity" in cleared, false);
+      assert.equal("risk" in cleared, false);
+
+      // Invalid values are rejected
+      assert.throws(
+        () =>
+          store.addTask({
+            id: "t-bad",
+            title: "Bad",
+            description: "Bad",
+            dependsOn: [],
+            ownedPaths: ["src/bad.ts"],
+            acceptanceCriteria: ["ok"],
+            complexity: "extreme" as never,
+          }),
+        /Invalid task complexity/,
+      );
+      assert.throws(
+        () => store.updateTask("t-low", { risk: "critical" as never }),
+        /Invalid task risk/,
+      );
+
+      // New event types round-trip cleanly
+      store.appendEvent({
+        schemaVersion: 1,
+        timestamp: "2026-12-13T00:00:00.000Z",
+        runId: "task-meta",
+        type: "verifier_skipped",
+        taskId: "t-low",
+        attempt: 1,
+        policy: "adaptive",
+        reasons: ["low risk", "small diff"],
+      });
+      store.appendEvent({
+        schemaVersion: 1,
+        timestamp: "2026-12-13T00:01:00.000Z",
+        runId: "task-meta",
+        type: "verifier_verdict",
+        taskId: "t-high",
+        attempt: 1,
+        verdict: { pass: true, blockers: [], nonBlockingNotes: [] },
+        lenses: ["security", "contracts"],
+        verifierRetry: 0,
+      });
+      store.appendEvent({
+        schemaVersion: 1,
+        timestamp: "2026-12-13T00:02:00.000Z",
+        runId: "task-meta",
+        type: "final_verifier_verdict",
+        verdict: { pass: true, blockers: [], nonBlockingNotes: ["clean"] },
+        lenses: ["correctness", "test_gaps"],
+        verifierRetry: 0,
+      });
+
+      const events = store.readEvents();
+      assert.equal(events.length, 3);
+      assert.equal(events[0]!.type, "verifier_skipped");
+      assert.equal(events[1]!.type, "verifier_verdict");
+      assert.equal(events[2]!.type, "final_verifier_verdict");
+    } finally {
+      store.close();
+    }
+
+    // Legacy DB whose tasks table lacks complexity & risk columns migrates cleanly
+    const legacyRepo = makeTempRepo();
+    const initStore = new TroopStore(legacyRepo, "legacy-tasks");
+    initStore.close();
+    const dbPath = path.join(getRunDir(legacyRepo, "legacy-tasks"), "state.sqlite");
+    const raw = new DatabaseSync(dbPath);
+    try {
+      raw.exec("PRAGMA foreign_keys = OFF;");
+      raw.exec("DROP TABLE tasks;");
+      raw.exec(`
+        CREATE TABLE tasks (
+          id TEXT PRIMARY KEY,
+          ord INTEGER NOT NULL,
+          title TEXT NOT NULL,
+          description TEXT NOT NULL,
+          depends_on_json TEXT NOT NULL,
+          owned_paths_json TEXT NOT NULL,
+          acceptance_criteria_json TEXT NOT NULL,
+          verify_commands_json TEXT,
+          skip_per_merge_verify INTEGER NOT NULL DEFAULT 0,
+          skip_verifier INTEGER NOT NULL DEFAULT 0,
+          proposal_depth INTEGER NOT NULL DEFAULT 0,
+          lease_held INTEGER NOT NULL DEFAULT 0,
+          unblock_dependents_on_skip INTEGER NOT NULL DEFAULT 0,
+          status TEXT NOT NULL,
+          active_contract_version INTEGER,
+          integrated_contract_version INTEGER,
+          retry_reset_attempt INTEGER,
+          pending_spawn_request_id TEXT,
+          active_run_id TEXT,
+          attempt_base_sha TEXT,
+          worktree_path TEXT,
+          worktree_branch TEXT,
+          candidate_commit_sha TEXT
+        );
+      `);
+      raw
+        .prepare(
+          `INSERT INTO tasks (
+            id, ord, title, description, depends_on_json, owned_paths_json,
+            acceptance_criteria_json, status
+          ) VALUES ('old-t1', 0, 'Old Task', 'Legacy row', '[]', '["src/x.ts"]', '["ok"]', 'pending')`,
+        )
+        .run();
+    } finally {
+      raw.close();
+    }
+
+    const migrated = new TroopStore(legacyRepo, "legacy-tasks");
+    try {
+      const oldTask = migrated.getTask("old-t1")!;
+      assert.equal(oldTask.id, "old-t1");
+      assert.equal("complexity" in oldTask, false);
+      assert.equal("risk" in oldTask, false);
+
+      const patched = migrated.updateTask("old-t1", {
+        complexity: "high",
+        risk: "medium",
+      });
+      assert.equal(patched.complexity, "high");
+      assert.equal(patched.risk, "medium");
+    } finally {
+      migrated.close();
+    }
+  });
 });

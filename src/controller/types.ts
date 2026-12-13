@@ -11,8 +11,10 @@ import type {
   SpawnRequest,
   SteerTaskResult,
   SwarmRun,
+  TaskComplexity,
   TaskInspection,
   TaskNode,
+  TaskRisk,
   ToolBudget,
   TroopCompletionSummary,
   TroopEvent,
@@ -40,8 +42,16 @@ export interface TroopControllerOptions {
   reattachedWorkerPollIntervalMs?: number;
   verifierRetryBackoffMs?: number;
   autoResumeOnRecover?: boolean;
+  sessionContext?: string;
   onStateChange?: (snapshot: TroopStatusSnapshot) => void;
   onAlert?: (message: string, level: "info" | "warning" | "error") => void;
+}
+
+export interface StartScoutOptions extends TroopControllerOptions {
+  config?: Partial<RunConfig>;
+  baseRef?: string;
+  sessionContext?: string;
+  followupContext?: TroopFollowupContext;
 }
 
 export interface ApproveProposalOptions {
@@ -65,6 +75,8 @@ export interface AddTaskInput {
   verifyCommands?: string[];
   skipPerMergeVerify?: boolean;
   skipVerifier?: boolean;
+  complexity?: TaskComplexity;
+  risk?: TaskRisk;
 }
 
 export interface PauseOptions {
@@ -150,6 +162,7 @@ export interface ControllerHost {
   getInitialTaskCount(): number;
   getVerifierRetryBackoffMs(): number;
   shouldAutoResumeOnRecover(): boolean;
+  getSessionContext(): string | undefined;
 
   getPinned(): PinnedRunIntegrity | undefined;
   pinFromStore(run: SwarmRun, tasks: readonly TaskNode[]): void;

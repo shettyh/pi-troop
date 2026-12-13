@@ -4,9 +4,13 @@ import type {
   ProposalPolicy,
   RoleModelOverride,
   RunConfig,
+  TaskComplexity,
+  TaskNode,
+  TaskRisk,
   ToolBudget,
   TroopProfile,
   TroopRole,
+  VerifierPolicy,
   WorkerExecutionMode,
   WorktreeNodeModulesMode,
 } from "./types.ts";
@@ -17,8 +21,49 @@ export const VALID_PROFILES: readonly TroopProfile[] = Object.freeze([
   "thorough",
 ] as const);
 
+export const VALID_VERIFIER_POLICIES = Object.freeze([
+  "off",
+  "adaptive",
+  "always",
+] as const satisfies readonly VerifierPolicy[]);
+
+export const VALID_TASK_COMPLEXITIES = Object.freeze([
+  "low",
+  "medium",
+  "high",
+] as const satisfies readonly TaskComplexity[]);
+
+export const VALID_TASK_RISKS = Object.freeze([
+  "low",
+  "medium",
+  "high",
+] as const satisfies readonly TaskRisk[]);
+
+export function isValidVerifierPolicy(value: unknown): value is VerifierPolicy {
+  return (
+    typeof value === "string" &&
+    (VALID_VERIFIER_POLICIES as readonly string[]).includes(value)
+  );
+}
+
+export function isValidTaskComplexity(value: unknown): value is TaskComplexity {
+  return (
+    typeof value === "string" &&
+    (VALID_TASK_COMPLEXITIES as readonly string[]).includes(value)
+  );
+}
+
+export function isValidTaskRisk(value: unknown): value is TaskRisk {
+  return (
+    typeof value === "string" &&
+    (VALID_TASK_RISKS as readonly string[]).includes(value)
+  );
+}
+
 export interface ProfilePreset {
   readonly defaultThinking: string;
+  readonly verifierPolicy: VerifierPolicy;
+  readonly finalAdversarialReview: boolean;
   readonly requireFreshVerifier: boolean;
   readonly proposalPolicy: ProposalPolicy;
   readonly planByDefault: boolean;
@@ -30,6 +75,8 @@ export const PROFILE_PRESETS: Readonly<Record<TroopProfile, ProfilePreset>> =
   Object.freeze({
     fast: Object.freeze({
       defaultThinking: "low",
+      verifierPolicy: "off" as VerifierPolicy,
+      finalAdversarialReview: false,
       requireFreshVerifier: false,
       proposalPolicy: "auto_admit" as ProposalPolicy,
       planByDefault: false,
@@ -38,6 +85,8 @@ export const PROFILE_PRESETS: Readonly<Record<TroopProfile, ProfilePreset>> =
     }),
     balanced: Object.freeze({
       defaultThinking: "medium",
+      verifierPolicy: "adaptive" as VerifierPolicy,
+      finalAdversarialReview: true,
       requireFreshVerifier: true,
       proposalPolicy: "auto_admit" as ProposalPolicy,
       planByDefault: false,
@@ -46,6 +95,8 @@ export const PROFILE_PRESETS: Readonly<Record<TroopProfile, ProfilePreset>> =
     }),
     thorough: Object.freeze({
       defaultThinking: "high",
+      verifierPolicy: "always" as VerifierPolicy,
+      finalAdversarialReview: true,
       requireFreshVerifier: true,
       proposalPolicy: "human_gate" as ProposalPolicy,
       planByDefault: true,
@@ -124,6 +175,8 @@ export const DEFAULT_RUN_CONFIG: Readonly<RunConfig> = Object.freeze({
   finalVerifyCommands: Object.freeze([]) as unknown as string[],
   worktreeNodeModulesMode: "auto",
   requireFreshVerifier: true,
+  verifierPolicy: "always",
+  finalAdversarialReview: false,
   autoApply: true,
   scopePolicy: "strict",
   protectedPaths: DEFAULT_PROTECTED_PATHS as unknown as string[],
@@ -224,6 +277,84 @@ function cloneRoleModels(
   return result;
 }
 
+function validateAndCloneComplexityModels(
+  raw: unknown,
+): Partial<Record<TaskComplexity, RoleModelOverride>> | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isPlainObject(raw)) {
+    throw new Error(
+      'Invalid "complexityModels": expected an object mapping low|medium|high to { model?, thinking? }',
+    );
+  }
+  const result: Partial<Record<TaskComplexity, RoleModelOverride>> = {};
+  for (const [key, val] of Object.entries(raw)) {
+    if (val === undefined) continue;
+    if (!isValidTaskComplexity(key)) {
+      throw new Error(
+        `Invalid complexity "${key}" in "complexityModels": expected one of ${VALID_TASK_COMPLEXITIES.join(", ")}`,
+      );
+    }
+    if (!isPlainObject(val)) {
+      throw new Error(
+        `Invalid "complexityModels.${key}": expected an object with optional "model" and "thinking"`,
+      );
+    }
+    for (const field of Object.keys(val)) {
+      if (field !== "model" && field !== "thinking") {
+        throw new Error(
+          `Unknown field "${field}" in "complexityModels.${key}" (expected "model" or "thinking")`,
+        );
+      }
+    }
+    const entry: RoleModelOverride = {};
+    if (val.model !== undefined) {
+      if (typeof val.model !== "string" || val.model.trim().length === 0) {
+        throw new Error(
+          `Invalid "complexityModels.${key}.model": expected a non-empty string`,
+        );
+      }
+      entry.model = val.model.trim();
+    }
+    if (val.thinking !== undefined) {
+      if (typeof val.thinking !== "string" || val.thinking.trim().length === 0) {
+        throw new Error(
+          `Invalid "complexityModels.${key}.thinking": expected a non-empty string`,
+        );
+      }
+      entry.thinking = val.thinking.trim();
+    }
+    if (entry.model !== undefined || entry.thinking !== undefined) {
+      result[key] = entry;
+    }
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
+export function resolveWorkerModelForTask(
+  config: Pick<RunConfig, "roleModels" | "complexityModels">,
+  task: Pick<TaskNode, "complexity">,
+): RoleModelOverride | undefined {
+  const base = config.roleModels?.["troop-worker"];
+  const complexityOverride = task.complexity
+    ? config.complexityModels?.[task.complexity]
+    : undefined;
+  if (
+    !complexityOverride ||
+    (complexityOverride.model === undefined &&
+      complexityOverride.thinking === undefined)
+  ) {
+    return base ? { ...base } : undefined;
+  }
+  const merged: RoleModelOverride = {};
+  const model = complexityOverride.model ?? base?.model;
+  const thinking = complexityOverride.thinking ?? base?.thinking;
+  if (model !== undefined) merged.model = model;
+  if (thinking !== undefined) merged.thinking = thinking;
+  return merged.model !== undefined || merged.thinking !== undefined
+    ? merged
+    : undefined;
+}
+
 export function resolveRunConfig(partial?: Partial<RunConfig>): RunConfig {
   let profile: TroopProfile | undefined;
   let profilePreset: ProfilePreset | undefined;
@@ -317,6 +448,55 @@ export function resolveRunConfig(partial?: Partial<RunConfig>): RunConfig {
     );
   }
 
+  if (partial?.verifierPolicy !== undefined && !isValidVerifierPolicy(partial.verifierPolicy)) {
+    throw new Error(
+      `Invalid verifierPolicy "${String(partial.verifierPolicy)}": expected one of ${VALID_VERIFIER_POLICIES.join(", ")}`,
+    );
+  }
+  if (
+    partial?.finalAdversarialReview !== undefined &&
+    typeof partial.finalAdversarialReview !== "boolean"
+  ) {
+    throw new Error(
+      `Invalid finalAdversarialReview "${String(partial.finalAdversarialReview)}": expected a boolean`,
+    );
+  }
+
+  const coercedOffFromLegacyFlag =
+    partial?.requireFreshVerifier === false && partial?.verifierPolicy !== "off";
+
+  let verifierPolicy: VerifierPolicy;
+  if (coercedOffFromLegacyFlag) {
+    verifierPolicy = "off";
+  } else if (partial?.verifierPolicy !== undefined) {
+    verifierPolicy = partial.verifierPolicy;
+  } else if (partial?.requireFreshVerifier === false) {
+    verifierPolicy = "off";
+  } else if (partial?.requireFreshVerifier === true) {
+    verifierPolicy = profilePreset
+      ? profilePreset.verifierPolicy === "off"
+        ? "always"
+        : profilePreset.verifierPolicy
+      : "always";
+  } else if (profilePreset) {
+    verifierPolicy = profilePreset.verifierPolicy;
+  } else {
+    verifierPolicy = DEFAULT_RUN_CONFIG.requireFreshVerifier ? "always" : "off";
+  }
+
+  const requireFreshVerifier = verifierPolicy !== "off";
+
+  let finalAdversarialReview: boolean;
+  if (coercedOffFromLegacyFlag) {
+    finalAdversarialReview = false;
+  } else if (partial?.finalAdversarialReview !== undefined) {
+    finalAdversarialReview = partial.finalAdversarialReview;
+  } else if (verifierPolicy === "off") {
+    finalAdversarialReview = false;
+  } else {
+    finalAdversarialReview = profilePreset?.finalAdversarialReview ?? false;
+  }
+
   const config: RunConfig = {
     ...(profile ? { profile } : {}),
     maxConcurrency,
@@ -343,10 +523,9 @@ export function resolveRunConfig(partial?: Partial<RunConfig>): RunConfig {
     worktreeNodeModulesMode:
       partial?.worktreeNodeModulesMode ??
       DEFAULT_RUN_CONFIG.worktreeNodeModulesMode,
-    requireFreshVerifier:
-      partial?.requireFreshVerifier ??
-      profilePreset?.requireFreshVerifier ??
-      DEFAULT_RUN_CONFIG.requireFreshVerifier,
+    requireFreshVerifier,
+    verifierPolicy,
+    finalAdversarialReview,
     autoApply: partial?.autoApply ?? DEFAULT_RUN_CONFIG.autoApply,
     scopePolicy: "strict",
     protectedPaths: [
@@ -432,6 +611,12 @@ export function resolveRunConfig(partial?: Partial<RunConfig>): RunConfig {
   const roleModels = cloneRoleModels(partial?.roleModels);
   if (roleModels !== undefined) {
     config.roleModels = roleModels;
+  }
+  const complexityModels = validateAndCloneComplexityModels(
+    partial?.complexityModels,
+  );
+  if (complexityModels !== undefined) {
+    config.complexityModels = complexityModels;
   }
 
   return config;

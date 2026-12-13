@@ -1,5 +1,6 @@
 import { RPC_SPAWN_TOOL_CALL_PREFIX } from "../runner/common.ts";
 import { isRunTerminal } from "../store.ts";
+import { formatWorkerSpawnLabel } from "../task-lookup.ts";
 import type { PauseReason } from "../types.ts";
 import { integrationRef } from "../worktree.ts";
 import { loadPersistedDraft } from "./contract-lifecycle.ts";
@@ -163,7 +164,7 @@ export async function reconcileRunOnOpen(host: ControllerHost): Promise<void> {
       host.sessions.reattachWorker(
         meta,
         activeRunId,
-        `troop ${task.id} #${attemptNum}`,
+        formatWorkerSpawnLabel(task.id, attemptNum),
       );
       host.appendAudit({
         type: "recovery_action",
