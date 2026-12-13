@@ -1,15 +1,11 @@
-export type VerifierPolicy = "off" | "adaptive" | "always";
+import type {
+  ReviewLens,
+  TaskComplexity,
+  TaskRisk,
+  VerifierPolicy,
+} from "./types.ts";
 
-export type TaskComplexity = "low" | "medium" | "high";
-
-export type TaskRisk = "low" | "medium" | "high";
-
-export type ReviewLens =
-  | "security"
-  | "contracts"
-  | "test_gaps"
-  | "concurrency"
-  | "correctness";
+export type { ReviewLens, TaskComplexity, TaskRisk, VerifierPolicy };
 
 export interface DiffReviewMetrics {
   changedFiles: string[];
@@ -131,8 +127,6 @@ const CONTRACTS_PATH_RE =
 
 const CONTRACT_SURFACE_EXPORT_RE =
   /^\s*export\s+(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:(?:interface|type|class|function|enum|const|let|var)\b|\{|\*)/;
-
-const CONTRACTS_EXPORT_RE = CONTRACT_SURFACE_EXPORT_RE;
 
 const CONCURRENCY_PATH_RE =
   /(?:^|[/_.-])(?:lock|locks|mutex|queue|cas|worktree|worker|workers|atomic|transaction|transactions|abort|signal|scheduler|scheduling|parallel|concurrency|merge|pipeline)(?:[/_.-]|$)/i;
@@ -733,8 +727,8 @@ function selectReviewLensesWithDetails(
   );
   const hasExportChange =
     changedContentLines.length > 0
-      ? changedContentLines.some((line) => CONTRACTS_EXPORT_RE.test(line))
-      : CONTRACTS_EXPORT_RE.test(input.diffText);
+      ? changedContentLines.some((line) => CONTRACT_SURFACE_EXPORT_RE.test(line))
+      : CONTRACT_SURFACE_EXPORT_RE.test(input.diffText);
   const touchesContractMentionedFile = allChangedFiles.some((file) =>
     isFileReferencedInContracts(file, input.contractsMarkdown),
   );

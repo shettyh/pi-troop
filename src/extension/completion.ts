@@ -3,6 +3,7 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import {
+  countTasksByStatus,
   extractTaskFailureReason,
   formatPauseReasonMessage,
   formatStatusReport,
@@ -13,7 +14,7 @@ import {
   formatUsd,
   shortSha,
 } from "../format-utils.ts";
-import type { PauseReason, RunStatus, TaskStatus } from "../types.ts";
+import type { PauseReason, TaskStatus } from "../types.ts";
 import type { ApplyIntegrationStrategy } from "../worktree.ts";
 import {
   emitTroopMilestone,
@@ -29,30 +30,8 @@ import {
   type UndoIntegrationResultLike,
 } from "./types.ts";
 
-function countTasks(snapshot: TroopStatusSnapshotLike): {
-  total: number;
-  integrated: number;
-  failed: number;
-  blocked: number;
-  skipped: number;
-} {
-  let integrated = 0;
-  let failed = 0;
-  let blocked = 0;
-  let skipped = 0;
-  for (const t of snapshot.tasks) {
-    if (t.status === "integrated") integrated++;
-    else if (t.status === "failed") failed++;
-    else if (t.status === "blocked") blocked++;
-    else if (t.status === "skipped") skipped++;
-  }
-  return {
-    total: snapshot.tasks.length,
-    integrated,
-    failed,
-    blocked,
-    skipped,
-  };
+function countTasks(snapshot: TroopStatusSnapshotLike) {
+  return countTasksByStatus(snapshot.tasks);
 }
 
 export async function applyAutoWithFallback(
@@ -279,7 +258,7 @@ export function buildWakeupContent(
   lines.push("");
   if (snapshot.run.status === "completed") {
     lines.push(
-      "INSTRUCTION: Deliver a concise, human-readable summary directly to the user covering what changed, key files/verification results, and how it landed (mention `/troop undo` if applied, or the review branch and `/troop diff` / `troop_control(action=\"apply\")` if unapplied). The session is immediately ready for direct follow-up edits or another wave via `troop_dispatch`.",
+      "INSTRUCTION: Deliver a concise, human-readable summary directly to the user covering what changed, key files/verification results, and how it landed (mention `/troop undo` if applied, or the review branch and `/troop diff` / `troop_control(action=\"apply\")` if unapplied). Direct tools (edit, bash, git) remain unlocked — the session is immediately ready for direct follow-up edits, Git/shell commands (e.g. inspect status, merge, commit, push), or another wave via `troop_dispatch`.",
     );
   } else if (snapshot.run.status === "paused") {
     const tc = snapshot.triageContext;
@@ -318,7 +297,6 @@ export interface LifecycleCoordinatorHost {
 export class TroopLifecycleCoordinator {
   private readonly host: LifecycleCoordinatorHost;
   private observedRunId: string | null = null;
-  private observedRunStatus: RunStatus | null = null;
   private observedPendingProposals = 0;
   private observedTaskStatuses = new Map<string, TaskStatus>();
   private planEmittedRunIds = new Set<string>();
@@ -341,7 +319,6 @@ export class TroopLifecycleCoordinator {
   reset(): void {
     this.generation++;
     this.observedRunId = null;
-    this.observedRunStatus = null;
     this.observedPendingProposals = 0;
     this.observedTaskStatuses.clear();
     this.planEmittedRunIds.clear();
@@ -398,7 +375,6 @@ export class TroopLifecycleCoordinator {
   clearWarmState(): void {
     this.generation++;
     this.observedRunId = null;
-    this.observedRunStatus = null;
     this.observedPendingProposals = 0;
     this.observedTaskStatuses.clear();
     this.handledPauseKey = null;
@@ -439,7 +415,6 @@ export class TroopLifecycleCoordinator {
   ): void {
     if (!snapshot) {
       this.observedRunId = null;
-      this.observedRunStatus = null;
       this.observedPendingProposals = 0;
       this.observedTaskStatuses.clear();
       this.handledPauseKey = null;
@@ -447,7 +422,6 @@ export class TroopLifecycleCoordinator {
     }
 
     this.observedRunId = snapshot.run.id;
-    this.observedRunStatus = snapshot.run.status;
     this.observedPendingProposals = snapshot.pendingProposalsCount ?? 0;
     this.observedTaskStatuses = new Map(
       snapshot.tasks.map((t) => [t.id, t.status]),
@@ -508,36 +482,38 @@ export class TroopLifecycleCoordinator {
     }
   }
 
+  private emitPlanStartedIfNeeded(snapshot: TroopStatusSnapshotLike): void {
+    if (
+      snapshot.run.status !== "running" ||
+      snapshot.tasks.length === 0 ||
+      this.planEmittedRunIds.has(snapshot.run.id)
+    ) {
+      return;
+    }
+    this.planEmittedRunIds.add(snapshot.run.id);
+    const shownTitles = snapshot.tasks.slice(0, 5).map((t) => t.title);
+    const extra =
+      snapshot.tasks.length > 5
+        ? ` (+${snapshot.tasks.length - 5} more)`
+        : "";
+    const counts = countTasks(snapshot);
+    emitTroopMilestone(this.host.pi, {
+      runId: snapshot.run.id,
+      kind: "plan_started",
+      title: `Plan started (${counts.total} task${counts.total === 1 ? "" : "s"})`,
+      detail: `${shownTitles.join(", ")}${extra}`,
+      integratedCount: counts.integrated,
+      totalTasks: counts.total,
+    });
+  }
+
   /**
-   * Emit the plan_started scrollback milestone once when a run is approved and
-   * enters running (handles both real controllers and mock controllers that do
-   * not emit an onStateChange callback on approveAndFreeze).
+   * Emit the plan_started scrollback milestone once when a run enters running.
    */
   notifyPlanStarted(snapshot: TroopStatusSnapshotLike): void {
     this.warmSnapshot = snapshot;
-    if (
-      snapshot.run.status === "running" &&
-      snapshot.tasks.length > 0 &&
-      !this.planEmittedRunIds.has(snapshot.run.id)
-    ) {
-      this.planEmittedRunIds.add(snapshot.run.id);
-      const shownTitles = snapshot.tasks.slice(0, 5).map((t) => t.title);
-      const extra =
-        snapshot.tasks.length > 5
-          ? ` (+${snapshot.tasks.length - 5} more)`
-          : "";
-      emitTroopMilestone(this.host.pi, {
-        runId: snapshot.run.id,
-        kind: "plan_started",
-        title: `Plan started (${snapshot.tasks.length} task${snapshot.tasks.length === 1 ? "" : "s"})`,
-        detail: `${shownTitles.join(", ")}${extra}`,
-        integratedCount: snapshot.tasks.filter((t) => t.status === "integrated")
-          .length,
-        totalTasks: snapshot.tasks.length,
-      });
-    }
+    this.emitPlanStartedIfNeeded(snapshot);
     this.observedRunId = snapshot.run.id;
-    this.observedRunStatus = snapshot.run.status;
     this.observedPendingProposals = snapshot.pendingProposalsCount ?? 0;
     this.observedTaskStatuses = new Map(
       snapshot.tasks.map((t) => [t.id, t.status]),
@@ -572,7 +548,6 @@ export class TroopLifecycleCoordinator {
     this.host.refreshWidget(ctx, snapshot);
 
     const sameRun = this.observedRunId === snapshot.run.id;
-    const prevRunStatus = sameRun ? this.observedRunStatus : null;
     const prevPending = sameRun ? this.observedPendingProposals : 0;
     const nextPending = snapshot.pendingProposalsCount ?? 0;
     const prevTaskStatuses = sameRun
@@ -582,28 +557,8 @@ export class TroopLifecycleCoordinator {
     const counts = countTasks(snapshot);
 
     // 1. Plan started milestone
-    if (
-      snapshot.run.status === "running" &&
-      snapshot.tasks.length > 0 &&
-      !this.planEmittedRunIds.has(snapshot.run.id) &&
-      (!sameRun ||
-        prevRunStatus === "scouting" ||
-        prevRunStatus === "contract_review")
-    ) {
-      this.planEmittedRunIds.add(snapshot.run.id);
-      const shownTitles = snapshot.tasks.slice(0, 5).map((t) => t.title);
-      const extra =
-        snapshot.tasks.length > 5
-          ? ` (+${snapshot.tasks.length - 5} more)`
-          : "";
-      emitTroopMilestone(this.host.pi, {
-        runId: snapshot.run.id,
-        kind: "plan_started",
-        title: `Plan started (${snapshot.tasks.length} task${snapshot.tasks.length === 1 ? "" : "s"})`,
-        detail: `${shownTitles.join(", ")}${extra}`,
-        integratedCount: counts.integrated,
-        totalTasks: counts.total,
-      });
+    if (!sameRun) {
+      this.emitPlanStartedIfNeeded(snapshot);
     }
 
     // 2. Per-task transitions -> durable scrollback milestones (NO toast spam!)
@@ -716,7 +671,6 @@ export class TroopLifecycleCoordinator {
 
     // Update observed state synchronously before kicking off async terminal handling
     this.observedRunId = snapshot.run.id;
-    this.observedRunStatus = snapshot.run.status;
     this.observedPendingProposals = nextPending;
     this.observedTaskStatuses = new Map(
       snapshot.tasks.map((t) => [t.id, t.status]),

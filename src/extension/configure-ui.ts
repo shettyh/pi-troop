@@ -207,32 +207,6 @@ export async function resolveRunEffectiveOverridesWithTrust(
   };
 }
 
-/**
- * Loads global + project config, enforces the untrusted project shell command
- * gate, merges CLI overrides, and expands intent-profile defaults (explicit
- * JSON / CLI keys always win over profile defaults).
- *
- * Headless sessions (`!ctx.hasUI`) fail loudly when `.pi/troop.json` contains
- * untrusted shell commands unless `PI_TROOP_TRUST_PROJECT_COMMANDS=1` (or
- * `opts.trustProjectCommands`) is set.
- */
-export async function resolveRunEffectiveOverrides(
-  ctx: ExtensionContext,
-  repoRoot: string,
-  cliOverrides: Partial<RunConfig>,
-  userConfigOpts?: UserConfigOptions,
-  opts?: ResolveRunEffectiveOverridesOptions,
-): Promise<Partial<RunConfig>> {
-  const { overrides } = await resolveRunEffectiveOverridesWithTrust(
-    ctx,
-    repoRoot,
-    cliOverrides,
-    userConfigOpts,
-    opts,
-  );
-  return overrides;
-}
-
 export function describeProfile(profile: TroopProfile): string {
   const p = PROFILE_PRESETS[profile];
   const verifierSummary = p.finalAdversarialReview

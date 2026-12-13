@@ -9,8 +9,6 @@ import {
   isTerminalRunnerState,
   normalizeToolBudget,
   resolveEffectiveSubagentTimeoutMs,
-  type PiEventBus,
-  type PiLike,
 } from "./common.ts";
 
 export const SUBAGENT_RPC_PROTOCOL_VERSION = 1;
@@ -30,9 +28,6 @@ export const DEFAULT_PROCESS_TERMINAL_GRACE_MS = 4_000;
 
 const MAX_RPC_LABEL_LEN = 80;
 const MODEL_THINKING_SUFFIX_RE = /:(off|minimal|low|medium|high|xhigh|max)$/;
-
-export type RpcEventBusLike = PiEventBus;
-export type RpcPiLike = PiLike;
 
 export type SubagentRpcMethod =
   | "ping"

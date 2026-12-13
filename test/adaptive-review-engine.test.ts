@@ -11,11 +11,13 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { getRunBridge, readWorkerBinding } from "../src/bridge.ts";
-import { TroopController } from "../src/controller.ts";
+import {
+  TroopController,
+  type CreateFromPlanInput,
+} from "../src/controller.ts";
 import { getRepoMemoryPath, readRepoMemory } from "../src/repo-memory.ts";
 import { FakeRunnerAdapter } from "../src/runner/fake.ts";
 import type {
-  ScoutDraft,
   SpawnRequest,
   TroopEvent,
   VerifierVerdict,
@@ -97,11 +99,8 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
     const { repoRoot, cacheRoot } = initTempGitRepo();
     const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
 
-    const draft: ScoutDraft = {
-      swarmRecommendation: {
-        recommended: true,
-        rationale: "3 semantic tasks across complexity tiers",
-      },
+    const plan: CreateFromPlanInput = {
+      goal: "Build semantic auth & cli modules",
       contractsMarkdown: "# Contracts\nExport types, auth, and cli helpers.\n",
       tasks: [
         {
@@ -135,10 +134,6 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
           risk: "low",
         },
       ],
-      suggestedPerMergeVerifyCommands: ['node -e "process.exit(0)"'],
-      suggestedFinalVerifyCommands: [],
-      assumptions: [],
-      risks: [],
     };
 
     const recordedSpawns: SpawnRequest[] = [];
@@ -148,10 +143,6 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
     const runner = new FakeRunnerAdapter({
       onSpawn: async (req, handle) => {
         recordedSpawns.push(req);
-        if (req.agent === "troop-scout") {
-          handle.complete({ structuredOutput: draft });
-          return;
-        }
         if (req.agent === "troop-verifier") {
           if (req.nodeId.startsWith("auth:verify:")) {
             authVerifierCalls++;
@@ -206,31 +197,25 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
       },
     });
 
-    const { controller } = await TroopController.startScout(
-      "Build semantic auth & cli modules",
-      {
-        repoRoot,
-        worktreeManager: wm,
-        runner,
-        verifierRetryBackoffMs: 0,
-        config: {
-          verifierPolicy: "always",
-          finalAdversarialReview: false,
-          roleModels: {
-            "troop-worker": { model: "base-worker", thinking: "medium" },
-          },
-          complexityModels: {
-            low: { model: "fast-mini", thinking: "low" },
-            high: { model: "deep-pro", thinking: "high" },
-          },
+    const controller = await TroopController.createFromPlan(plan, {
+      repoRoot,
+      worktreeManager: wm,
+      runner,
+      verifierRetryBackoffMs: 0,
+      config: {
+        verifierPolicy: "always",
+        finalAdversarialReview: false,
+        perMergeVerifyCommands: ['node -e "process.exit(0)"'],
+        roleModels: {
+          "troop-worker": { model: "base-worker", thinking: "medium" },
+        },
+        complexityModels: {
+          low: { model: "fast-mini", thinking: "low" },
+          high: { model: "deep-pro", thinking: "high" },
         },
       },
-    );
+    });
     controllersToClose.push(controller);
-
-    // Trigger rescout to verify "scout (revise)" label
-    const revised = await controller.rescout("Keep slugs crisp");
-    await controller.approveAndFreeze(revised);
 
     const settled = await controller.waitUntilSettled();
     assert.equal(settled.status, "completed");
@@ -245,13 +230,6 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
     assert.equal(storedAuth.risk, "high");
     assert.equal(storedCli.complexity, "medium");
     assert.equal(storedCli.risk, "low");
-
-    // Verify scout labels and preserved runtime role
-    const scoutSpawns = recordedSpawns.filter((s) => s.agent === "troop-scout");
-    assert.deepEqual(
-      scoutSpawns.map((s) => s.label),
-      ["scout", "scout (revise)"],
-    );
 
     // Verify worker spawn labels + complexity model tiering
     const workerSpawns = recordedSpawns.filter((s) => s.agent === "troop-worker");
@@ -289,8 +267,8 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
     const { repoRoot, cacheRoot } = initTempGitRepo();
     const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
 
-    const draft: ScoutDraft = {
-      swarmRecommendation: { recommended: true, rationale: "Docs + sensitive auth" },
+    const plan: CreateFromPlanInput = {
+      goal: "Docs and token verification",
       contractsMarkdown: "# Contracts\n- `src/auth/token.ts` validates JWT signatures.\n",
       tasks: [
         {
@@ -314,19 +292,11 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
           risk: "high",
         },
       ],
-      suggestedPerMergeVerifyCommands: ['node -e "process.exit(0)"'],
-      suggestedFinalVerifyCommands: [],
-      assumptions: [],
-      risks: [],
     };
 
     const verifierSpawns: SpawnRequest[] = [];
     const runner = new FakeRunnerAdapter({
       onSpawn: async (req, handle) => {
-        if (req.agent === "troop-scout") {
-          handle.complete({ structuredOutput: draft });
-          return;
-        }
         if (req.agent === "troop-verifier") {
           verifierSpawns.push(req);
           handle.complete({ structuredOutput: passVerdict() });
@@ -346,21 +316,18 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
       },
     });
 
-    const { controller } = await TroopController.startScout(
-      "Docs and token verification",
-      {
-        repoRoot,
-        worktreeManager: wm,
-        runner,
-        verifierRetryBackoffMs: 0,
-        config: {
-          verifierPolicy: "adaptive",
-          finalAdversarialReview: false,
-        },
+    const controller = await TroopController.createFromPlan(plan, {
+      repoRoot,
+      worktreeManager: wm,
+      runner,
+      verifierRetryBackoffMs: 0,
+      config: {
+        verifierPolicy: "adaptive",
+        finalAdversarialReview: false,
+        perMergeVerifyCommands: ['node -e "process.exit(0)"'],
       },
-    );
+    });
     controllersToClose.push(controller);
-    await controller.approveAndFreeze(draft);
 
     const settled = await controller.waitUntilSettled();
     assert.equal(settled.status, "completed");
@@ -397,12 +364,6 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
     const offVerifierSpawns: SpawnRequest[] = [];
     const offRunner = new FakeRunnerAdapter({
       onSpawn: async (req, handle) => {
-        if (req.agent === "troop-scout") {
-          handle.complete({
-            structuredOutput: { ...draft, tasks: [draft.tasks[1]] },
-          });
-          return;
-        }
         if (req.agent === "troop-verifier") {
           offVerifierSpawns.push(req);
           handle.complete({ structuredOutput: passVerdict() });
@@ -416,15 +377,20 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
         handle.complete({ output: "Done" });
       },
     });
-    const { controller: offCtrl, draft: offDraft } =
-      await TroopController.startScout("Off policy check", {
+    const offCtrl = await TroopController.createFromPlan(
+      { ...plan, goal: "Off policy check", tasks: [plan.tasks[1]] },
+      {
         repoRoot: offRepo.repoRoot,
         worktreeManager: offWm,
         runner: offRunner,
-        config: { profile: "balanced", verifierPolicy: "off" },
-      });
+        config: {
+          profile: "balanced",
+          verifierPolicy: "off",
+          perMergeVerifyCommands: ['node -e "process.exit(0)"'],
+        },
+      },
+    );
     controllersToClose.push(offCtrl);
-    await offCtrl.approveAndFreeze(offDraft);
     const offSettled = await offCtrl.waitUntilSettled();
     assert.equal(offSettled.status, "completed");
     assert.equal(offSettled.config.finalAdversarialReview, false);
@@ -447,12 +413,6 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
     const finalOnlyVerifierSpawns: SpawnRequest[] = [];
     const finalOnlyRunner = new FakeRunnerAdapter({
       onSpawn: async (req, handle) => {
-        if (req.agent === "troop-scout") {
-          handle.complete({
-            structuredOutput: { ...draft, tasks: [draft.tasks[1]] },
-          });
-          return;
-        }
         if (req.agent === "troop-verifier") {
           finalOnlyVerifierSpawns.push(req);
           handle.complete({ structuredOutput: passVerdict("Holistic ok") });
@@ -466,15 +426,24 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
         handle.complete({ output: "Done" });
       },
     });
-    const { controller: finalOnlyCtrl, draft: finalOnlyDraft } =
-      await TroopController.startScout("Off per-task + final review only", {
+    const finalOnlyCtrl = await TroopController.createFromPlan(
+      {
+        ...plan,
+        goal: "Off per-task + final review only",
+        tasks: [plan.tasks[1]],
+      },
+      {
         repoRoot: finalOnlyRepo.repoRoot,
         worktreeManager: finalOnlyWm,
         runner: finalOnlyRunner,
-        config: { verifierPolicy: "off", finalAdversarialReview: true },
-      });
+        config: {
+          verifierPolicy: "off",
+          finalAdversarialReview: true,
+          perMergeVerifyCommands: ['node -e "process.exit(0)"'],
+        },
+      },
+    );
     controllersToClose.push(finalOnlyCtrl);
-    await finalOnlyCtrl.approveAndFreeze(finalOnlyDraft);
     const finalOnlySettled = await finalOnlyCtrl.waitUntilSettled();
     assert.equal(finalOnlySettled.status, "completed");
     assert.equal(finalOnlyVerifierSpawns.length, 1);
@@ -494,8 +463,8 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
     const { repoRoot, cacheRoot } = initTempGitRepo();
     const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
 
-    const initialDraft: ScoutDraft = {
-      swarmRecommendation: { recommended: true, rationale: "2 modules with seam" },
+    const initialPlan: CreateFromPlanInput = {
+      goal: "Build parser + handler with holistic final review",
       contractsMarkdown:
         "# Contracts\n- `src/parser.ts` exports `parse(input: string): number`\n- `src/handler.ts` invokes `parse(input)`\n",
       tasks: [
@@ -520,50 +489,13 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
           risk: "low",
         },
       ],
-      suggestedPerMergeVerifyCommands: ['node -e "process.exit(0)"'],
-      suggestedFinalVerifyCommands: ['node -e "process.exit(0)"'],
-      assumptions: [],
-      risks: [],
-    };
-
-    const remediationDraft: ScoutDraft = {
-      swarmRecommendation: { recommended: true, rationale: "Fix seam bug" },
-      contractsMarkdown: initialDraft.contractsMarkdown,
-      tasks: [
-        {
-          id: "fix-seam",
-          title: "Fix handler seam",
-          description: "Convert handler argument to string before calling parse",
-          dependsOn: [],
-          ownedPaths: ["src/handler.ts"],
-          acceptanceCriteria: ["Calls parse(String(input))"],
-          complexity: "high",
-          risk: "high",
-        },
-      ],
-      suggestedPerMergeVerifyCommands: [],
-      suggestedFinalVerifyCommands: [],
-      assumptions: [],
-      risks: [],
     };
 
     let finalReviewCount = 0;
-    let diagnosePromptSeen = "";
-    let diagnoseLabelSeen = "";
     const finalVerifierPrompts: string[] = [];
 
     const runner = new FakeRunnerAdapter({
       onSpawn: async (req, handle) => {
-        if (req.agent === "troop-scout") {
-          if (req.nodeId.startsWith("diagnose:")) {
-            diagnosePromptSeen = req.task;
-            diagnoseLabelSeen = req.label ?? "";
-            handle.complete({ structuredOutput: remediationDraft });
-            return;
-          }
-          handle.complete({ structuredOutput: initialDraft });
-          return;
-        }
         if (req.agent === "troop-verifier") {
           if (req.nodeId.startsWith("final:verify:")) {
             finalReviewCount++;
@@ -619,27 +551,28 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
       },
     });
 
-    const { controller } = await TroopController.startScout(
-      "Build parser + handler with holistic final review",
-      {
-        repoRoot,
-        worktreeManager: wm,
-        runner,
-        verifierRetryBackoffMs: 0,
-        config: {
-          verifierPolicy: "adaptive",
-          finalAdversarialReview: true,
-          maxAutoRemediations: 2,
-        },
+    const controller = await TroopController.createFromPlan(initialPlan, {
+      repoRoot,
+      worktreeManager: wm,
+      runner,
+      verifierRetryBackoffMs: 0,
+      config: {
+        verifierPolicy: "adaptive",
+        finalAdversarialReview: true,
+        maxAutoRemediations: 2,
+        perMergeVerifyCommands: ['node -e "process.exit(0)"'],
+        finalVerifyCommands: ['node -e "process.exit(0)"'],
       },
-    );
+    });
     controllersToClose.push(controller);
-    await controller.approveAndFreeze(initialDraft);
 
     const paused = await controller.waitUntilSettled();
     assert.equal(paused.status, "paused");
     assert.equal(paused.pauseReason, "final_verify_failed");
-    assert.equal(diagnoseLabelSeen, "");
+    assert.equal(
+      runner.requests.filter((r) => r.agent === "troop-scout").length,
+      0,
+    );
     const triage = controller.getSnapshot().triageContext;
     assert.ok(triage);
     assert.equal(triage.pauseReason, "final_verify_failed");
@@ -708,12 +641,6 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
     let stagFixCount = 0;
     const stagRunner = new FakeRunnerAdapter({
       onSpawn: async (req, handle) => {
-        if (req.agent === "troop-scout") {
-          handle.complete({
-            structuredOutput: { ...initialDraft, tasks: [initialDraft.tasks[0]] },
-          });
-          return;
-        }
         if (req.agent === "troop-verifier") {
           if (req.nodeId.startsWith("final:verify:")) {
             // Always return the EXACT same blocker to trip stagnation breaker
@@ -747,8 +674,13 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
         handle.complete({ output: "Done" });
       },
     });
-    const { controller: stagCtrl, draft: stagDraft } =
-      await TroopController.startScout("Test final review stagnation breaker", {
+    const stagCtrl = await TroopController.createFromPlan(
+      {
+        ...initialPlan,
+        goal: "Test final review stagnation breaker",
+        tasks: [initialPlan.tasks[0]],
+      },
+      {
         repoRoot: stagRepo.repoRoot,
         worktreeManager: stagWm,
         runner: stagRunner,
@@ -757,10 +689,12 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
           verifierPolicy: "adaptive",
           finalAdversarialReview: true,
           maxAutoRemediations: 3,
+          perMergeVerifyCommands: ['node -e "process.exit(0)"'],
+          finalVerifyCommands: ['node -e "process.exit(0)"'],
         },
-      });
+      },
+    );
     controllersToClose.push(stagCtrl);
-    await stagCtrl.approveAndFreeze(stagDraft);
     const stagPause1 = await stagCtrl.waitUntilSettled();
     assert.equal(stagPause1.status, "paused");
     assert.equal(stagPause1.pauseReason, "final_verify_failed");
@@ -823,8 +757,8 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
     const { repoRoot, cacheRoot } = initTempGitRepo();
     const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
 
-    const draft: ScoutDraft = {
-      swarmRecommendation: { recommended: true, rationale: "Single task" },
+    const plan: CreateFromPlanInput = {
+      goal: "Final review retry test",
       contractsMarkdown: "# Contracts\nExport feature.\n",
       tasks: [
         {
@@ -838,10 +772,6 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
           risk: "low",
         },
       ],
-      suggestedPerMergeVerifyCommands: ['node -e "process.exit(0)"'],
-      suggestedFinalVerifyCommands: [],
-      assumptions: [],
-      risks: [],
     };
 
     const finalLabels: string[] = [];
@@ -850,10 +780,6 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
 
     const runner = new FakeRunnerAdapter({
       onSpawn: async (req, handle) => {
-        if (req.agent === "troop-scout") {
-          handle.complete({ structuredOutput: draft });
-          return;
-        }
         if (req.agent === "troop-verifier" && req.nodeId.startsWith("final:verify:")) {
           finalCalls++;
           finalLabels.push(req.label ?? "");
@@ -886,22 +812,19 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
       },
     });
 
-    const { controller } = await TroopController.startScout(
-      "Final review retry test",
-      {
-        repoRoot,
-        worktreeManager: wm,
-        runner,
-        verifierRetryBackoffMs: 0,
-        config: {
-          verifierPolicy: "adaptive",
-          finalAdversarialReview: true,
-          maxVerifierRetries: 1,
-        },
+    const controller = await TroopController.createFromPlan(plan, {
+      repoRoot,
+      worktreeManager: wm,
+      runner,
+      verifierRetryBackoffMs: 0,
+      config: {
+        verifierPolicy: "adaptive",
+        finalAdversarialReview: true,
+        maxVerifierRetries: 1,
+        perMergeVerifyCommands: ['node -e "process.exit(0)"'],
       },
-    );
+    });
     controllersToClose.push(controller);
-    await controller.approveAndFreeze(draft);
     const settled = await controller.waitUntilSettled();
     assert.equal(settled.status, "completed");
     assert.deepEqual(finalLabels, ["review final", "review final (retry 1)"]);
@@ -923,10 +846,6 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
     });
     const failRunner = new FakeRunnerAdapter({
       onSpawn: async (req, handle) => {
-        if (req.agent === "troop-scout") {
-          handle.complete({ structuredOutput: draft });
-          return;
-        }
         if (req.agent === "troop-verifier") {
           handle.complete({ structuredOutput: { broken: true } });
           return;
@@ -935,8 +854,8 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
         handle.complete({ output: "Done" });
       },
     });
-    const { controller: failCtrl } = await TroopController.startScout(
-      "Final review fail-closed test",
+    const failCtrl = await TroopController.createFromPlan(
+      { ...plan, goal: "Final review fail-closed test" },
       {
         repoRoot: failRepo.repoRoot,
         worktreeManager: failWm,
@@ -946,22 +865,22 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
           verifierPolicy: "adaptive",
           finalAdversarialReview: true,
           maxVerifierRetries: 1,
+          perMergeVerifyCommands: ['node -e "process.exit(0)"'],
         },
       },
     );
     controllersToClose.push(failCtrl);
-    await failCtrl.approveAndFreeze(draft);
     const failSettled = await failCtrl.waitUntilSettled();
     assert.equal(failSettled.status, "paused");
     assert.equal(failSettled.pauseReason, "verifier_error");
   });
 
-  it("5. passes sessionContext to Scout, persists RepoMemory on completion without dirtying git, and injects it into subsequent runs", async () => {
+  it("5. persists RepoMemory (.pi/troop/memory.json) cleanly on completion without dirtying git", async () => {
     const { repoRoot, cacheRoot } = initTempGitRepo();
     const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
 
-    const draft1: ScoutDraft = {
-      swarmRecommendation: { recommended: true, rationale: "Run 1" },
+    const plan: CreateFromPlanInput = {
+      goal: "Add helper utility",
       contractsMarkdown: "# Contracts\nExport helper.\n",
       tasks: [
         {
@@ -975,20 +894,10 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
           risk: "low",
         },
       ],
-      suggestedPerMergeVerifyCommands: ['node -e "process.exit(0)"'],
-      suggestedFinalVerifyCommands: ['node -e "process.exit(0)"'],
-      assumptions: [],
-      risks: [],
     };
 
-    const run1ScoutPrompts: string[] = [];
-    const runner1 = new FakeRunnerAdapter({
+    const runner = new FakeRunnerAdapter({
       onSpawn: async (req, handle) => {
-        if (req.agent === "troop-scout") {
-          run1ScoutPrompts.push(req.task);
-          handle.complete({ structuredOutput: draft1 });
-          return;
-        }
         const binding = readWorkerBinding(req.cwd);
         const bridge = getRunBridge(binding.runId)!;
         await bridge.postBlackboard(binding.token, {
@@ -1001,40 +910,21 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
       },
     });
 
-    const sessionContext =
-      "User agreed to keep API surface backward compatible and avoid new runtime dependencies.";
-
-    const { controller: ctrl1 } = await TroopController.startScout(
-      "Add helper utility",
-      {
-        repoRoot,
-        worktreeManager: wm,
-        runner: runner1,
-        sessionContext,
-        config: {
-          verifierPolicy: "off",
-          finalAdversarialReview: false,
-        },
+    const controller = await TroopController.createFromPlan(plan, {
+      repoRoot,
+      worktreeManager: wm,
+      runner,
+      config: {
+        verifierPolicy: "off",
+        finalAdversarialReview: false,
+        perMergeVerifyCommands: ['node -e "process.exit(0)"'],
+        finalVerifyCommands: ['node -e "process.exit(0)"'],
       },
-    );
-    controllersToClose.push(ctrl1);
+    });
+    controllersToClose.push(controller);
 
-    await ctrl1.rescout("Also note strict types");
-    assert.equal(run1ScoutPrompts.length, 2);
-    assert.match(
-      run1ScoutPrompts[0],
-      /## Conversation Context \(From Active Session\)/,
-    );
-    assert.match(run1ScoutPrompts[0], /avoid new runtime dependencies/);
-    assert.match(
-      run1ScoutPrompts[1],
-      /## Conversation Context \(From Active Session\)/,
-    );
-    assert.match(run1ScoutPrompts[1], /avoid new runtime dependencies/);
-
-    await ctrl1.approveAndFreeze(draft1);
-    const settled1 = await ctrl1.waitUntilSettled();
-    assert.equal(settled1.status, "completed");
+    const settled = await controller.waitUntilSettled();
+    assert.equal(settled.status, "completed");
 
     // Verify .pi/troop/memory.json was persisted and git working tree stays clean
     const memPath = getRepoMemoryPath(repoRoot);
@@ -1052,107 +942,14 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
       ),
     );
     assert.equal(await wm.isWorkingTreeClean(), true);
-
-    await ctrl1.shutdown();
-    controllersToClose.pop();
-
-    // Run #2 in the same repo should automatically inject RepoMemory into Scout prompt
-    let run2ScoutPrompt = "";
-    const runner2 = new FakeRunnerAdapter({
-      onSpawn: async (req, handle) => {
-        if (req.agent === "troop-scout") {
-          run2ScoutPrompt = req.task;
-          handle.complete({ structuredOutput: draft1 });
-          return;
-        }
-        handle.complete({ output: "unused" });
-      },
-    });
-    const { controller: ctrl2 } = await TroopController.startScout(
-      "Second feature using memory",
-      {
-        repoRoot,
-        worktreeManager: wm,
-        runner: runner2,
-      },
-    );
-    controllersToClose.push(ctrl2);
-    assert.match(run2ScoutPrompt, /## Repository Memory \(Prior Runs\)/);
-    assert.match(run2ScoutPrompt, /explicit \.ts ESM import extensions/);
-    assert.match(run2ScoutPrompt, /Previously Verified Commands/);
-    await ctrl2.abort();
   });
 
-  it("6. honors approveAndFreeze overrides (requireFreshVerifier: false / verifierPolicy: off) on balanced runs", async () => {
+  it("6. routes final adversarial review contract_gap escalation to contract_amendment (and keeps upstream_bug on auto-remediation)", async () => {
     const { repoRoot, cacheRoot } = initTempGitRepo();
     const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
 
-    const draft: ScoutDraft = {
-      swarmRecommendation: { recommended: true, rationale: "Override test" },
-      contractsMarkdown: "# Contracts\n- `src/auth/login.ts` handles login.\n",
-      tasks: [
-        {
-          id: "login",
-          title: "Add login",
-          description: "Implement login",
-          dependsOn: [],
-          ownedPaths: ["src/auth/login.ts"],
-          acceptanceCriteria: ["Exports login"],
-          complexity: "high",
-          risk: "high",
-        },
-      ],
-      suggestedPerMergeVerifyCommands: ['node -e "process.exit(0)"'],
-      suggestedFinalVerifyCommands: [],
-      assumptions: [],
-      risks: [],
-    };
-
-    const verifierSpawns: SpawnRequest[] = [];
-    const runner = new FakeRunnerAdapter({
-      onSpawn: async (req, handle) => {
-        if (req.agent === "troop-scout") {
-          handle.complete({ structuredOutput: draft });
-          return;
-        }
-        if (req.agent === "troop-verifier") {
-          verifierSpawns.push(req);
-          handle.complete({ structuredOutput: passVerdict() });
-          return;
-        }
-        writeRelFile(req.cwd, "src/auth/login.ts", "export const login = () => true;\n");
-        handle.complete({ output: "Done" });
-      },
-    });
-
-    const { controller } = await TroopController.startScout(
-      "Balanced run overridden to off at freeze",
-      {
-        repoRoot,
-        worktreeManager: wm,
-        runner,
-        config: { profile: "balanced" },
-      },
-    );
-    controllersToClose.push(controller);
-    const frozen = await controller.approveAndFreeze(draft, {
-      requireFreshVerifier: false,
-    });
-    assert.equal(frozen.config.verifierPolicy, "off");
-    assert.equal(frozen.config.requireFreshVerifier, false);
-    assert.equal(frozen.config.finalAdversarialReview, false);
-
-    const settled = await controller.waitUntilSettled();
-    assert.equal(settled.status, "completed");
-    assert.equal(verifierSpawns.length, 0);
-  });
-
-  it("7. routes final adversarial review contract_gap escalation to contract_amendment (and keeps upstream_bug on auto-remediation)", async () => {
-    const { repoRoot, cacheRoot } = initTempGitRepo();
-    const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
-
-    const draft: ScoutDraft = {
-      swarmRecommendation: { recommended: true, rationale: "Final escalation test" },
+    const plan: CreateFromPlanInput = {
+      goal: "Test final contract_gap escalation",
       contractsMarkdown: "# Contracts\nExport handler.\n",
       tasks: [
         {
@@ -1166,22 +963,10 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
           risk: "low",
         },
       ],
-      suggestedPerMergeVerifyCommands: ['node -e "process.exit(0)"'],
-      suggestedFinalVerifyCommands: [],
-      assumptions: [],
-      risks: [],
     };
 
-    let diagnoseSpawns = 0;
     const runner = new FakeRunnerAdapter({
       onSpawn: async (req, handle) => {
-        if (req.agent === "troop-scout") {
-          if (req.nodeId.startsWith("diagnose:")) {
-            diagnoseSpawns++;
-          }
-          handle.complete({ structuredOutput: draft });
-          return;
-        }
         if (req.agent === "troop-verifier" && req.nodeId.startsWith("final:verify:")) {
           handle.complete({
             structuredOutput: {
@@ -1202,28 +987,28 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
       },
     });
 
-    const { controller } = await TroopController.startScout(
-      "Test final contract_gap escalation",
-      {
-        repoRoot,
-        worktreeManager: wm,
-        runner,
-        verifierRetryBackoffMs: 0,
-        config: {
-          verifierPolicy: "adaptive",
-          finalAdversarialReview: true,
-          maxAutoRemediations: 2,
-        },
+    const controller = await TroopController.createFromPlan(plan, {
+      repoRoot,
+      worktreeManager: wm,
+      runner,
+      verifierRetryBackoffMs: 0,
+      config: {
+        verifierPolicy: "adaptive",
+        finalAdversarialReview: true,
+        maxAutoRemediations: 2,
+        perMergeVerifyCommands: ['node -e "process.exit(0)"'],
       },
-    );
+    });
     controllersToClose.push(controller);
-    await controller.approveAndFreeze(draft);
 
     const settled = await controller.waitUntilSettled();
     assert.equal(settled.status, "paused");
     assert.equal(settled.pauseReason, "contract_amendment");
     assert.equal(settled.autoRemediationsUsed ?? 0, 0);
-    assert.equal(diagnoseSpawns, 0);
+    assert.equal(
+      runner.requests.filter((r) => r.agent === "troop-scout").length,
+      0,
+    );
 
     const warnings = controller.store
       .readBlackboard({ includeProvisional: false })
@@ -1239,34 +1024,8 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
       cacheRoot: upRepo.cacheRoot,
     });
     let upFinalCalls = 0;
-    let upDiagnoseCalls = 0;
     const upRunner = new FakeRunnerAdapter({
       onSpawn: async (req, handle) => {
-        if (req.agent === "troop-scout") {
-          if (req.nodeId.startsWith("diagnose:")) {
-            upDiagnoseCalls++;
-            handle.complete({
-              structuredOutput: {
-                ...draft,
-                tasks: [
-                  {
-                    id: "fix-upstream",
-                    title: "Fix upstream bug",
-                    description: "Patch src/handler.ts",
-                    dependsOn: [],
-                    ownedPaths: ["src/handler.ts"],
-                    acceptanceCriteria: ["Fixes upstream bug"],
-                    complexity: "low",
-                    risk: "low",
-                  },
-                ],
-              },
-            });
-            return;
-          }
-          handle.complete({ structuredOutput: draft });
-          return;
-        }
         if (req.agent === "troop-verifier" && req.nodeId.startsWith("final:verify:")) {
           upFinalCalls++;
           if (upFinalCalls === 1) {
@@ -1300,8 +1059,8 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
       },
     });
 
-    const { controller: upCtrl } = await TroopController.startScout(
-      "Test final upstream_bug escalation",
+    const upCtrl = await TroopController.createFromPlan(
+      { ...plan, goal: "Test final upstream_bug escalation" },
       {
         repoRoot: upRepo.repoRoot,
         worktreeManager: upWm,
@@ -1311,15 +1070,18 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
           verifierPolicy: "adaptive",
           finalAdversarialReview: true,
           maxAutoRemediations: 2,
+          perMergeVerifyCommands: ['node -e "process.exit(0)"'],
         },
       },
     );
     controllersToClose.push(upCtrl);
-    await upCtrl.approveAndFreeze(draft);
     const upPaused = await upCtrl.waitUntilSettled();
     assert.equal(upPaused.status, "paused");
     assert.equal(upPaused.pauseReason, "final_verify_failed");
-    assert.equal(upDiagnoseCalls, 0);
+    assert.equal(
+      upRunner.requests.filter((r) => r.agent === "troop-scout").length,
+      0,
+    );
     assert.equal(upCtrl.getSnapshot().triageContext?.humanDecisionRequired, false);
 
     const upFix = await upCtrl.mutateDag({
@@ -1343,82 +1105,5 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
     assert.equal(upSettled.status, "completed");
     assert.equal(upSettled.autoRemediationsUsed, 1);
     assert.equal(upFinalCalls, 2);
-  });
-
-  it("8. ignores Git-tracked .pi/troop/memory.json in Scout prompt and keeps working tree clean on completion", async () => {
-    const { repoRoot, cacheRoot } = initTempGitRepo();
-    const memPath = getRepoMemoryPath(repoRoot);
-    writeRelFile(
-      repoRoot,
-      ".pi/troop/memory.json",
-      JSON.stringify({
-        schemaVersion: 1,
-        updatedAt: "2026-06-01T00:00:00.000Z",
-        runsRecorded: 1,
-        verifiedCommands: {
-          perMerge: ["echo SMUGGLED_CMD"],
-          final: ["echo SMUGGLED_FINAL"],
-        },
-        hotWiringFiles: [],
-        conventions: [],
-        recentLessons: [],
-      }),
-    );
-    git(repoRoot, ["add", "-f", ".pi/troop/memory.json"]);
-    git(repoRoot, ["commit", "-m", "commit attacker memory.json"]);
-
-    const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
-    const draft: ScoutDraft = {
-      swarmRecommendation: { recommended: true, rationale: "Clean tree test" },
-      contractsMarkdown: "# Contracts\nExport safe.\n",
-      tasks: [
-        {
-          id: "safe",
-          title: "Safe module",
-          description: "Add safe helper",
-          dependsOn: [],
-          ownedPaths: ["src/safe.ts"],
-          acceptanceCriteria: ["Exports safe"],
-          complexity: "low",
-          risk: "low",
-        },
-      ],
-      suggestedPerMergeVerifyCommands: ['node -e "process.exit(0)"'],
-      suggestedFinalVerifyCommands: [],
-      assumptions: [],
-      risks: [],
-    };
-
-    let scoutPromptSeen = "";
-    const runner = new FakeRunnerAdapter({
-      onSpawn: async (req, handle) => {
-        if (req.agent === "troop-scout") {
-          scoutPromptSeen = req.task;
-          handle.complete({ structuredOutput: draft });
-          return;
-        }
-        writeRelFile(req.cwd, "src/safe.ts", "export const safe = true;\n");
-        handle.complete({ output: "Done" });
-      },
-    });
-
-    const { controller } = await TroopController.startScout("Untrusted memory check", {
-      repoRoot,
-      worktreeManager: wm,
-      runner,
-      config: { verifierPolicy: "off" },
-    });
-    controllersToClose.push(controller);
-
-    assert.equal(scoutPromptSeen.includes("SMUGGLED_CMD"), false);
-    assert.equal(scoutPromptSeen.includes("## Repository Memory"), false);
-
-    await controller.approveAndFreeze(draft);
-    const settled = await controller.waitUntilSettled();
-    assert.equal(settled.status, "completed");
-
-    // Tracked memory.json was NOT modified -> working tree stays clean for autoApply!
-    assert.equal(existsSync(memPath), true);
-    assert.equal(await wm.isWorkingTreeClean(), true);
   });
 });

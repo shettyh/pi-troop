@@ -112,27 +112,6 @@ export function isValidProfile(value: unknown): value is TroopProfile {
   );
 }
 
-export function resolveProfilePreset(profile: TroopProfile): ProfilePreset {
-  if (!isValidProfile(profile)) {
-    throw new Error(
-      `Invalid profile "${String(profile)}": expected one of ${VALID_PROFILES.join(", ")}`,
-    );
-  }
-  return PROFILE_PRESETS[profile];
-}
-
-/**
- * @deprecated RFC-0004 makes `maxTotalSpawns` genuinely unlimited by default
- * when unset. Retained for backwards compatibility with existing callers/tests.
- */
-export function computeDynamicMaxTotalSpawns(initialTaskCount: number): number {
-  const safeCount =
-    Number.isFinite(initialTaskCount) && initialTaskCount > 0
-      ? Math.floor(initialTaskCount)
-      : 1;
-  return Math.max(32, safeCount * 5);
-}
-
 export const VALID_ROLES = Object.freeze([
   "troop-scout",
   "troop-worker",
@@ -143,11 +122,6 @@ export const VALID_PROPOSAL_POLICIES = Object.freeze([
   "human_gate",
   "auto_admit",
 ] as const satisfies readonly ProposalPolicy[]);
-
-export const VALID_WORKER_MODES = Object.freeze([
-  "delegation",
-  "rpc_detached",
-] as const satisfies readonly WorkerExecutionMode[]);
 
 export const VALID_NODE_MODULES_MODES = Object.freeze([
   "auto",

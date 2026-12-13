@@ -10,11 +10,14 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { VALID_ID_REGEX } from "../src/config.ts";
+import { DEFAULT_PROTECTED_PATHS, VALID_ID_REGEX } from "../src/config.ts";
+import { validateDag } from "../src/dag.ts";
 import { buildCleanGitEnv, isPlainObject } from "../src/io.ts";
-import { isPathOwned, ownedPathSetsOverlap } from "../src/paths.ts";
-import { validateScoutDraft } from "../src/prompts/validators.ts";
-import type { ScoutDraft, ScoutTaskDraft } from "../src/types.ts";
+import {
+  isPathOwned,
+  ownedPathSetsOverlap,
+  validateOwnedPaths,
+} from "../src/paths.ts";
 import type { PersistedTroopConfig } from "../src/user-config.ts";
 import {
   discoverPiSubagentsExtensionPath,
@@ -24,11 +27,13 @@ import {
 import { SCOUT_EVAL_CASES } from "./scout-cases.ts";
 import type {
   ScenarioCategory,
+  ScoutDraft,
   ScoutDraftScore,
   ScoutEvalCase,
   ScoutEvalCaseResult,
   ScoutEvalReport,
   ScoutEvalSummary,
+  ScoutTaskDraft,
 } from "./types.ts";
 
 const execFileAsync = promisify(execFile);
@@ -301,6 +306,152 @@ function isOverlyBroadPattern(
     }
   }
   return false;
+}
+
+/**
+ * Validates a benchmark/eval ScoutDraft structure, task ownedPaths, and DAG acyclicity.
+ */
+export function validateScoutDraft(
+  raw: unknown,
+  protectedPaths: readonly string[] = DEFAULT_PROTECTED_PATHS,
+): { ok: true; value: ScoutDraft } | { ok: false; errors: string[] } {
+  if (!isPlainObject(raw)) {
+    return { ok: false, errors: ["ScoutDraft must be a JSON object"] };
+  }
+  const errors: string[] = [];
+
+  let recommended = true;
+  if (!isPlainObject(raw.swarmRecommendation)) {
+    errors.push(
+      "swarmRecommendation must be an object with boolean recommended and non-empty rationale",
+    );
+  } else {
+    if (typeof raw.swarmRecommendation.recommended !== "boolean") {
+      errors.push("swarmRecommendation.recommended must be a boolean");
+    } else {
+      recommended = raw.swarmRecommendation.recommended;
+    }
+    if (
+      typeof raw.swarmRecommendation.rationale !== "string" ||
+      !raw.swarmRecommendation.rationale.trim()
+    ) {
+      errors.push("swarmRecommendation.rationale must be a non-empty string");
+    }
+  }
+
+  const contractsMarkdown =
+    typeof raw.contractsMarkdown === "string" ? raw.contractsMarkdown.trim() : "";
+  if (!contractsMarkdown && recommended) {
+    errors.push("contractsMarkdown must be a non-empty string");
+  }
+  const rawTasks = Array.isArray(raw.tasks) ? raw.tasks : null;
+  if (!rawTasks || (recommended && rawTasks.length === 0)) {
+    errors.push("tasks must be a non-empty array");
+  }
+  const normalizedTasks: Array<{
+    id: string;
+    dependsOn: string[];
+    ownedPaths: string[];
+  }> = [];
+  const seenIds = new Set<string>();
+  if (rawTasks) {
+    for (let i = 0; i < rawTasks.length; i++) {
+      const t = rawTasks[i];
+      if (!isPlainObject(t)) {
+        errors.push(`tasks[${i}] must be an object`);
+        continue;
+      }
+      const id = typeof t.id === "string" ? t.id.trim() : "";
+      if (!id || !VALID_ID_REGEX.test(id)) {
+        errors.push(`tasks[${i}].id must match ${VALID_ID_REGEX.source}`);
+      } else if (seenIds.has(id)) {
+        errors.push(`Duplicate task id "${id}"`);
+      } else {
+        seenIds.add(id);
+      }
+      if (typeof t.title !== "string" || !t.title.trim()) {
+        errors.push(`tasks[${i}].title must be non-empty`);
+      }
+      if (typeof t.description !== "string" || !t.description.trim()) {
+        errors.push(`tasks[${i}].description must be non-empty`);
+      }
+
+      const ownedPaths: string[] = [];
+      if (!Array.isArray(t.ownedPaths)) {
+        errors.push(
+          `tasks[${i}].ownedPaths must be an array of non-empty strings`,
+        );
+      } else {
+        let hadInvalidOwnedPath = false;
+        for (let j = 0; j < t.ownedPaths.length; j++) {
+          const p = t.ownedPaths[j];
+          if (typeof p !== "string" || !p.trim()) {
+            errors.push(`tasks[${i}].ownedPaths[${j}] must be a non-empty string`);
+            hadInvalidOwnedPath = true;
+          } else {
+            ownedPaths.push(p);
+          }
+        }
+        if (!hadInvalidOwnedPath) {
+          const ownedRes = validateOwnedPaths(ownedPaths, protectedPaths);
+          if (!ownedRes.valid) {
+            for (const err of ownedRes.errors) {
+              errors.push(`tasks[${i}] (${id || "?"}): ${err}`);
+            }
+          }
+        }
+      }
+
+      if (!Array.isArray(t.acceptanceCriteria)) {
+        errors.push(
+          `tasks[${i}].acceptanceCriteria must be a non-empty array of strings`,
+        );
+      } else {
+        let validCriteriaCount = 0;
+        for (let j = 0; j < t.acceptanceCriteria.length; j++) {
+          const c = t.acceptanceCriteria[j];
+          if (typeof c !== "string" || !c.trim()) {
+            errors.push(
+              `tasks[${i}].acceptanceCriteria[${j}] must be a non-empty string`,
+            );
+          } else {
+            validCriteriaCount++;
+          }
+        }
+        if (t.acceptanceCriteria.length === 0 || validCriteriaCount === 0) {
+          errors.push(`tasks[${i}].acceptanceCriteria must be non-empty`);
+        }
+      }
+
+      const dependsOn: string[] = [];
+      if (!Array.isArray(t.dependsOn)) {
+        errors.push(`tasks[${i}].dependsOn must be an array of non-empty strings`);
+      } else {
+        for (let j = 0; j < t.dependsOn.length; j++) {
+          const dep = t.dependsOn[j];
+          if (typeof dep !== "string" || !dep.trim()) {
+            errors.push(`tasks[${i}].dependsOn[${j}] must be a non-empty string`);
+          } else {
+            dependsOn.push(dep);
+          }
+        }
+      }
+
+      if (id) {
+        normalizedTasks.push({ id, dependsOn, ownedPaths });
+      }
+    }
+  }
+  if (normalizedTasks.length > 0 && errors.length === 0) {
+    const dagRes = validateDag(normalizedTasks);
+    if (!dagRes.valid) {
+      errors.push(...dagRes.errors);
+    }
+  }
+  if (errors.length > 0) {
+    return { ok: false, errors };
+  }
+  return { ok: true, value: raw as unknown as ScoutDraft };
 }
 
 /**

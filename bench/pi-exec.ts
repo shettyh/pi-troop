@@ -259,53 +259,6 @@ export function parsePiJsonStream(stdout: string): PiJsonUsageSummary {
   };
 }
 
-/**
- * Extracts a JSON object from raw LLM assistant text, handling bare JSON,
- * markdown ```json fenced blocks, or surrounding prose.
- */
-export function extractJsonObjectFromText(text: string): unknown {
-  const trimmed = text.trim();
-  if (!trimmed) {
-    throw new Error("Empty assistant output; expected JSON object");
-  }
-
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    // Try fenced code blocks (prefer last ```json block)
-  }
-
-  const fenceRegex = /```(?:json)?\s*\n([\s\S]*?)```/gi;
-  const fencedCandidates: string[] = [];
-  let match: RegExpExecArray | null;
-  while ((match = fenceRegex.exec(trimmed)) !== null) {
-    if (match[1]) fencedCandidates.push(match[1].trim());
-  }
-  for (let i = fencedCandidates.length - 1; i >= 0; i--) {
-    try {
-      return JSON.parse(fencedCandidates[i]!);
-    } catch {
-      // keep trying
-    }
-  }
-
-  // Fallback: locate outermost balanced JSON object from first '{' to last '}'
-  const firstBrace = trimmed.indexOf("{");
-  const lastBrace = trimmed.lastIndexOf("}");
-  if (firstBrace >= 0 && lastBrace > firstBrace) {
-    const candidate = trimmed.slice(firstBrace, lastBrace + 1);
-    try {
-      return JSON.parse(candidate);
-    } catch {
-      // fall through
-    }
-  }
-
-  throw new Error(
-    `Could not parse JSON object from assistant output (preview: ${trimmed.slice(0, 160)})`,
-  );
-}
-
 export async function runPiCommand(
   options: RunPiCommandOptions,
 ): Promise<RunPiCommandResult> {

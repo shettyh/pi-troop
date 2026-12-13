@@ -5,7 +5,6 @@ import type { RunConfig } from "../types.ts";
 import {
   checkDependencyProvisioningPreFlight,
   detectDependencyTraps,
-  hasDependencyManifestDivergence,
   isPreservableVerifyCachePath,
   provisionWorktreeDeps,
   resetVerifyWorktree,
@@ -138,10 +137,6 @@ export class WorktreeManager {
   runWorktreeRoot(runId: string): string {
     assertValidId(runId, "runId");
     return path.join(this.cacheRoot, this.repoHash, runId);
-  }
-
-  scoutWorktreePath(runId: string): string {
-    return path.join(this.runWorktreeRoot(runId), "scout");
   }
 
   verifyWorktreePath(runId: string): string {
@@ -347,26 +342,6 @@ export class WorktreeManager {
     await fs.rm(path.join(gitDir, "SQUASH_MSG"), { force: true });
   }
 
-  async createScoutWorktree(runId: string, commitSha: string): Promise<string> {
-    assertValidId(runId, "runId");
-    const scoutPath = this.scoutWorktreePath(runId);
-    await this.removeScoutWorktree(runId);
-    await fs.mkdir(path.dirname(scoutPath), { recursive: true });
-    await gitExec(this.repoRoot, [
-      "worktree",
-      "add",
-      "--detach",
-      scoutPath,
-      commitSha,
-    ]);
-    return scoutPath;
-  }
-
-  async removeScoutWorktree(runId: string): Promise<void> {
-    assertValidId(runId, "runId");
-    await this.removeWorktreeAtPath(this.scoutWorktreePath(runId));
-  }
-
   async ensureVerifyWorktree(
     runId: string,
     integrationSha: string,
@@ -564,7 +539,6 @@ export class WorktreeManager {
       }
     }
 
-    await this.removeScoutWorktree(runId);
     await this.removeWorktreeAtPath(this.verifyWorktreePath(runId));
     await fs.rm(runRoot, { recursive: true, force: true });
     await gitExec(this.repoRoot, ["worktree", "prune"], { allowFailure: true });
@@ -583,18 +557,6 @@ export class WorktreeManager {
   // -------------------------------------------------------------------------
   // Delegated Dependency Provisioning & Verify Reset
   // -------------------------------------------------------------------------
-
-  hasDependencyManifestDivergence(
-    baseSha: string,
-    targetSha: string,
-  ): Promise<boolean> {
-    return hasDependencyManifestDivergence(
-      this.repoRoot,
-      this.caseInsensitive,
-      baseSha,
-      targetSha,
-    );
-  }
 
   detectDependencyTraps(
     opts?: Pick<
@@ -774,10 +736,6 @@ export class WorktreeManager {
 
   isWorkingTreeClean(): Promise<boolean> {
     return isWorkingTreeClean(this.repoRoot);
-  }
-
-  async resetHard(targetSha: string): Promise<void> {
-    await gitExec(this.repoRoot, ["reset", "--hard", targetSha]);
   }
 
   async resetMerge(

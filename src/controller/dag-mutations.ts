@@ -441,7 +441,7 @@ export async function mutateDagImpl(
             },
           };
         }
-        const ceiling = checkCeilingsLocked(run, host.getInitialTaskCount());
+        const ceiling = checkCeilingsLocked(run);
         if (ceiling) {
           return {
             earlyReturn: {
@@ -528,7 +528,7 @@ export async function mutateDagImpl(
           `Cannot resume run "${host.runId}": integration branch diverged externally (integrity_error).`,
         );
       }
-      const ceiling = checkCeilingsLocked(run, host.getInitialTaskCount());
+      const ceiling = checkCeilingsLocked(run);
       if (ceiling === "budget_exceeded") {
         throw new Error(
           `Budget ceiling still reached ($${run.budget.estimatedCostUsd.toFixed(4)} >= $${run.config.maxBudgetUsd}). Use resume({ maxBudgetUsd }) to raise or clear the budget cap first.`,

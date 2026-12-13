@@ -1,17 +1,12 @@
 export type {
   SteerTaskResult,
   TroopCompletionSummary,
-  TroopFollowupContext,
   TroopStatusSnapshot,
   TroopTriageContext,
   UndoApplyResult,
 } from "./types.ts";
 export { TroopController } from "./controller/controller.ts";
 export type {
-  AddTaskInput,
-  ApplyAmendmentOptions,
-  ApplyDiagnosisOptions,
-  ApproveProposalOptions,
   CleanOptions,
   CreateFromPlanInput,
   CreateFromPlanOptions,
@@ -28,8 +23,5 @@ export type {
   MutateDagUpdateTaskInput,
   PauseOptions,
   ResumeOptions,
-  RetryTaskOptions,
-  SkipTaskOptions,
-  StartScoutOptions,
   TroopControllerOptions,
 } from "./controller/types.ts";

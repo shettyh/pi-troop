@@ -4,7 +4,6 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
-  readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -22,7 +21,6 @@ import { FakeRunnerAdapter, type FakeRunHandle } from "../src/runner/fake.ts";
 import { TroopStore, getRunDir, listRuns } from "../src/store.ts";
 import type {
   RunConfig,
-  ScoutTaskDraft,
   SpawnRequest,
   TroopExtensionBinding,
   VerifierVerdict,
@@ -41,6 +39,7 @@ import type {
   ReferenceSmokePhase2Summary,
   ReferenceSmokeResult,
   ReferenceWorkerStep,
+  ScoutTaskDraft,
   SwarmRunMetrics,
 } from "./types.ts";
 
@@ -539,24 +538,7 @@ export function extractRunMetrics(
         ? Math.max(0, endMs - createdMs)
         : 0;
 
-    let scoutRecommended: boolean | undefined;
-    const draftPath = path.join(runDir, "scout-draft.json");
-    if (existsSync(draftPath)) {
-      try {
-        const parsedDraft = JSON.parse(readFileSync(draftPath, "utf8")) as {
-          swarmRecommendation?: { recommended?: unknown };
-        };
-        if (typeof parsedDraft?.swarmRecommendation?.recommended === "boolean") {
-          scoutRecommended = parsedDraft.swarmRecommendation.recommended;
-        }
-      } catch {
-        // ignore unreadable draft file
-      }
-    }
-
-    const review = extractAdaptiveReviewMetrics(run, tasks, events, {
-      ...(scoutRecommended !== undefined ? { scoutRecommended } : {}),
-    });
+    const review = extractAdaptiveReviewMetrics(run, tasks, events);
     const attribution = buildFailureAttribution(tasks, allBlackboard);
 
     return {

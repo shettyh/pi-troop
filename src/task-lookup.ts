@@ -59,62 +59,29 @@ export function resolveTaskByRef<T extends { id: string; title: string }>(
   }
 
   const lower = trimmed.toLowerCase();
-
-  // 2. Case-insensitive ID match
-  const ciExact = tasks.filter((t) => t.id.toLowerCase() === lower);
-  if (ciExact.length === 1) {
-    return { ok: true, task: ciExact[0]! };
-  }
-  if (ciExact.length > 1) {
-    return {
-      ok: false,
-      error: buildAmbiguousError(trimmed, ciExact),
-      candidates: ciExact,
-    };
-  }
-
-  // 3. Unique ID prefix match (case-insensitive)
-  const prefixMatches = tasks.filter((t) => t.id.toLowerCase().startsWith(lower));
-  if (prefixMatches.length === 1) {
-    return { ok: true, task: prefixMatches[0]! };
-  }
-  if (prefixMatches.length > 1) {
-    return {
-      ok: false,
-      error: buildAmbiguousError(trimmed, prefixMatches),
-      candidates: prefixMatches,
-    };
-  }
-
-  // 4. Unique case-insensitive word match, then substring match in title
   const wordRegex = new RegExp(
     `(?<![a-z0-9])${escapeRegExp(lower)}(?![a-z0-9])`,
     "i",
   );
-  const wordMatches = tasks.filter((t) => wordRegex.test(t.title));
-  if (wordMatches.length === 1) {
-    return { ok: true, task: wordMatches[0]! };
-  }
-  if (wordMatches.length > 1) {
-    return {
-      ok: false,
-      error: buildAmbiguousError(trimmed, wordMatches),
-      candidates: wordMatches,
-    };
-  }
+  const matchers: Array<(t: T) => boolean> = [
+    (t) => t.id.toLowerCase() === lower,
+    (t) => t.id.toLowerCase().startsWith(lower),
+    (t) => wordRegex.test(t.title),
+    (t) => t.title.toLowerCase().includes(lower),
+  ];
 
-  const substringMatches = tasks.filter((t) =>
-    t.title.toLowerCase().includes(lower),
-  );
-  if (substringMatches.length === 1) {
-    return { ok: true, task: substringMatches[0]! };
-  }
-  if (substringMatches.length > 1) {
-    return {
-      ok: false,
-      error: buildAmbiguousError(trimmed, substringMatches),
-      candidates: substringMatches,
-    };
+  for (const pred of matchers) {
+    const matches = tasks.filter(pred);
+    if (matches.length === 1) {
+      return { ok: true, task: matches[0]! };
+    }
+    if (matches.length > 1) {
+      return {
+        ok: false,
+        error: buildAmbiguousError(trimmed, matches),
+        candidates: matches,
+      };
+    }
   }
 
   return { ok: false, error: buildNotFoundError(trimmed, tasks) };

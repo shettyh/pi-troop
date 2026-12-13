@@ -18,7 +18,6 @@ import {
   computeCriticalPathLength,
   detectVerifierFalsePositives,
   extractAdaptiveReviewMetrics,
-  extractJsonObjectFromText,
   formatCompareMarkdown,
   formatScoutEvalMarkdown,
   loadDryRunPlanFromRepo,
@@ -33,6 +32,7 @@ import {
   scoreScoutDraft,
   waveFanoutScenario,
   type CompareArmRunResult,
+  type ScoutDraft,
   type ScoutEvalReport,
 } from "../bench/index.ts";
 import { resolveRunConfig } from "../src/config.ts";
@@ -40,7 +40,6 @@ import { buildCleanGitEnv } from "../src/io.ts";
 import { TroopStore } from "../src/store.ts";
 import { validatePersistedConfig } from "../src/user-config.ts";
 import type {
-  ScoutDraft,
   SwarmRun,
   TaskAttempt,
   TaskNode,
@@ -272,13 +271,8 @@ describe("MAST failure attribution and adaptive review telemetry", () => {
     ];
 
     const review = extractAdaptiveReviewMetrics(
-      run,
-      [
-        {
-          ...makeTask("single", []),
-          description: "Consolidated single-worker execution for goal: test",
-        },
-      ],
+      { ...run, status: "aborted" },
+      [],
       events,
     );
 
@@ -435,10 +429,7 @@ describe("Pi JSON stream parser and JSON extractor", () => {
     assert.equal(parsed.cacheReadTokens, 300);
     assert.ok(Math.abs(parsed.estimatedCostUsd - 0.013) < 1e-9);
     assert.equal(parsed.errorMessage, undefined);
-    assert.deepEqual(extractJsonObjectFromText(parsed.assistantText), {
-      hello: "world",
-      n: 42,
-    });
+    assert.equal(parsed.assistantText, '```json\n{"hello":"world","n":42}\n```');
   });
 
   it("captures provider errorMessage when stopReason is error even with exit 0", () => {
@@ -454,15 +445,6 @@ describe("Pi JSON stream parser and JSON extractor", () => {
     const parsed = parsePiJsonStream(stream);
     assert.equal(parsed.assistantText, "");
     assert.equal(parsed.errorMessage, "429 quota exceeded");
-  });
-
-  it("extracts JSON from prose-wrapped or bare assistant output", () => {
-    assert.deepEqual(extractJsonObjectFromText('{"ok": true}'), { ok: true });
-    assert.deepEqual(
-      extractJsonObjectFromText('Here is the draft:\n{"ok":true,"v":2}\nDone.'),
-      { ok: true, v: 2 },
-    );
-    assert.throws(() => extractJsonObjectFromText("no json here"));
   });
 });
 

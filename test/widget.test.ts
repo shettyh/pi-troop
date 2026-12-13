@@ -283,27 +283,7 @@ describe("below-editor Troop widget renderer", () => {
     }
   });
 
-  it("shows single-line bar for scouting, contract_review, and verifying_final, and attention branches for paused/failed", () => {
-    const scouting = renderTroopWidgetLines(
-      makeSnapshot({ run: makeRun({ status: "scouting" }), tasks: [], activeWorkers: 0 }),
-      { width: 100 },
-    );
-    assert.equal(scouting.length, 2);
-    assert.match(scouting[0], /scouting codebase…/);
-
-    const review = renderTroopWidgetLines(
-      makeSnapshot({
-        run: makeRun({ status: "contract_review" }),
-        draftTaskCount: 5,
-        tasks: [],
-        activeWorkers: 0,
-      }),
-      { width: 100 },
-    );
-    assert.equal(review.length, 2);
-    assert.match(review[0], /plan ready \(5 tasks\)/);
-    assert.doesNotMatch(review[0], /\/troop to review/);
-
+  it("shows single-line bar for verifying_final, and attention branches for paused/failed", () => {
     const finalVerify = renderTroopWidgetLines(
       makeSnapshot({
         run: makeRun({ status: "verifying_final" }),

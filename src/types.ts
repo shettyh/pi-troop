@@ -1,6 +1,4 @@
 export type RunStatus =
-  | "scouting"
-  | "contract_review"
   | "running"
   | "verifying_final"
   | "paused"
@@ -113,8 +111,6 @@ export interface BudgetState {
   outputTokens: number;
   estimatedCostUsd: number;
 }
-
-export type RunBudget = BudgetState;
 
 export interface SwarmRun {
   schemaVersion: 1;
@@ -291,30 +287,6 @@ export interface ProposalSpliceDiagnostics {
   missingBlocks?: string[];
 }
 
-export type StaleTaskAction = "whitelist" | "reset";
-
-export interface StaleTaskDisposition {
-  taskId: string;
-  action: StaleTaskAction;
-  rationale: string;
-}
-
-export interface ContractAmendmentDraft {
-  summary: string;
-  amendedContractsMarkdown: string;
-  contractsUnifiedDiff?: string;
-  reconciliationTasks: ScoutTaskDraft[];
-  staleTaskDispositions: StaleTaskDisposition[];
-}
-
-export interface ApplyAmendmentResult {
-  run: SwarmRun;
-  addedTasks: TaskNode[];
-  whitelistedTaskIds: string[];
-  resetTaskIds: string[];
-  resolvedBlockersCount: number;
-}
-
 export interface ActiveWorkerActivity {
   taskId: string;
   attempt: number;
@@ -365,7 +337,6 @@ export interface TroopStatusSnapshot {
   mergeQueueDepth: number;
   pendingProposalsCount?: number;
   pendingContractBlockersCount?: number;
-  draftTaskCount?: number;
   activeWorkerActivities?: Record<string, ActiveWorkerActivity>;
   lastDiagnostic?: string;
   activeVerifyingTaskId?: string;
@@ -393,7 +364,7 @@ export interface TroopCompletionSummary {
   status: RunStatus;
   pauseReason?: PauseReason;
   durationMs: number;
-  budget: RunBudget;
+  budget: BudgetState;
   counts: {
     total: number;
     integrated: number;
@@ -425,56 +396,6 @@ export interface TroopCompletionSummary {
   targetBranch?: string;
   preApplyHeadSha?: string;
   appliedHeadSha?: string;
-}
-
-export interface TroopFollowupContext {
-  previousRunId: string;
-  previousGoal: string;
-  previousContractsExcerpt?: string;
-  previousDiffStat?: string;
-  previousBlackboardHighlights?: Array<{
-    authorTaskId?: string;
-    category?: string;
-    title?: string;
-    body?: string;
-  }>;
-  previousTaskSummaries?: Array<{
-    id: string;
-    title: string;
-    status: string;
-    summary?: string;
-  }>;
-  stackedOnUnappliedBranch?: string;
-}
-
-export interface ScoutTaskDraft {
-  id: string;
-  title: string;
-  phase?: string;
-  description: string;
-  dependsOn: string[];
-  ownedPaths: string[];
-  acceptanceCriteria: string[];
-  verifyCommands?: string[];
-  skipPerMergeVerify?: boolean;
-  skipVerifier?: boolean;
-  complexity?: TaskComplexity;
-  risk?: TaskRisk;
-}
-
-export interface ScoutDraft {
-  swarmRecommendation: {
-    recommended: boolean;
-    rationale: string;
-  };
-  contractsMarkdown: string;
-  tasks: ScoutTaskDraft[];
-  suggestedPerMergeVerifyCommands: string[];
-  suggestedFinalVerifyCommands: string[];
-  suggestedWorktreeSetupCommand?: string;
-  suggestedPreserveVerifyCachePaths?: string[];
-  assumptions: string[];
-  risks: string[];
 }
 
 export interface TroopExtensionBinding {

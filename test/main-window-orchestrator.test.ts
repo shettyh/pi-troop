@@ -486,7 +486,6 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
             throw new Error("none");
           },
           getRecentAuditEvents: () => [],
-          getLastDiagnostic: () => undefined,
           shutdown: async () => {},
         } as TroopControllerLike;
       },
@@ -595,7 +594,6 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
             throw new Error("none");
           },
           getRecentAuditEvents: () => [],
-          getLastDiagnostic: () => undefined,
           shutdown: async () => {},
         } as TroopControllerLike;
       },
@@ -763,7 +761,6 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
           throw new Error("none");
         },
         getRecentAuditEvents: () => [],
-        getLastDiagnostic: () => undefined,
         shutdown: async () => {},
       }),
       openActive: async () => null,
@@ -1042,7 +1039,6 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
           throw new Error("none");
         },
         getRecentAuditEvents: () => [],
-        getLastDiagnostic: () => undefined,
         shutdown: async () => {},
       }),
       openLatestRun: async () => null,
@@ -1255,7 +1251,6 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
           throw new Error("none");
         },
         getRecentAuditEvents: () => [],
-        getLastDiagnostic: () => undefined,
         shutdown: async () => {},
       }),
       openLatestRun: async () => null,
@@ -1442,7 +1437,6 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
           throw new Error("none");
         },
         getRecentAuditEvents: () => [],
-        getLastDiagnostic: () => undefined,
         shutdown: async () => {},
       }),
       openLatestRun: async () => null,
@@ -1682,7 +1676,6 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
           throw new Error("none");
         },
         getRecentAuditEvents: () => [],
-        getLastDiagnostic: () => undefined,
         shutdown: async () => {},
       }),
       openLatestRun: async () => null,
@@ -1826,7 +1819,6 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
               throw new Error("none");
             },
             getRecentAuditEvents: () => [],
-            getLastDiagnostic: () => undefined,
             shutdown: async () => {},
           };
         },
@@ -1923,7 +1915,6 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
               throw new Error("none");
             },
             getRecentAuditEvents: () => [],
-            getLastDiagnostic: () => undefined,
             shutdown: async () => {},
           };
         },
@@ -1997,7 +1988,6 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
               throw new Error("none");
             },
             getRecentAuditEvents: () => [],
-            getLastDiagnostic: () => undefined,
             shutdown: async () => {},
           };
         },
@@ -2128,7 +2118,6 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
           throw new Error("none");
         },
         getRecentAuditEvents: () => [],
-        getLastDiagnostic: () => undefined,
         shutdown: async () => {},
       }),
       openLatestRun: async () => null,

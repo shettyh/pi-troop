@@ -255,12 +255,19 @@ export interface ProposalRow {
 }
 
 export function ensureAdditiveColumns(db: DatabaseSync): void {
+  const existingByTable = new Map<string, Set<string>>();
   const ensureColumn = (table: string, column: string, definition: string) => {
-    const cols = db
-      .prepare(`PRAGMA table_info(${table})`)
-      .all() as unknown as Array<{ name: string }>;
-    if (!cols.some((c) => c.name === column)) {
+    let existing = existingByTable.get(table);
+    if (!existing) {
+      const cols = db
+        .prepare(`PRAGMA table_info(${table})`)
+        .all() as unknown as Array<{ name: string }>;
+      existing = new Set(cols.map((c) => c.name));
+      existingByTable.set(table, existing);
+    }
+    if (!existing.has(column)) {
       db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+      existing.add(column);
     }
   };
   ensureColumn("runs", "last_escalated_task_id", "TEXT");

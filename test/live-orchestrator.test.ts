@@ -12,7 +12,6 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import {
   createPiTroopExtension,
-  type PiTroopExtensionDeps,
   type TroopControllerLike,
 } from "../extensions/index.ts";
 import {
@@ -45,7 +44,6 @@ import type {
   SwarmRun,
   TaskInspection,
   TaskNode,
-  TroopEvent,
 } from "../src/types.ts";
 import { loadGlobalConfig } from "../src/user-config.ts";
 import { WorktreeManager } from "../src/worktree.ts";
@@ -437,9 +435,6 @@ function makeFakeController(
     },
     getRecentAuditEvents() {
       return [];
-    },
-    getLastDiagnostic() {
-      return snap.lastDiagnostic;
     },
     async shutdown() {
       calls.push({ method: "shutdown", args: [] });
@@ -911,8 +906,9 @@ describe("Live Pi Orchestrator UX & Controller-Level Completion (RFC-0004)", () 
     });
     ext(rich.pi);
 
-    // Dirty working tree so Wave 1 lands on fallback review branch
+    // Stage a local edit so Wave 1 lands on fallback review branch
     fs.writeFileSync(path.join(repoRoot, "src", "base.ts"), "export const base = 99;\n");
+    git(repoRoot, ["add", "src/base.ts"]);
 
     const { ctx } = makeRichFakeCtx({ hasUI: false, cwd: repoRoot });
     await rich.emitEvent("session_start", {}, ctx);
@@ -956,7 +952,7 @@ describe("Live Pi Orchestrator UX & Controller-Level Completion (RFC-0004)", () 
     assert.match(bbRes.text, /Created src\/wave1\.ts/);
 
     // Restore clean working tree, stack Wave 2 on Wave 1's review branch
-    git(repoRoot, ["checkout", "--", "src/base.ts"]);
+    git(repoRoot, ["checkout", "HEAD", "--", "src/base.ts"]);
     const w2Res = await rich.callTool(
       "troop_dispatch",
       {

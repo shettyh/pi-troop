@@ -99,7 +99,7 @@ describe("TroopStore SQLite WAL persistence & transactions", () => {
       assert.equal(created.id, "run-1");
       assert.equal(created.integrationBranch, "troop/run-1/integration");
       assert.equal(created.expectedIntegrationSha, "abc123");
-      assert.equal(created.status, "scouting");
+      assert.equal(created.status, "running");
       assert.equal(created.config.maxConcurrency, 3);
       assert.equal(created.config.maxQueuedForMerge, 3);
 
@@ -392,6 +392,23 @@ describe("TroopStore SQLite WAL persistence & transactions", () => {
       assert.equal(events.length, 2);
       assert.equal(events[0].type, "run_created");
       assert.equal(events[1].type, "lease_acquired");
+
+      // readEvents({ limit }) edge cases: 0, negative, NaN, Infinity, and positive limits
+      assert.deepEqual(store.readEvents({ limit: 0 }), []);
+      assert.deepEqual(store.readEvents({ limit: -2 }), []);
+      assert.deepEqual(store.readEvents({ limit: Number.NaN }), []);
+      assert.deepEqual(store.readEvents({ limit: Number.POSITIVE_INFINITY }), []);
+      const lastOne = store.readEvents({ limit: 1 });
+      assert.equal(lastOne.length, 1);
+      assert.equal(lastOne[0].type, "lease_acquired");
+      const lastTwo = store.readEvents({ limit: 2 });
+      assert.equal(lastTwo.length, 2);
+      assert.equal(lastTwo[0].type, "run_created");
+      const lastFractional = store.readEvents({ limit: 1.9 });
+      assert.equal(lastFractional.length, 1);
+      assert.equal(lastFractional[0].type, "lease_acquired");
+      const lastMoreThanAll = store.readEvents({ limit: 10 });
+      assert.equal(lastMoreThanAll.length, 2);
     } finally {
       store.close();
     }

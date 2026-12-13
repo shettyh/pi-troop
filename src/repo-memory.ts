@@ -794,19 +794,6 @@ export function updateRepoMemoryFromRun(
             updatedAt: now,
           });
         }
-      } else if (
-        ev.type === "recovery_action" &&
-        ev.action === "auto_remediation_started" &&
-        ev.details
-      ) {
-        const summary = sanitizeSummary(ev.details, MAX_SUMMARY_CHARS);
-        if (summary) {
-          newLessons.push({
-            kind: "remediation",
-            summary,
-            updatedAt: now,
-          });
-        }
       }
     }
   }
@@ -887,10 +874,7 @@ export function updateRepoMemoryFromRun(
           attempt.summary,
           fallbackPaths,
         );
-        const boundedPaths = sanitizePathList(fallbackPaths, {
-          allowWildcards: false,
-          max: MAX_ENTRY_PATHS,
-        });
+        const boundedPaths = fallbackPaths.slice(0, MAX_ENTRY_PATHS);
         newLessons.push({
           kind: "remediation",
           summary,

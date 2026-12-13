@@ -3,7 +3,6 @@ import { isRunTerminal } from "../store.ts";
 import { formatWorkerSpawnLabel } from "../task-lookup.ts";
 import type { PauseReason } from "../types.ts";
 import { integrationRef } from "../worktree.ts";
-import { loadPersistedDraft } from "./contract-lifecycle.ts";
 import { commitIntegratedTask } from "./merge-pipeline.ts";
 import {
   nextAttemptNumber,
@@ -18,19 +17,37 @@ import {
   recordWorkerInterruptedLocked,
 } from "./worker-lifecycle.ts";
 
+const LIVE_ACTIVE_RUN_STATUSES: ReadonlySet<string> = new Set([
+  "running",
+  "verifying_final",
+  "paused",
+]);
+
 /**
  * Cold-start recovery & integrity reconciliation executed when opening an
  * existing run (e.g., after `/reload` or process restart).
  */
 export async function reconcileRunOnOpen(host: ControllerHost): Promise<void> {
   await host.worktree.ensureGitExclude();
-  await host.worktree.removeScoutWorktree(host.runId);
-
-  host.setCurrentDraft(loadPersistedDraft(host));
   host.loadPersistedDiagnostic();
 
   const run = host.requireRun();
   if (isRunTerminal(run.status)) {
+    host.emitStateChange();
+    return;
+  }
+
+  // Upgrade recovery: auto-abort persisted runs left in retired pre-freeze
+  // statuses (e.g. legacy "scouting" or "contract_review") so they cannot
+  // remain stuck as zombie active runs blocking new waves.
+  if (!LIVE_ACTIVE_RUN_STATUSES.has(run.status)) {
+    host.store.updateRun({ status: "aborted", pauseReason: null });
+    host.appendAudit({
+      type: "run_status_changed",
+      from: run.status,
+      to: "aborted",
+      reason: `Auto-aborted retired legacy run status "${run.status}" during recovery`,
+    });
     host.emitStateChange();
     return;
   }
@@ -279,24 +296,6 @@ export async function reconcileRunOnOpen(host: ControllerHost): Promise<void> {
         details: `Auto-resumed ${postRun.status} run after clean cold-start recovery`,
       });
       shouldKickAutoResume = true;
-    }
-  } else if (postRun.status === "scouting") {
-    if (host.getCurrentDraft()) {
-      host.store.updateRun({ status: "contract_review" });
-      host.appendAudit({
-        type: "run_status_changed",
-        from: "scouting",
-        to: "contract_review",
-        reason: "Reverted interrupted scouting to prior draft",
-      });
-    } else {
-      host.store.updateRun({ status: "aborted" });
-      host.appendAudit({
-        type: "run_status_changed",
-        from: "scouting",
-        to: "aborted",
-        reason: "Interrupted scouting with no prior draft",
-      });
     }
   }
 

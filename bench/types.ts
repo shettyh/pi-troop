@@ -5,14 +5,52 @@ import type {
 import type {
   AttemptOutcome,
   BudgetState,
-  ContractAmendmentDraft,
   RunConfig,
   RunStatus,
-  ScoutDraft,
+  TaskComplexity,
+  TaskRisk,
   TroopProfile,
   VerifierPolicy,
   WorkerExecutionMode,
 } from "../src/types.ts";
+
+export interface ScoutTaskDraft {
+  id: string;
+  title: string;
+  phase?: string;
+  description: string;
+  ownedPaths: string[];
+  dependsOn: string[];
+  acceptanceCriteria: string[];
+  skipPerMergeVerify?: boolean;
+  complexity?: TaskComplexity;
+  risk?: TaskRisk;
+}
+
+export interface ScoutDraft {
+  contractsMarkdown: string;
+  suggestedPerMergeVerifyCommands: string[];
+  suggestedFinalVerifyCommands: string[];
+  suggestedPreserveVerifyCachePaths?: string[];
+  tasks: ScoutTaskDraft[];
+  assumptions: string[];
+  risks: string[];
+  swarmRecommendation: {
+    recommended: boolean;
+    rationale: string;
+  };
+}
+
+export interface ReferenceAmendmentDraft {
+  summary: string;
+  amendedContractsMarkdown: string;
+  reconciliationTasks: ScoutTaskDraft[];
+  staleTaskDispositions: Array<{
+    taskId: string;
+    action: "reset" | "whitelist";
+    rationale: string;
+  }>;
+}
 
 export interface ReferenceWorkerStep {
   taskId: string;
@@ -28,8 +66,7 @@ export interface ReferenceWorkerStep {
 }
 
 export interface ReferenceAmendmentPlan {
-  guidance: string;
-  draft: ContractAmendmentDraft;
+  draft: ReferenceAmendmentDraft;
   whitelistedTaskIds?: string[];
 }
 

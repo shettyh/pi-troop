@@ -1,7 +1,7 @@
 import { describe, it, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -15,23 +15,21 @@ import {
   type BridgeHandler,
 } from "../src/bridge.ts";
 import {
-  DEFAULT_PROTECTED_PATHS,
   MAX_SUBAGENT_TIMEOUT_MS,
   resolveRunConfig,
 } from "../src/config.ts";
+import { truncateAtWordBoundary } from "../src/controller/bridge-host.ts";
+import { computeUnifiedDiff } from "../src/diff-util.ts";
 import {
   TROOP_SCOUT_SYSTEM_PROMPT,
   TROOP_VERIFIER_SYSTEM_PROMPT,
   TROOP_WORKER_SYSTEM_PROMPT,
-  SCOUT_DRAFT_JSON_SCHEMA,
   VERIFIER_VERDICT_JSON_SCHEMA,
   buildFinalVerifierPrompt,
-  buildScoutPrompt,
   buildVerifierPrompt,
   buildWorkerPrompt,
   selectRetryFailureContext,
   validateFinalVerifierVerdict,
-  validateScoutDraft,
   validateVerifierVerdict,
 } from "../src/prompts.ts";
 import { FakeRunnerAdapter } from "../src/runner/fake.ts";
@@ -54,9 +52,9 @@ import {
 } from "../src/runner/pi-subagents.ts";
 import type {
   BlackboardEntry,
+  ProposedTask,
   TroopExtensionBinding,
   RunnerEvent,
-  ScoutDraft,
   SpawnRequest,
   SwarmRun,
   TaskAttempt,
@@ -158,56 +156,33 @@ function makeSampleTask(overrides?: Partial<TaskNode>): TaskNode {
   };
 }
 
-function makeValidScoutDraft(overrides?: Partial<ScoutDraft>): ScoutDraft {
+function makeSampleProposal(overrides?: Partial<ProposedTask>): ProposedTask {
   return {
-    swarmRecommendation: {
-      recommended: true,
-      rationale: "3 independent modules plus a Wave-0 shared types foundation.",
-    },
-    contractsMarkdown:
-      "# Contracts\n## Shared Types\n```ts\nexport interface Token { sub: string; }\n```",
-    tasks: [
-      {
-        id: "t0",
-        title: "Shared auth types",
-        description: "Define Token and AuthError interfaces.",
-        dependsOn: [],
-        ownedPaths: ["src/auth/types.ts"],
-        acceptanceCriteria: ["Compiles cleanly with strict mode"],
-        skipVerifier: true,
-      },
-      {
-        id: "t1",
-        title: "JWT parser",
-        description: "Implement token parsing.",
-        dependsOn: ["t0"],
-        ownedPaths: ["src/auth/parser.ts", "test/auth/parser.test.ts"],
-        acceptanceCriteria: ["Passes parser unit tests"],
-        verifyCommands: ["node --test test/auth/parser.test.ts"],
-      },
+    id: "prop-1",
+    proposedByTaskId: "t1",
+    proposedByAttempt: 1,
+    title: "Update billing caller to pass token leeway",
+    description: "Pass explicit clockSkewSec to parseJwtHeader in billing.",
+    dependsOn: ["t1"],
+    blocks: ["t3"],
+    ownedPaths: ["src/billing/auth-adapter.ts"],
+    acceptanceCriteria: [
+      "Billing adapter passes clockSkewSec",
+      "Existing billing unit tests pass",
     ],
-    suggestedPerMergeVerifyCommands: ["npm test"],
-    suggestedFinalVerifyCommands: ["npm test"],
-    suggestedPreserveVerifyCachePaths: [".turbo"],
-    assumptions: ["Node >= 24"],
-    risks: ["Malformed inputs"],
+    rationale: "Discovered hidden call site outside t1 ownedPaths.",
+    status: "pending",
     ...overrides,
   };
 }
 
 describe("JSON schemas & system prompts", () => {
   it("exports plain JSON schemas well under pi-subagents 64 KiB cap", () => {
-    const scoutBytes = Buffer.byteLength(
-      JSON.stringify(SCOUT_DRAFT_JSON_SCHEMA),
-      "utf8",
-    );
     const verifierBytes = Buffer.byteLength(
       JSON.stringify(VERIFIER_VERDICT_JSON_SCHEMA),
       "utf8",
     );
-    assert.ok(scoutBytes > 100 && scoutBytes <= 64 * 1024);
     assert.ok(verifierBytes > 100 && verifierBytes <= 64 * 1024);
-    assert.equal(SCOUT_DRAFT_JSON_SCHEMA.type, "object");
     assert.equal(VERIFIER_VERDICT_JSON_SCHEMA.type, "object");
   });
 
@@ -224,243 +199,6 @@ describe("JSON schemas & system prompts", () => {
     assert.match(TROOP_WORKER_SYSTEM_PROMPT, /contract_blocker/);
     assert.match(TROOP_VERIFIER_SYSTEM_PROMPT, /escalation/);
     assert.match(TROOP_VERIFIER_SYSTEM_PROMPT, /nonBlockingNotes/);
-    const taskProps = (
-      (SCOUT_DRAFT_JSON_SCHEMA.properties as Record<string, Record<string, unknown>>)
-        .tasks.items as Record<string, Record<string, unknown>>
-    ).properties;
-    assert.deepEqual(taskProps.complexity, {
-      type: "string",
-      enum: ["low", "medium", "high"],
-    });
-    assert.deepEqual(taskProps.risk, {
-      type: "string",
-      enum: ["low", "medium", "high"],
-    });
-  });
-});
-
-describe("validateScoutDraft", () => {
-  it("accepts a valid ScoutDraft with Wave-0 task and cache paths", () => {
-    const draft = makeValidScoutDraft();
-    const res = validateScoutDraft(draft, DEFAULT_PROTECTED_PATHS);
-    assert.equal(res.ok, true);
-    if (res.ok) {
-      assert.equal(res.value.tasks.length, 2);
-      assert.deepEqual(res.value.suggestedPreserveVerifyCachePaths, [".turbo"]);
-      assert.equal(res.value.tasks[0].skipVerifier, true);
-    }
-  });
-
-  it("allows empty tasks when swarmRecommendation.recommended is false", () => {
-    const draft = makeValidScoutDraft({
-      swarmRecommendation: {
-        recommended: false,
-        rationale: "Single small file edit; single agent is faster.",
-      },
-      tasks: [],
-    });
-    const res = validateScoutDraft(draft, DEFAULT_PROTECTED_PATHS);
-    assert.equal(res.ok, true);
-  });
-
-  it("rejects empty tasks when swarmRecommendation.recommended is true", () => {
-    const draft = makeValidScoutDraft({ tasks: [] });
-    const res = validateScoutDraft(draft, DEFAULT_PROTECTED_PATHS);
-    assert.equal(res.ok, false);
-    if (!res.ok) {
-      assert.ok(res.errors.some((e) => e.includes("at least one task")));
-    }
-  });
-
-  it("rejects empty contractsMarkdown, invalid IDs, duplicate IDs, and missing deps", () => {
-    const draft = makeValidScoutDraft({
-      contractsMarkdown: "   ",
-      tasks: [
-        {
-          id: "BadID!",
-          title: "Invalid",
-          description: "desc",
-          dependsOn: [],
-          ownedPaths: ["src/a.ts"],
-          acceptanceCriteria: ["ok"],
-        },
-        {
-          id: "t1",
-          title: "First",
-          description: "desc",
-          dependsOn: ["missing-dep"],
-          ownedPaths: ["src/b.ts"],
-          acceptanceCriteria: ["ok"],
-        },
-        {
-          id: "t1",
-          title: "Dup",
-          description: "desc",
-          dependsOn: ["t1"],
-          ownedPaths: ["src/c.ts"],
-          acceptanceCriteria: ["ok"],
-        },
-      ],
-    });
-    const res = validateScoutDraft(draft, DEFAULT_PROTECTED_PATHS);
-    assert.equal(res.ok, false);
-    if (!res.ok) {
-      assert.ok(res.errors.some((e) => e.includes("contractsMarkdown")));
-      assert.ok(res.errors.some((e) => e.includes("BadID!")));
-      assert.ok(res.errors.some((e) => e.includes("Duplicate task id")));
-      assert.ok(res.errors.some((e) => e.includes("unknown task")));
-    }
-  });
-
-  it("rejects dependency cycles", () => {
-    const draft = makeValidScoutDraft({
-      tasks: [
-        {
-          id: "t1",
-          title: "One",
-          description: "desc",
-          dependsOn: ["t2"],
-          ownedPaths: ["src/a.ts"],
-          acceptanceCriteria: ["ok"],
-        },
-        {
-          id: "t2",
-          title: "Two",
-          description: "desc",
-          dependsOn: ["t1"],
-          ownedPaths: ["src/b.ts"],
-          acceptanceCriteria: ["ok"],
-        },
-      ],
-    });
-    const res = validateScoutDraft(draft, DEFAULT_PROTECTED_PATHS);
-    assert.equal(res.ok, false);
-    if (!res.ok) {
-      assert.ok(res.errors.some((e) => e.includes("cycle")));
-    }
-  });
-
-  it("rejects protectedPaths overlap, invalid ownedPaths, empty acceptanceCriteria, and wildcard cache paths", () => {
-    const draft = makeValidScoutDraft({
-      tasks: [
-        {
-          id: "t1",
-          title: "Bad paths",
-          description: "desc",
-          dependsOn: [],
-          ownedPaths: [".pi/troop/state.sqlite", "**"],
-          acceptanceCriteria: [],
-        },
-      ],
-      suggestedPreserveVerifyCachePaths: ["target/**"],
-    });
-    const res = validateScoutDraft(draft, DEFAULT_PROTECTED_PATHS);
-    assert.equal(res.ok, false);
-    if (!res.ok) {
-      assert.ok(res.errors.some((e) => e.includes("protected path")));
-      assert.ok(res.errors.some((e) => e.includes("root-level '**'")));
-      assert.ok(res.errors.some((e) => e.includes("acceptanceCriteria")));
-      assert.ok(
-        res.errors.some((e) => e.includes("suggestedPreserveVerifyCachePaths")),
-      );
-    }
-  });
-
-  it("supports existingTaskIds in diagnose mode (allowing deps on existing IDs, rejecting ID collisions)", () => {
-    const okDraft = makeValidScoutDraft({
-      tasks: [
-        {
-          id: "t3",
-          title: "Fix",
-          description: "Remediation",
-          dependsOn: ["t1"],
-          ownedPaths: ["src/auth/parser.ts"],
-          acceptanceCriteria: ["Tests pass"],
-        },
-      ],
-    });
-    assert.equal(
-      validateScoutDraft(okDraft, DEFAULT_PROTECTED_PATHS, {
-        existingTaskIds: ["t0", "t1", "t2"],
-      }).ok,
-      true,
-    );
-
-    const collideDraft = makeValidScoutDraft({
-      tasks: [
-        {
-          id: "t1",
-          title: "Collides",
-          description: "Remediation",
-          dependsOn: [],
-          ownedPaths: ["src/auth/parser.ts"],
-          acceptanceCriteria: ["Tests pass"],
-        },
-      ],
-    });
-    const res = validateScoutDraft(collideDraft, DEFAULT_PROTECTED_PATHS, {
-      existingTaskIds: ["t0", "t1"],
-    });
-    assert.equal(res.ok, false);
-    if (!res.ok) {
-      assert.ok(res.errors.some((e) => e.includes("collides")));
-    }
-  });
-
-  it("validates and preserves optional complexity and risk on tasks and rejects invalid enum values", () => {
-    const validDraft = makeValidScoutDraft({
-      tasks: [
-        {
-          id: "types",
-          title: "Shared types",
-          description: "Define core interfaces",
-          dependsOn: [],
-          ownedPaths: ["src/types.ts"],
-          acceptanceCriteria: ["Types compile"],
-          complexity: "low",
-          risk: "medium",
-        },
-        {
-          id: "auth",
-          title: "Auth middleware",
-          description: "Validate signed JWT tokens",
-          dependsOn: ["types"],
-          ownedPaths: ["src/auth/**"],
-          acceptanceCriteria: ["Rejects invalid signatures"],
-          complexity: "high",
-          risk: "high",
-        },
-      ],
-    });
-    const okRes = validateScoutDraft(validDraft, DEFAULT_PROTECTED_PATHS);
-    assert.equal(okRes.ok, true);
-    if (okRes.ok) {
-      assert.equal(okRes.value.tasks[0].complexity, "low");
-      assert.equal(okRes.value.tasks[0].risk, "medium");
-      assert.equal(okRes.value.tasks[1].complexity, "high");
-      assert.equal(okRes.value.tasks[1].risk, "high");
-    }
-
-    const badDraft = makeValidScoutDraft({
-      tasks: [
-        {
-          id: "auth",
-          title: "Bad metadata",
-          description: "desc",
-          dependsOn: [],
-          ownedPaths: ["src/auth.ts"],
-          acceptanceCriteria: ["ok"],
-          complexity: "extreme" as unknown as "high",
-          risk: "critical" as unknown as "high",
-        },
-      ],
-    });
-    const badRes = validateScoutDraft(badDraft, DEFAULT_PROTECTED_PATHS);
-    assert.equal(badRes.ok, false);
-    if (!badRes.ok) {
-      assert.ok(badRes.errors.some((e) => e.includes("tasks[0].complexity")));
-      assert.ok(badRes.errors.some((e) => e.includes("tasks[0].risk")));
-    }
   });
 });
 
@@ -703,45 +441,6 @@ describe("validateFinalVerifierVerdict", () => {
 });
 
 describe("Prompt builders & retry packet preservation", () => {
-  it("builds scout prompts for initial, revision, and diagnose modes", () => {
-    const initial = buildScoutPrompt({
-      goal: "Add caching layer",
-      subdirPrefix: "packages/core/",
-    });
-    assert.match(initial, /Add caching layer/);
-    assert.match(initial, /packages\/core\//);
-    assert.match(initial, /Wave-0/);
-
-    const revised = buildScoutPrompt({
-      goal: "Add caching layer",
-      priorDraft: makeValidScoutDraft({
-        suggestedWorktreeSetupCommand: "npm --prefix sync-server ci",
-      }),
-      feedback: "Split t1 into read and write tasks",
-    });
-    assert.match(revised, /Prior Draft Summary/);
-    assert.match(revised, /Worktree setup: "npm --prefix sync-server ci"/);
-    assert.match(revised, /Split t1 into read and write tasks/);
-
-    const revisedWithoutSetup = buildScoutPrompt({
-      goal: "Add caching layer",
-      priorDraft: makeValidScoutDraft({
-        suggestedWorktreeSetupCommand: undefined,
-      }),
-    });
-    assert.doesNotMatch(revisedWithoutSetup, /Worktree setup:/);
-
-    const diagnosed = buildScoutPrompt({
-      goal: "Add caching layer",
-      mode: "diagnose",
-      diagnosticOutput: "FAIL test/cache.test.ts: expected 2 got 3",
-      existingTasks: [makeSampleTask()],
-    });
-    assert.match(diagnosed, /Diagnose & Draft Remediation/);
-    assert.match(diagnosed, /expected 2 got 3/);
-    assert.match(diagnosed, /t1 \[ready\]/);
-  });
-
   it("builds initial worker prompt with frozen contract, siblings, local verify commands, and committed-only blackboard", () => {
     const run = makeSampleRun();
     const t0 = makeSampleTask({
@@ -1049,30 +748,6 @@ describe("Prompt builders & retry packet preservation", () => {
     assert.match(prompt, /\+export const x = 1;/);
   });
 
-  it("injects truncated sessionContext and repoMemoryMarkdown into buildScoutPrompt", () => {
-    const longContext = "user-decision ".repeat(400); // > 4000 chars
-    const memoryMd =
-      "## Repository Memory (Prior Runs)\n### Previously Verified Commands (Advisory Hints Only)\n- Final: `npm test`";
-    const prompt = buildScoutPrompt({
-      goal: "Add token refresh",
-      sessionContext: longContext,
-      repoMemoryMarkdown: memoryMd,
-    });
-
-    assert.match(prompt, /## Conversation Context \(From Active Session\)/);
-    assert.match(prompt, /\.\.\. \[truncated\]/);
-    const afterHeading = prompt.split(
-      "## Conversation Context (From Active Session)\n",
-    )[1]!;
-    const injectedContext = afterHeading.split("\n\n## Repository Memory")[0]!;
-    assert.ok(
-      injectedContext.length <= 4000,
-      `Expected sessionContext <= 4000 chars, got ${injectedContext.length}`,
-    );
-    assert.match(prompt, /## Repository Memory \(Prior Runs\)/);
-    assert.match(prompt, /- Final: `npm test`/);
-  });
-
   it("injects reviewLenses into buildVerifierPrompt and builds holistic buildFinalVerifierPrompt", () => {
     const run = makeSampleRun();
     const task = makeSampleTask({ id: "auth" });
@@ -1126,6 +801,511 @@ describe("Prompt builders & retry packet preservation", () => {
     assert.match(finalPrompt, /## Adversarial Review Lenses/);
     assert.match(finalPrompt, /## Complete Integrated Diff/);
     assert.match(finalPrompt, /packages\/core\//);
+  });
+
+  it("documents troop_propose_task constraints in worker system prompt and buildWorkerPrompt", () => {
+    assert.match(TROOP_WORKER_SYSTEM_PROMPT, /troop_propose_task/);
+    assert.match(TROOP_WORKER_SYSTEM_PROMPT, /4 proposals per attempt/);
+    assert.match(TROOP_WORKER_SYSTEM_PROMPT, /verifyCommands/);
+    assert.match(TROOP_WORKER_SYSTEM_PROMPT, /skipPerMergeVerify/);
+    assert.match(TROOP_WORKER_SYSTEM_PROMPT, /skipVerifier/);
+    assert.match(TROOP_WORKER_SYSTEM_PROMPT, /blocks/);
+
+    const run = makeSampleRun({
+      config: resolveRunConfig({
+        perMergeVerifyCommands: ["npm test"],
+        finalVerifyCommands: ["npm run typecheck", "npm test"],
+        proposalPolicy: "human_gate",
+        maxProposedTasksPerRun: 8,
+        maxProposalDepth: 2,
+      }),
+    });
+    const task = makeSampleTask({ activeContractVersion: 1 });
+    const prompt = buildWorkerPrompt({
+      run,
+      task,
+      contractsMarkdown: "# Contracts v1",
+      allTasks: [task],
+      blackboardEntries: [],
+    });
+
+    assert.match(prompt, /## Task Proposals \(`troop_propose_task`\)/);
+    assert.match(prompt, /<= 4 proposals per attempt/);
+    assert.match(prompt, /run cap: 8/);
+    assert.match(prompt, /max depth: 2/);
+    assert.match(prompt, /policy: `human_gate`/);
+    assert.match(prompt, /`verifyCommands`/);
+    assert.match(prompt, /`skipPerMergeVerify`/);
+    assert.match(prompt, /`skipVerifier`/);
+    assert.match(prompt, /`blocks` semantics/);
+    assert.match(prompt, /pending.*unleased-`ready`/i);
+  });
+
+  it("renders top-level contractAmendedNote and strips stale pre-amendment failure packets", () => {
+    const run = makeSampleRun({ contractVersion: 2 });
+    const oldFailedAttempt: TaskAttempt = {
+      attempt: 1,
+      contractVersion: 1,
+      baseIntegrationSha: run.baseCommit,
+      attemptBaseSha: run.baseCommit,
+      outcome: "verify_cmd_failed",
+      summary: "STALE_V1_TYPE_ERROR: Token.leeway missing",
+      startedAt: "2026-12-11T14:01:00Z",
+      endedAt: "2026-12-11T14:02:00Z",
+    };
+    const contractBlockedAttempt: TaskAttempt = {
+      attempt: 2,
+      contractVersion: 1,
+      baseIntegrationSha: run.baseCommit,
+      attemptBaseSha: run.baseCommit,
+      outcome: "contract_blocked",
+      summary: "Reset by contract amendment to v2",
+      startedAt: "2026-12-11T14:03:00Z",
+      endedAt: "2026-12-11T14:03:05Z",
+    };
+    const interruptedAttempt: TaskAttempt = {
+      attempt: 3,
+      contractVersion: 2,
+      baseIntegrationSha: run.expectedIntegrationSha,
+      attemptBaseSha: run.expectedIntegrationSha,
+      outcome: "interrupted",
+      summary: "Parent reload",
+      startedAt: "2026-12-11T14:04:00Z",
+      endedAt: "2026-12-11T14:04:10Z",
+    };
+
+    const task = makeSampleTask({
+      attempts: [oldFailedAttempt, contractBlockedAttempt, interruptedAttempt],
+    });
+
+    const prompt = buildWorkerPrompt({
+      run,
+      task,
+      contractsMarkdown: "# Contracts v2\nAdded optional clockSkewSec.",
+      allTasks: [task],
+      blackboardEntries: [],
+      contractAmendedNote:
+        "Contract v2 adds TokenOptions.clockSkewSec (default 30s). Re-implement cleanly from integration tip.",
+    });
+
+    assert.match(prompt, /Contract Amendment Update \(v1 -> v2\)/);
+    assert.match(prompt, /TokenOptions\.clockSkewSec \(default 30s\)/);
+    assert.match(prompt, /1 intervening attempt\(s\) were interrupted/);
+    assert.doesNotMatch(prompt, /STALE_V1_TYPE_ERROR/);
+  });
+
+  it("clears stale pre-amendment retryContext.lastFailedAttempt when contractVersion bumped", () => {
+    const run = makeSampleRun({ contractVersion: 2 });
+    const oldFailedAttempt: TaskAttempt = {
+      attempt: 1,
+      contractVersion: 1,
+      baseIntegrationSha: run.baseCommit,
+      attemptBaseSha: run.baseCommit,
+      outcome: "verifier_rejected",
+      summary: "STALE_V1_VERIFIER_BLOCKER",
+      startedAt: "2026-12-11T14:01:00Z",
+      endedAt: "2026-12-11T14:02:00Z",
+    };
+    const task = makeSampleTask({ attempts: [oldFailedAttempt] });
+
+    const prompt = buildWorkerPrompt({
+      run,
+      task,
+      contractsMarkdown: "# Contracts v2",
+      allTasks: [task],
+      blackboardEntries: [],
+      contractAmendedNote: "Contract v2 changed AuthError code format.",
+      retryContext: {
+        lastFailedAttempt: oldFailedAttempt,
+      },
+    });
+
+    assert.match(prompt, /Contract Amendment Update \(v1 -> v2\)/);
+    assert.match(prompt, /Contract v2 changed AuthError code format\./);
+    assert.doesNotMatch(prompt, /STALE_V1_VERIFIER_BLOCKER/);
+  });
+
+  it("renders top-level contractAmendedNote on initial attempts with no prior attempts", () => {
+    const run = makeSampleRun({ contractVersion: 2 });
+    const task = makeSampleTask({ attempts: [] });
+
+    const prompt = buildWorkerPrompt({
+      run,
+      task,
+      contractsMarkdown: "# Contracts v2",
+      allTasks: [task],
+      blackboardEntries: [],
+      contractAmendedNote: "Contracts amended before first dispatch.",
+    });
+
+    assert.match(prompt, /Contract Amendment Update \(v2\)/);
+    assert.match(prompt, /Contracts amended before first dispatch\./);
+  });
+
+  it("mentions pending proposals in TROOP_VERIFIER_SYSTEM_PROMPT and renders pendingProposals in buildVerifierPrompt", () => {
+    assert.match(TROOP_VERIFIER_SYSTEM_PROMPT, /pending task proposals/i);
+
+    const run = makeSampleRun();
+    const task = makeSampleTask();
+    const pending = makeSampleProposal();
+    const discarded = makeSampleProposal({
+      id: "prop-old",
+      title: "DISCARDED_PROPOSAL_SHOULD_NOT_APPEAR",
+      status: "discarded",
+    });
+
+    const prompt = buildVerifierPrompt({
+      run,
+      task,
+      contractsMarkdown: "# Contracts v1",
+      allTasks: [task],
+      blackboardEntries: [],
+      diffText: "diff --git a/src/auth/parser.ts b/src/auth/parser.ts\n+export const ok = true;\n",
+      pendingProposals: [pending, discarded],
+    });
+
+    assert.match(
+      prompt,
+      /## Pending Task Proposals \(Submitted by This Attempt\)/,
+    );
+    assert.match(prompt, /\*\*prop-1\*\*: "Update billing caller to pass token leeway"/);
+    assert.match(prompt, /ownedPaths: src\/billing\/auth-adapter\.ts/);
+    assert.match(prompt, /dependsOn: t1/);
+    assert.match(prompt, /blocks: t3/);
+    assert.match(prompt, /Discovered hidden call site outside t1 ownedPaths\./);
+    assert.match(prompt, /Billing adapter passes clockSkewSec/);
+    assert.doesNotMatch(prompt, /DISCARDED_PROPOSAL_SHOULD_NOT_APPEAR/);
+  });
+
+  it("omits pending proposals section when none are pending or omitted", () => {
+    const run = makeSampleRun();
+    const task = makeSampleTask();
+    const prompt = buildVerifierPrompt({
+      run,
+      task,
+      contractsMarkdown: "# Contracts v1",
+      allTasks: [task],
+      blackboardEntries: [],
+      diffText: "+ok\n",
+      pendingProposals: [],
+    });
+
+    assert.doesNotMatch(prompt, /Pending Task Proposals/);
+  });
+});
+
+describe("computeUnifiedDiff", () => {
+  const tempDirs: string[] = [];
+
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir) {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  function makeTempDir(): string {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "pi-troop-diff-test-"));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  it("returns empty string for identical texts (empty, single-line, multi-line, no trailing newline)", () => {
+    assert.equal(computeUnifiedDiff("", ""), "");
+    assert.equal(computeUnifiedDiff("hello", "hello"), "");
+    assert.equal(computeUnifiedDiff("a\nb\nc\n", "a\nb\nc\n"), "");
+    assert.equal(computeUnifiedDiff("a\nb\nc", "a\nb\nc"), "");
+  });
+
+  it("handles pure insertions from empty text (with and without trailing newline)", () => {
+    const diffWithNl = computeUnifiedDiff("", "line 1\nline 2\n");
+    assert.equal(
+      diffWithNl,
+      [
+        "--- a/contracts.md",
+        "+++ b/contracts.md",
+        "@@ -0,0 +1,2 @@",
+        "+line 1",
+        "+line 2",
+        "",
+      ].join("\n"),
+    );
+
+    const diffNoNl = computeUnifiedDiff("", "only line");
+    assert.equal(
+      diffNoNl,
+      [
+        "--- a/contracts.md",
+        "+++ b/contracts.md",
+        "@@ -0,0 +1,1 @@",
+        "+only line",
+        "\\ No newline at end of file",
+        "",
+      ].join("\n"),
+    );
+  });
+
+  it("handles pure deletions to empty text (with and without trailing newline)", () => {
+    const diffWithNl = computeUnifiedDiff("alpha\nbeta\n", "");
+    assert.equal(
+      diffWithNl,
+      [
+        "--- a/contracts.md",
+        "+++ b/contracts.md",
+        "@@ -1,2 +0,0 @@",
+        "-alpha",
+        "-beta",
+        "",
+      ].join("\n"),
+    );
+
+    const diffNoNl = computeUnifiedDiff("alpha", "");
+    assert.equal(
+      diffNoNl,
+      [
+        "--- a/contracts.md",
+        "+++ b/contracts.md",
+        "@@ -1,1 +0,0 @@",
+        "-alpha",
+        "\\ No newline at end of file",
+        "",
+      ].join("\n"),
+    );
+  });
+
+  it("supports custom labels and contextLines", () => {
+    const oldText = "1\n2\n3\n4\n5\n";
+    const newText = "1\n2\nTHREE\n4\n5\n";
+    const diff = computeUnifiedDiff(oldText, newText, {
+      oldLabel: "contracts.md (v1)",
+      newLabel: "contracts.md (v2)",
+      contextLines: 1,
+    });
+    assert.equal(
+      diff,
+      [
+        "--- contracts.md (v1)",
+        "+++ contracts.md (v2)",
+        "@@ -2,3 +2,3 @@",
+        " 2",
+        "-3",
+        "+THREE",
+        " 4",
+        "",
+      ].join("\n"),
+    );
+
+    const zeroContext = computeUnifiedDiff(oldText, newText, {
+      contextLines: 0,
+    });
+    assert.equal(
+      zeroContext,
+      [
+        "--- a/contracts.md",
+        "+++ b/contracts.md",
+        "@@ -3,1 +3,1 @@",
+        "-3",
+        "+THREE",
+        "",
+      ].join("\n"),
+    );
+  });
+
+  it("splits distant edits into multiple hunks and merges nearby edits", () => {
+    const baseLines = Array.from({ length: 16 }, (_, i) => `line-${i + 1}`);
+    const farLines = [...baseLines];
+    farLines[1] = "line-2-edited";
+    farLines[14] = "line-15-edited";
+
+    const farDiff = computeUnifiedDiff(
+      `${baseLines.join("\n")}\n`,
+      `${farLines.join("\n")}\n`,
+    );
+    const farHunks = farDiff
+      .split("\n")
+      .filter((line) => line.startsWith("@@ "));
+    assert.equal(farHunks.length, 2);
+    assert.equal(farHunks[0], "@@ -1,5 +1,5 @@");
+    assert.equal(farHunks[1], "@@ -12,5 +12,5 @@");
+
+    // 6 equal lines between index 1 and index 8 => 6 <= 2 * 3 => merged into 1 hunk
+    const nearLines = [...baseLines];
+    nearLines[1] = "line-2-edited";
+    nearLines[8] = "line-9-edited";
+    const nearDiff = computeUnifiedDiff(
+      `${baseLines.join("\n")}\n`,
+      `${nearLines.join("\n")}\n`,
+    );
+    const nearHunks = nearDiff
+      .split("\n")
+      .filter((line) => line.startsWith("@@ "));
+    assert.equal(nearHunks.length, 1);
+    assert.equal(nearHunks[0], "@@ -1,12 +1,12 @@");
+  });
+
+  it("handles missing trailing newline additions, removals, and unchanged context", () => {
+    const dropNl = computeUnifiedDiff("a\nb\n", "a\nb");
+    assert.equal(
+      dropNl,
+      [
+        "--- a/contracts.md",
+        "+++ b/contracts.md",
+        "@@ -1,2 +1,2 @@",
+        " a",
+        "-b",
+        "+b",
+        "\\ No newline at end of file",
+        "",
+      ].join("\n"),
+    );
+
+    const addNl = computeUnifiedDiff("a\nb", "a\nb\n");
+    assert.equal(
+      addNl,
+      [
+        "--- a/contracts.md",
+        "+++ b/contracts.md",
+        "@@ -1,2 +1,2 @@",
+        " a",
+        "-b",
+        "\\ No newline at end of file",
+        "+b",
+        "",
+      ].join("\n"),
+    );
+
+    const unchangedNoNl = computeUnifiedDiff("old\ntail", "new\ntail");
+    assert.equal(
+      unchangedNoNl,
+      [
+        "--- a/contracts.md",
+        "+++ b/contracts.md",
+        "@@ -1,2 +1,2 @@",
+        "-old",
+        "+new",
+        " tail",
+        "\\ No newline at end of file",
+        "",
+      ].join("\n"),
+    );
+  });
+
+  it("produces git-apply-valid patches across diverse edge cases", () => {
+    const cases: Array<{ name: string; oldText: string; newText: string }> = [
+      {
+        name: "pure insert into empty file",
+        oldText: "",
+        newText: "# Contract\n\nexport type ID = string;\n",
+      },
+      {
+        name: "pure delete to empty file",
+        oldText: "line A\nline B\n",
+        newText: "",
+      },
+      {
+        name: "multi-hunk contract amendment with insertions and deletions",
+        oldText: [
+          "# Contracts",
+          "## Section 1",
+          "alpha",
+          "beta",
+          "gamma",
+          "delta",
+          "epsilon",
+          "zeta",
+          "eta",
+          "theta",
+          "## Section 2",
+          "oldType = number;",
+          "keepMe = true;",
+          "",
+        ].join("\n"),
+        newText: [
+          "# Contracts (v2)",
+          "## Section 1",
+          "alpha",
+          "beta-updated",
+          "beta-extra",
+          "delta",
+          "epsilon",
+          "zeta",
+          "eta",
+          "theta",
+          "## Section 2",
+          "newType = string;",
+          "keepMe = true;",
+          "addedFooter = 1;",
+          "",
+        ].join("\n"),
+      },
+      {
+        name: "trailing newline removed",
+        oldText: "first\nsecond\n",
+        newText: "first\nsecond",
+      },
+      {
+        name: "trailing newline added",
+        oldText: "first\nsecond",
+        newText: "first\nsecond\n",
+      },
+      {
+        name: "no trailing newline on both with middle edit",
+        oldText: "header\nold-body\nfooter-no-nl",
+        newText: "header\nnew-body-1\nnew-body-2\nfooter-no-nl",
+      },
+      {
+        name: "repeated lines reordering",
+        oldText: "x\ny\nx\ny\nz\n",
+        newText: "y\nx\nz\nx\n",
+      },
+    ];
+
+    for (const tc of cases) {
+      const dir = makeTempDir();
+      const targetFile = path.join(dir, "contracts.md");
+      const patchFile = path.join(dir, "amend.patch");
+      writeFileSync(targetFile, tc.oldText, "utf8");
+
+      const diff = computeUnifiedDiff(tc.oldText, tc.newText, {
+        oldLabel: "a/contracts.md",
+        newLabel: "b/contracts.md",
+      });
+      writeFileSync(patchFile, diff, "utf8");
+
+      execFileSync("git", ["apply", "--unidiff-zero", patchFile], {
+        cwd: dir,
+        stdio: "pipe",
+      });
+
+      const applied = readFileSync(targetFile, "utf8");
+      assert.equal(
+        applied,
+        tc.newText,
+        `git apply round-trip mismatch for case: ${tc.name}`,
+      );
+    }
+  });
+});
+
+describe("truncateAtWordBoundary (contract_blocker alert formatting)", () => {
+  it("collapses whitespace/newlines and leaves short text untouched", () => {
+    assert.equal(truncateAtWordBoundary("  hello\n\n  world\t! "), "hello world !");
+    assert.equal(truncateAtWordBoundary("exact", 5), "exact");
+  });
+
+  it("truncates long summaries at a word boundary with ellipsis and falls back cleanly on unbroken tokens", () => {
+    const text =
+      "Contract section 2 omits the authentication header format required by sync-server endpoints";
+    const truncated = truncateAtWordBoundary(text, 45);
+    assert.ok(truncated.length <= 45);
+    assert.equal(truncated, "Contract section 2 omits the authentication…");
+
+    const unbroken = "a".repeat(300);
+    const hardTrunc = truncateAtWordBoundary(unbroken, 40);
+    assert.equal(hardTrunc.length, 40);
+    assert.ok(hardTrunc.endsWith("…"));
   });
 });
 
@@ -1681,25 +1861,25 @@ describe("PiSubagentsAdapter, registerTroopRuntimeRoles & FleetRunsPublisher", (
   it("omits toolBudget from SubagentDelegationRequest when undefined and preserves hard-only or soft+hard budgets", () => {
     const unlimitedPayload = buildDelegationRequest({
       ownerRunId: "run-99",
-      nodeId: "initial:scout:1",
+      nodeId: "t1:verify:1",
       requestId: "req-unlim",
-      agent: "troop-scout",
-      task: "Scout repo",
-      cwd: "/tmp/scout-wt",
+      agent: "troop-verifier",
+      task: "Review task diff",
+      cwd: "/tmp/verify-wt",
       context: "fresh",
-      outputSchema: SCOUT_DRAFT_JSON_SCHEMA,
+      outputSchema: VERIFIER_VERDICT_JSON_SCHEMA,
     });
     assert.equal("toolBudget" in unlimitedPayload, false);
 
     const hardOnlyPayload = buildDelegationRequest({
       ownerRunId: "run-99",
-      nodeId: "initial:scout:2",
+      nodeId: "t1:verify:2",
       requestId: "req-hard",
-      agent: "troop-scout",
-      task: "Scout repo",
-      cwd: "/tmp/scout-wt",
+      agent: "troop-verifier",
+      task: "Review task diff",
+      cwd: "/tmp/verify-wt",
       context: "fresh",
-      outputSchema: SCOUT_DRAFT_JSON_SCHEMA,
+      outputSchema: VERIFIER_VERDICT_JSON_SCHEMA,
       toolBudget: { hard: 30, block: ["read", "grep", "find", "ls"] },
     });
     assert.deepEqual(hardOnlyPayload.toolBudget, {

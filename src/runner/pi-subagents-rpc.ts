@@ -5,13 +5,15 @@ import type {
   RunnerEvent,
   RunnerStatusSnapshot,
   SpawnRequest,
-  TroopRole,
 } from "../types.ts";
 import {
   RPC_SPAWN_TOOL_CALL_PREFIX,
   dispatchRunnerEvent,
+  formatToolActionSummary,
   isTerminalRunnerState,
+  sanitizeSingleLine,
   stripRpcSpawnPrefix,
+  type PiLike,
 } from "./common.ts";
 import {
   DEFAULT_PROCESS_TERMINAL_GRACE_MS,
@@ -30,7 +32,6 @@ import {
   normalizeTimestampIso,
   parseRpcStatusReply,
   type PiSubagentsRpcClientOptions,
-  type RpcPiLike,
   type SubagentRpcEventNames,
   type SubagentRpcMethod,
   type SubagentRpcPingData,
@@ -45,19 +46,12 @@ export {
   SUBAGENT_RPC_READY_EVENT,
   SUBAGENT_RPC_REPLY_EVENT_PREFIX,
   SUBAGENT_RPC_REQUEST_EVENT,
-  SubagentRpcCallError,
   buildRpcSpawnParams,
   formatRpcModelWithThinking,
   mapRpcStatusState,
-  mapRpcUsage,
   parseRpcStatusReply,
-  type PiSubagentsRpcClientOptions,
-  type RpcEventBusLike,
-  type RpcPiLike,
   type SubagentRpcEventNames,
-  type SubagentRpcMethod,
   type SubagentRpcPingData,
-  type SubagentRpcReplyEnvelope,
   type SubagentRpcRequestEnvelope,
 } from "./pi-subagents-rpc-protocol.ts";
 
@@ -67,12 +61,6 @@ const MAX_PROCESS_TERMINAL_REPOLLS = 2;
 const MAX_PROCESS_TERMINAL_REPOLL_DELAY_MS = 1_000;
 const DEFAULT_JOBS_CHANGED_COALESCE_MS = 250;
 const MAX_RECENT_UNTRACKED_COMPLETIONS = 64;
-
-function sanitizeSingleLine(raw: string, maxLen = 120): string {
-  const collapsed = raw.replace(/\s+/g, " ").trim();
-  if (collapsed.length <= maxLen) return collapsed;
-  return `${collapsed.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
-}
 
 function firstNonEmptyString(...values: unknown[]): string | undefined {
   for (const v of values) {
@@ -88,7 +76,6 @@ interface TrackedRpcRun {
   requestId?: string;
   toolCallId?: string;
   nodeId?: string;
-  agent?: TroopRole;
   state: RunnerStatusSnapshot["state"];
   usage?: RunUsage;
   lastActivityAt?: string;
@@ -105,12 +92,10 @@ interface RecentUntrackedCompletion {
   toolCallId?: string;
   state: RunnerStatusSnapshot["state"];
   usage?: RunUsage;
-  output?: string;
-  error?: string;
 }
 
 export class PiSubagentsRpcClient {
-  private readonly pi: RpcPiLike;
+  private readonly pi: PiLike;
   private readonly rpcTimeoutMs: number;
   private readonly pingTimeoutMs: number;
   private readonly defaultTimeoutMs?: number;
@@ -138,7 +123,7 @@ export class PiSubagentsRpcClient {
   private eventUnsubs: Array<() => void> = [];
   private jobsChangedTimer?: ReturnType<typeof setTimeout>;
 
-  constructor(pi: RpcPiLike, options?: PiSubagentsRpcClientOptions) {
+  constructor(pi: PiLike, options?: PiSubagentsRpcClientOptions) {
     this.pi = pi;
     this.rpcTimeoutMs = options?.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
     this.pingTimeoutMs = options?.pingTimeoutMs ?? DEFAULT_RPC_PING_TIMEOUT_MS;
@@ -160,10 +145,6 @@ export class PiSubagentsRpcClient {
   isReady(): boolean {
     if (this.disposed) return false;
     return this.ready && this.pingData?.capabilities?.asyncSpawn !== false;
-  }
-
-  getPingData(): SubagentRpcPingData | undefined {
-    return this.pingData;
   }
 
   supportsSuppressNotify(): boolean {
@@ -338,7 +319,6 @@ export class PiSubagentsRpcClient {
       requestId: req.requestId,
       toolCallId,
       nodeId: req.nodeId,
-      agent: req.agent,
       state: "queued",
       startedEmitted: false,
       terminal: false,
@@ -823,18 +803,9 @@ export class PiSubagentsRpcClient {
       raw.args,
     );
     const explicitAction = firstNonEmptyString(raw.currentAction, raw.action);
-    let currentAction: string | undefined;
-    if (explicitAction) {
-      currentAction = sanitizeSingleLine(explicitAction, 120);
-    } else if (toolName) {
-      const cleanArgs = rawToolArgs ? sanitizeSingleLine(rawToolArgs, 100) : "";
-      if (cleanArgs) {
-        const sep = toolName.toLowerCase() === "bash" ? ": " : " ";
-        currentAction = sanitizeSingleLine(`${toolName}${sep}${cleanArgs}`, 120);
-      } else {
-        currentAction = toolName;
-      }
-    }
+    const currentAction = explicitAction
+      ? sanitizeSingleLine(explicitAction, 120)
+      : formatToolActionSummary(toolName, rawToolArgs);
 
     const recentOutput = firstNonEmptyString(raw.recentOutput, raw.output);
     const ev: RunnerEvent = {
@@ -900,8 +871,6 @@ export class PiSubagentsRpcClient {
           toolCallId,
           state: outcome,
           usage: directUsage,
-          output,
-          error,
         });
       }
       return;

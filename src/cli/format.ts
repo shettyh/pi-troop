@@ -1,20 +1,14 @@
 import { PROFILE_PRESETS, formatToolBudget } from "../config.ts";
 import { formatDurationMs, formatUsd, shortSha } from "../format-utils.ts";
 import type {
-  ActiveWorkerActivity,
-  ApplyAmendmentResult,
   BlackboardEntry,
-  ContractAmendmentDraft,
   PauseReason,
-  ProposalSpliceDiagnostics,
-  ScoutDraft,
-  ScoutTaskDraft,
   SwarmRun,
   TaskInspection,
   TaskNode,
   ToolBudget,
   TroopEvent,
-  TroopTriageContext,
+  TroopStatusSnapshot,
 } from "../types.ts";
 import {
   CONFIG_FIELD_SPECS,
@@ -25,24 +19,7 @@ import {
   type UntrustedProjectShellCommands,
 } from "../user-config.ts";
 
-export interface TroopStatusSnapshotLike {
-  run: SwarmRun;
-  tasks: TaskNode[];
-  blackboardCount: number;
-  recentBlackboard?: BlackboardEntry[];
-  contractsMarkdown: string;
-  activeWorkers: number;
-  mergeQueueDepth: number;
-  pendingProposalsCount?: number;
-  pendingContractBlockersCount?: number;
-  draftTaskCount?: number;
-  activeWorkerActivities?: Record<string, ActiveWorkerActivity>;
-  lastDiagnostic?: string;
-  activeVerifyingTaskId?: string;
-  triageContext?: TroopTriageContext;
-}
-
-const MAX_WIDGET_LIVE_LINES = 4;
+export type TroopStatusSnapshotLike = TroopStatusSnapshot;
 
 function truncateSingleLine(raw: string, maxLen: number): string {
   const collapsed = raw.replace(/\s+/g, " ").trim();
@@ -78,7 +55,11 @@ function formatActivityElapsed(
   return formatDurationMs(Math.max(0, nowMs - startMs));
 }
 
-function pluralize(count: number, singular: string, plural = `${singular}s`): string {
+export function pluralize(
+  count: number,
+  singular: string,
+  plural = `${singular}s`,
+): string {
   return `${count} ${count === 1 ? singular : plural}`;
 }
 
@@ -92,7 +73,7 @@ function formatBudgetCost(budget: SwarmRun["budget"]): string {
   return formatUsd(budget.estimatedCostUsd);
 }
 
-function countTasksByStatus(tasks: readonly TaskNode[]): {
+export function countTasksByStatus(tasks: readonly TaskNode[]): {
   total: number;
   integrated: number;
   active: number;
@@ -207,10 +188,6 @@ function buildNextCommandHints(snapshot: TroopStatusSnapshotLike): string[] {
       "/troop diff",
       run.appliedHeadSha ? "/troop undo" : 'troop_control(action="apply")',
     );
-    return hints;
-  }
-  if (run.status === "contract_review") {
-    hints.push("/troop stop");
     return hints;
   }
   if (run.status === "running") {
@@ -449,15 +426,6 @@ export function formatStatusReport(
         lines.push(formatTaskLine(task, "  "));
       }
     }
-  } else if (run.status === "contract_review") {
-    if (
-      typeof snapshot.draftTaskCount === "number" &&
-      snapshot.draftTaskCount > 0
-    ) {
-      lines.push("", `Draft: ${snapshot.draftTaskCount} task(s) awaiting review`);
-    } else {
-      lines.push("", "Tasks: (awaiting contract approval)");
-    }
   } else {
     lines.push("", "Tasks: (none yet)");
   }
@@ -471,563 +439,13 @@ export function formatStatusReport(
   return lines.join("\n");
 }
 
-export const formatTroopStatus = formatStatusReport;
-
-export function formatFooterStatus(
-  snapshot: TroopStatusSnapshotLike | null,
-): string | undefined {
-  if (!snapshot) return undefined;
-  const { run, tasks, activeWorkers, mergeQueueDepth } = snapshot;
-  const counts = countTasksByStatus(tasks);
-
-  switch (run.status) {
-    case "scouting":
-      return "troop: scouting...";
-    case "contract_review":
-      return typeof snapshot.draftTaskCount === "number" &&
-        snapshot.draftTaskCount > 0
-        ? `troop: contract_review (${snapshot.draftTaskCount} tasks)`
-        : "troop: contract_review";
-    case "running": {
-      const verifyingId =
-        snapshot.activeVerifyingTaskId ??
-        tasks.find((t) => t.status === "verifying")?.id;
-      const details: string[] = [];
-      if (activeWorkers > 0) {
-        details.push(`${activeWorkers} active`);
-      }
-      if (verifyingId) {
-        details.push(`verifying ${verifyingId}`);
-      } else if (activeWorkers === 0 && mergeQueueDepth > 0) {
-        details.push(`${mergeQueueDepth} queued`);
-      }
-      const suffix = details.length > 0 ? ` (${details.join(", ")})` : "";
-      return `troop: running ${counts.integrated}/${counts.total}${suffix}`;
-    }
-    case "verifying_final":
-      return `troop: verifying_final ${counts.integrated}/${counts.total}`;
-    case "paused":
-      return `troop: paused (${run.pauseReason ?? "user"})`;
-    case "completed":
-      return `troop: completed ${counts.integrated}/${counts.total}`;
-    case "failed":
-      return `troop: failed ${counts.integrated}/${counts.total}`;
-    case "aborted":
-      return "troop: aborted";
-  }
-}
-
-export function formatWidgetLines(
-  snapshot: TroopStatusSnapshotLike | null,
-  nowMs = Date.now(),
-): string[] {
-  if (!snapshot) return [];
-  const { run, tasks, blackboardCount, activeWorkers, mergeQueueDepth } =
-    snapshot;
-  const pendingProposals = snapshot.pendingProposalsCount ?? 0;
-  const pendingBlockers = snapshot.pendingContractBlockersCount ?? 0;
-  const counts = countTasksByStatus(tasks);
-  const pauseTag =
-    run.status === "paused" && run.pauseReason ? ` (${run.pauseReason})` : "";
-  const modeTag =
-    run.config.workerExecutionMode === "rpc_detached" ? " · rpc_detached" : "";
-
-  const budgetParts: string[] = [
-    `budget: ${formatBudgetCost(run.budget)}`,
-    `spawns ${run.budget.spawnsUsed}${run.config.maxTotalSpawns !== undefined ? `/${run.config.maxTotalSpawns}` : ""}`,
-    `bb ${blackboardCount}`,
-  ];
-  if (pendingProposals > 0) {
-    budgetParts.push(pluralize(pendingProposals, "proposal"));
-  }
-  if (pendingBlockers > 0) {
-    budgetParts.push(pluralize(pendingBlockers, "blocker"));
-  }
-
-  const lines: string[] = [
-    `pi-troop [${run.id}] ${run.status}${pauseTag} · v${run.contractVersion}${modeTag}`,
-    `tasks: ${counts.integrated}/${counts.total} done · ${activeWorkers} active · ${mergeQueueDepth} merge-q · ${counts.failed} failed${counts.blocked > 0 ? ` · ${counts.blocked} blocked` : ""}`,
-    budgetParts.join(" · "),
-  ];
-
-  if (run.status === "paused") {
-    lines.push(formatPauseReasonMessage(run.pauseReason, snapshot));
-    if (snapshot.lastDiagnostic && snapshot.lastDiagnostic.trim().length > 0) {
-      lines.push(`  diag: ${truncateSingleLine(snapshot.lastDiagnostic, 110)}`);
-      const inspectTarget =
-        tasks.find((t) => t.status === "failed" || t.status === "blocked")
-          ?.id ?? "<taskId>";
-      lines.push(
-        `  Run /troop status ${inspectTarget} or /troop status --logs for details`,
-      );
-    }
-  } else if (run.status === "completed") {
-    lines.push(
-      run.appliedHeadSha
-        ? "completed — /troop diff or /troop undo"
-        : 'completed — /troop diff or troop_control(action="apply")',
-    );
-  } else if (run.status === "running") {
-    if (pendingBlockers > 0 && pendingProposals > 0) {
-      lines.push(
-        `attention: ${pendingBlockers} contract blocker(s) · ${pendingProposals} proposal(s) — troop_update`,
-      );
-    } else if (pendingBlockers > 0) {
-      lines.push(
-        `${pluralize(pendingBlockers, "contract blocker")} — troop_update`,
-      );
-    } else if (pendingProposals > 0) {
-      lines.push(
-        `${pluralize(pendingProposals, "pending proposal")} — troop_update`,
-      );
-    }
-
-    const liveLines: string[] = [];
-    const seenVerifying = new Set<string>();
-    const pushVerifying = (taskId: string) => {
-      if (seenVerifying.has(taskId)) return;
-      seenVerifying.add(taskId);
-      liveLines.push(`  ✓ verifying ${taskId}`);
-    };
-    if (snapshot.activeVerifyingTaskId) {
-      pushVerifying(snapshot.activeVerifyingTaskId);
-    }
-    for (const t of tasks) {
-      if (t.status === "verifying") {
-        pushVerifying(t.id);
-      }
-    }
-
-    const activities = snapshot.activeWorkerActivities;
-    if (activities) {
-      const seenWorkers = new Set<string>();
-      const pushActivity = (act: ActiveWorkerActivity) => {
-        if (seenWorkers.has(act.taskId)) return;
-        seenWorkers.add(act.taskId);
-        const elapsed = formatActivityElapsed(act.startedAt, nowMs);
-        const action = act.currentAction
-          ? truncateSingleLine(act.currentAction, 64)
-          : act.recentOutput
-            ? truncateSingleLine(act.recentOutput, 64)
-            : "working...";
-        const stalledTag = act.stalled ? " [stalled?]" : "";
-        liveLines.push(
-          `  ▶ ${act.taskId}${elapsed ? ` (${elapsed})` : ""} ${action}${stalledTag}`,
-        );
-      };
-      for (const t of tasks) {
-        if (t.status === "running" && activities[t.id]) {
-          pushActivity(activities[t.id]);
-        }
-      }
-      for (const act of Object.values(activities)) {
-        pushActivity(act);
-      }
-    }
-
-    if (liveLines.length <= MAX_WIDGET_LIVE_LINES) {
-      lines.push(...liveLines);
-    } else {
-      const shown = MAX_WIDGET_LIVE_LINES - 1;
-      lines.push(...liveLines.slice(0, shown));
-      lines.push(`  … (+${liveLines.length - shown} more active)`);
-    }
-  }
-
-  return lines;
-}
-
-const MAX_SUMMARY_OWNED_PATHS = 2;
-const MAX_SUMMARY_BULLETS = 5;
-
-interface TaskWaveGroup {
-  wave: number;
-  fallback: boolean;
-  tasks: ScoutTaskDraft[];
-}
-
-function computeTaskWaves(tasks: readonly ScoutTaskDraft[]): TaskWaveGroup[] {
-  if (tasks.length === 0) return [];
-  const waves: TaskWaveGroup[] = [];
-  const resolvedIds = new Set<string>();
-  const remaining = new Set<number>(tasks.map((_, i) => i));
-
-  let waveNum = 0;
-  while (remaining.size > 0) {
-    const waveIndices: number[] = [];
-    for (const idx of remaining) {
-      const task = tasks[idx];
-      const ready =
-        waveNum === 0
-          ? task.dependsOn.length === 0
-          : task.dependsOn.every((dep) => resolvedIds.has(dep));
-      if (ready) waveIndices.push(idx);
-    }
-    if (waveIndices.length === 0) break;
-
-    const waveTasks: ScoutTaskDraft[] = [];
-    for (const idx of waveIndices) {
-      remaining.delete(idx);
-      waveTasks.push(tasks[idx]);
-      resolvedIds.add(tasks[idx].id);
-    }
-    waves.push({ wave: waveNum, fallback: false, tasks: waveTasks });
-    waveNum++;
-  }
-
-  if (remaining.size > 0) {
-    waves.push({
-      wave: waveNum,
-      fallback: true,
-      tasks: [...remaining].map((idx) => tasks[idx]),
-    });
-  }
-
-  return waves;
-}
-
 function formatCompactOwnedPaths(
   paths: readonly string[],
-  maxShown = MAX_SUMMARY_OWNED_PATHS,
+  maxShown = 2,
 ): string {
   if (paths.length === 0) return "(none)";
   if (paths.length <= maxShown) return paths.join(", ");
   return `${paths.slice(0, maxShown).join(", ")} (+${paths.length - maxShown} more)`;
-}
-
-function appendCappedBulletSection(
-  lines: string[],
-  heading: string,
-  items: readonly string[],
-  maxItems = MAX_SUMMARY_BULLETS,
-): void {
-  if (items.length === 0) return;
-  lines.push("", `${heading}:`);
-  for (const item of items.slice(0, maxItems)) {
-    lines.push(`  - ${item}`);
-  }
-  if (items.length > maxItems) {
-    lines.push(`  ... (+${items.length - maxItems} more)`);
-  }
-}
-
-export function formatContractReviewSummary(draft: ScoutDraft): string {
-  const lines: string[] = [];
-
-  if (!draft.swarmRecommendation.recommended) {
-    lines.push(
-      `[WARNING] Swarm NOT recommended: ${draft.swarmRecommendation.rationale}`,
-      "",
-    );
-  } else {
-    lines.push(
-      `Swarm recommended: ${draft.swarmRecommendation.rationale}`,
-      "",
-    );
-  }
-
-  if (draft.tasks.length === 0) {
-    lines.push("Tasks (0): (none)");
-  } else {
-    lines.push(`Tasks (${draft.tasks.length}):`);
-    for (const group of computeTaskWaves(draft.tasks)) {
-      lines.push(
-        group.fallback
-          ? `  Wave ${group.wave} (unresolved deps):`
-          : `  Wave ${group.wave}:`,
-      );
-      for (const t of group.tasks) {
-        const flags: string[] = [];
-        if (t.complexity) flags.push(`complexity=${t.complexity}`);
-        if (t.risk) flags.push(`risk=${t.risk}`);
-        if (t.skipPerMergeVerify) flags.push("skipPerMergeVerify");
-        if (t.skipVerifier) flags.push("skipVerifier");
-        const flagStr = flags.length > 0 ? ` [${flags.join(", ")}]` : "";
-        lines.push(`    - ${t.id}: ${t.title}${flagStr}`);
-
-        const detailParts: string[] = [];
-        if ((group.wave > 0 || group.fallback) && t.dependsOn.length > 0) {
-          detailParts.push(`deps: ${t.dependsOn.join(", ")}`);
-        }
-        detailParts.push(`paths: ${formatCompactOwnedPaths(t.ownedPaths)}`);
-        lines.push(`      ${detailParts.join(" | ")}`);
-      }
-    }
-  }
-
-  lines.push(
-    "",
-    `Per-merge verify: ${draft.suggestedPerMergeVerifyCommands.length > 0 ? draft.suggestedPerMergeVerifyCommands.join(" && ") : "(none)"}`,
-    `Final verify: ${draft.suggestedFinalVerifyCommands.length > 0 ? draft.suggestedFinalVerifyCommands.join(" && ") : "(none)"}`,
-  );
-
-  if (draft.suggestedWorktreeSetupCommand) {
-    lines.push(`Worktree setup: ${draft.suggestedWorktreeSetupCommand}`);
-  }
-  if (
-    draft.suggestedPreserveVerifyCachePaths &&
-    draft.suggestedPreserveVerifyCachePaths.length > 0
-  ) {
-    lines.push(
-      `Preserve verify caches: ${draft.suggestedPreserveVerifyCachePaths.join(", ")}`,
-    );
-  }
-
-  appendCappedBulletSection(lines, "Assumptions", draft.assumptions);
-  appendCappedBulletSection(lines, "Risks", draft.risks);
-
-  const contractBytes = Buffer.byteLength(draft.contractsMarkdown, "utf8");
-  const contractLineCount = draft.contractsMarkdown
-    .replace(/\r\n/g, "\n")
-    .trimEnd()
-    .split("\n").length;
-  const excerpt = formatContractsExcerpt(draft.contractsMarkdown);
-  lines.push(
-    "",
-    `contracts.md (${pluralize(contractLineCount, "line")}, ${contractBytes} bytes):`,
-  );
-  if (excerpt.text.length === 0) {
-    lines.push("  (empty)");
-  } else {
-    for (const l of excerpt.text.split("\n")) {
-      lines.push(l.length > 0 ? `  ${l}` : "");
-    }
-  }
-  if (excerpt.abridged) {
-    lines.push("  (excerpt — choose [View full contracts.md] to read everything)");
-  }
-
-  return lines.join("\n");
-}
-
-const CONTRACTS_EXCERPT_MAX_LINES = 40;
-const CONTRACTS_EXCERPT_SECTION_LINES = 4;
-
-/**
- * Builds a readable excerpt of `contracts.md`. Short contracts are shown in
- * full (blank runs collapsed); long ones are condensed to every heading plus
- * the first few content lines of each section, capped at `maxLines`.
- */
-export function formatContractsExcerpt(
-  markdown: string,
-  opts?: { maxLines?: number; sectionLines?: number },
-): { text: string; abridged: boolean } {
-  const maxLines = opts?.maxLines ?? CONTRACTS_EXCERPT_MAX_LINES;
-  const sectionLines = opts?.sectionLines ?? CONTRACTS_EXCERPT_SECTION_LINES;
-  const lines = markdown
-    .replace(/\r\n/g, "\n")
-    .split("\n")
-    .map((l) => l.replace(/\s+$/, ""));
-  const nonBlank = lines.filter((l) => l.trim().length > 0).length;
-
-  let out: string[] = [];
-  let abridged = false;
-  if (nonBlank <= maxLines) {
-    let prevBlank = true;
-    for (const l of lines) {
-      if (l.trim().length === 0) {
-        if (!prevBlank) out.push("");
-        prevBlank = true;
-        continue;
-      }
-      out.push(l);
-      prevBlank = false;
-    }
-    while (out.length > 0 && out[out.length - 1] === "") out.pop();
-  } else {
-    abridged = true;
-    let inFence = false;
-    let shownInSection = 0;
-    let elided = false;
-    const flushElided = () => {
-      if (elided) out.push("  …");
-      elided = false;
-    };
-    for (const l of lines) {
-      const t = l.trim();
-      if (/^(```|~~~)/.test(t)) {
-        inFence = !inFence;
-        continue;
-      }
-      if (!inFence && /^#{1,6}\s/.test(t)) {
-        flushElided();
-        out.push(t);
-        shownInSection = 0;
-        continue;
-      }
-      if (t.length === 0) continue;
-      if (shownInSection < sectionLines) {
-        out.push(inFence ? `    ${t}` : l);
-        shownInSection++;
-      } else {
-        elided = true;
-      }
-    }
-    flushElided();
-  }
-
-  if (out.length > maxLines) {
-    const hidden = out.length - maxLines;
-    out = out.slice(0, maxLines);
-    out.push(`… (+${pluralize(hidden, "more line", "more lines")})`);
-    abridged = true;
-  }
-  return { text: out.join("\n"), abridged };
-}
-
-export function formatProposalsList(
-  diagnostics: readonly ProposalSpliceDiagnostics[],
-): string {
-  if (diagnostics.length === 0) {
-    return "No task proposals found.";
-  }
-
-  const pendingCount = diagnostics.filter(
-    (d) => d.proposal.status === "pending",
-  ).length;
-  const lines: string[] = [
-    `Task proposals (${diagnostics.length} total, ${pendingCount} pending):`,
-  ];
-
-  for (const diag of diagnostics) {
-    const p = diag.proposal;
-    const admittedSuffix = p.admittedTaskId ? ` -> task ${p.admittedTaskId}` : "";
-    lines.push(
-      `  - ${p.id} [${p.status}] ${p.title} (by ${p.proposedByTaskId}#${p.proposedByAttempt}${admittedSuffix})`,
-    );
-    lines.push(
-      `    Paths: ${p.ownedPaths.length > 0 ? p.ownedPaths.join(", ") : "(none)"}`,
-    );
-    lines.push(
-      `    Deps: ${p.dependsOn.length > 0 ? p.dependsOn.join(", ") : "(none)"}`,
-    );
-
-    const hasBlocksInfo =
-      (p.blocks && p.blocks.length > 0) ||
-      diag.spliceableBlocks.length > 0 ||
-      diag.nonSpliceableBlocks.length > 0 ||
-      (diag.missingBlocks && diag.missingBlocks.length > 0);
-    if (hasBlocksInfo) {
-      const requested =
-        p.blocks && p.blocks.length > 0 ? p.blocks.join(", ") : "(none)";
-      lines.push(`    Blocks: ${requested}`);
-    }
-    if (diag.spliceableBlocks.length > 0) {
-      lines.push(
-        `    Spliceable blocks (held): ${diag.spliceableBlocks.join(", ")}`,
-      );
-    }
-    if (diag.nonSpliceableBlocks.length > 0) {
-      const formatted = diag.nonSpliceableBlocks
-        .map((t) => `${t.taskId} (${t.status}${t.leaseHeld ? ", leased" : ""})`)
-        .join(", ");
-      lines.push(
-        `    [WARNING] Non-spliceable blocks: ${formatted} — override blocks/dependsOn via troop_update(approveProposals) when approving`,
-      );
-    }
-    if (diag.missingBlocks && diag.missingBlocks.length > 0) {
-      lines.push(
-        `    [WARNING] Missing block targets: ${diag.missingBlocks.join(", ")}`,
-      );
-    }
-
-    lines.push(`    Rationale: ${p.rationale}`);
-    if (p.acceptanceCriteria.length > 0) {
-      lines.push(`    Criteria: ${p.acceptanceCriteria.join("; ")}`);
-    }
-    if (p.status === "rejected" && p.rejectionReason) {
-      lines.push(`    Rejection reason: ${p.rejectionReason}`);
-    } else if (p.status === "discarded" && p.rejectionReason) {
-      lines.push(`    Discard reason: ${p.rejectionReason}`);
-    }
-  }
-
-  if (pendingCount > 0) {
-    lines.push(
-      "",
-      'Actions: ask Pi to approve/reject pending proposals via troop_update (e.g. "approve proposal <id>")',
-    );
-  }
-
-  return lines.join("\n");
-}
-
-const MAX_AMENDMENT_DIFF_DISPLAY_CHARS = 8192;
-
-export function formatAmendmentDraft(
-  draft: ContractAmendmentDraft,
-  staleTaskIds: readonly string[],
-): string {
-  const lines: string[] = [
-    "Contract Amendment Draft",
-    `Summary: ${draft.summary}`,
-    `Amended contracts.md: ${Buffer.byteLength(draft.amendedContractsMarkdown, "utf8")} bytes`,
-  ];
-
-  if (
-    draft.contractsUnifiedDiff &&
-    draft.contractsUnifiedDiff.trim().length > 0
-  ) {
-    const rawDiff = draft.contractsUnifiedDiff.trimEnd();
-    const displayDiff =
-      rawDiff.length > MAX_AMENDMENT_DIFF_DISPLAY_CHARS
-        ? `${rawDiff.slice(0, MAX_AMENDMENT_DIFF_DISPLAY_CHARS)}\n... [diff truncated]`
-        : rawDiff;
-    lines.push("", "Contract diff:", displayDiff);
-  }
-
-  if (draft.reconciliationTasks.length > 0) {
-    lines.push("", `Reconciliation tasks (${draft.reconciliationTasks.length}):`);
-    for (const t of draft.reconciliationTasks) {
-      const deps =
-        t.dependsOn.length > 0 ? `deps: ${t.dependsOn.join(",")}` : "wave-0";
-      lines.push(
-        `  - ${t.id}: ${t.title} (${deps}) -> ${t.ownedPaths.join(", ")}`,
-      );
-    }
-  } else {
-    lines.push("", "Reconciliation tasks: (none)");
-  }
-
-  const dispByTask = new Map(
-    draft.staleTaskDispositions.map((d) => [d.taskId, d]),
-  );
-  const orderedStaleIds = [
-    ...new Set([
-      ...staleTaskIds,
-      ...draft.staleTaskDispositions.map((d) => d.taskId),
-    ]),
-  ];
-
-  if (orderedStaleIds.length > 0) {
-    lines.push("", `Stale in-progress tasks (${orderedStaleIds.length}):`);
-    for (const taskId of orderedStaleIds) {
-      const disp = dispByTask.get(taskId);
-      if (disp) {
-        lines.push(`  - ${taskId}: [${disp.action}] ${disp.rationale}`);
-      } else {
-        lines.push(
-          `  - ${taskId}: [reset (default)] not whitelisted — will reset cleanly to amended integration`,
-        );
-      }
-    }
-  } else {
-    lines.push("", "Stale in-progress tasks: (none)");
-  }
-
-  return lines.join("\n");
-}
-
-export function formatAmendmentApplied(result: ApplyAmendmentResult): string {
-  const lines: string[] = [
-    `Applied contract amendment for run ${result.run.id}: now at Contract v${result.run.contractVersion} (${shortSha(result.run.contractSha256)}).`,
-    `Resolved contract blockers: ${result.resolvedBlockersCount}`,
-    `Added reconciliation tasks (${result.addedTasks.length}): ${result.addedTasks.length > 0 ? result.addedTasks.map((t) => `${t.id} (${t.title})`).join(", ") : "(none)"}`,
-    `Whitelisted stale tasks (${result.whitelistedTaskIds.length}): ${result.whitelistedTaskIds.length > 0 ? result.whitelistedTaskIds.join(", ") : "(none)"}`,
-    `Reset stale tasks (${result.resetTaskIds.length}): ${result.resetTaskIds.length > 0 ? result.resetTaskIds.join(", ") : "(none)"}`,
-    'Next: /troop status  |  troop_control(action="resume") or troop_update(resume: true)',
-  ];
-  return lines.join("\n");
 }
 
 function formatConfigDisplayValue(key: ConfigurableKey, value: unknown): string {
@@ -1047,22 +465,9 @@ function formatConfigDisplayValue(key: ConfigurableKey, value: unknown): string 
     return "(unlimited)";
   }
   if (key === "complexityModels") {
-    if (typeof value === "string") {
-      return value.trim().length > 0 ? value : "(none)";
-    }
-    if (value && typeof value === "object" && !Array.isArray(value)) {
-      const entries = Object.entries(
-        value as Record<string, { model?: string; thinking?: string } | undefined>,
-      )
-        .filter(([, spec]) => spec && (spec.model || spec.thinking))
-        .map(([tier, spec]) => {
-          const m = spec?.model ?? "(inherit)";
-          const t = spec?.thinking ? `:${spec.thinking}` : "";
-          return `${tier}=${m}${t}`;
-        });
-      return entries.length > 0 ? entries.join(", ") : "(none)";
-    }
-    return "(none)";
+    return typeof value === "string" && value.trim().length > 0
+      ? value
+      : "(none)";
   }
   if (key === "worktreeSetupCommand") {
     return typeof value === "string" && value.length > 0 ? value : "(none)";
@@ -1490,6 +895,29 @@ function summarizeAuditEvent(ev: TroopEvent): {
         summary: parts.length > 0 ? parts.join(" | ") : "mutated",
       };
     }
+    case "run_applied": {
+      const strategy = ev.strategyUsed ?? ev.mode ?? "auto";
+      const branch =
+        strategy === "branch"
+          ? (ev.branchName ?? ev.targetBranch)
+          : (ev.targetBranch ?? ev.branchName);
+      const pre = ev.preApplyHeadSha ? shortSha(ev.preApplyHeadSha) : undefined;
+      const post = ev.appliedHeadSha ? shortSha(ev.appliedHeadSha) : undefined;
+      const range =
+        pre && post ? ` (${pre}..${post})` : post ? ` @ ${post}` : "";
+      const reason = ev.fallbackReason
+        ? ` — ${truncateSingleLine(ev.fallbackReason, 100)}`
+        : "";
+      return {
+        summary: `${strategy}${branch ? ` -> ${branch}` : ""}${range}${reason}`,
+      };
+    }
+    case "run_undone": {
+      const from = ev.revertedFromSha ? shortSha(ev.revertedFromSha) : "unknown";
+      const to = ev.restoredHeadSha ? shortSha(ev.restoredHeadSha) : "unknown";
+      const branch = ev.branchName ? ` on ${ev.branchName}` : "";
+      return { summary: `${from} -> ${to}${branch}` };
+    }
     case "error":
       return {
         taskId: ev.taskId,
@@ -1497,53 +925,6 @@ function summarizeAuditEvent(ev: TroopEvent): {
       };
     default: {
       const unknownEv = ev as unknown as Record<string, unknown>;
-      if (unknownEv.type === "run_applied") {
-        const strategy =
-          typeof unknownEv.strategyUsed === "string"
-            ? unknownEv.strategyUsed
-            : typeof unknownEv.mode === "string"
-              ? unknownEv.mode
-              : "auto";
-        const branch =
-          typeof unknownEv.targetBranch === "string"
-            ? unknownEv.targetBranch
-            : typeof unknownEv.branchName === "string"
-              ? unknownEv.branchName
-              : undefined;
-        const pre =
-          typeof unknownEv.preApplyHeadSha === "string"
-            ? shortSha(unknownEv.preApplyHeadSha)
-            : undefined;
-        const post =
-          typeof unknownEv.appliedHeadSha === "string"
-            ? shortSha(unknownEv.appliedHeadSha)
-            : undefined;
-        const range = pre && post ? ` (${pre}..${post})` : post ? ` @ ${post}` : "";
-        const reason =
-          typeof unknownEv.fallbackReason === "string"
-            ? ` — ${truncateSingleLine(unknownEv.fallbackReason, 100)}`
-            : "";
-        return {
-          summary: `${strategy}${branch ? ` -> ${branch}` : ""}${range}${reason}`,
-        };
-      }
-      if (unknownEv.type === "run_undone") {
-        const from =
-          typeof unknownEv.revertedFromSha === "string"
-            ? shortSha(unknownEv.revertedFromSha)
-            : "unknown";
-        const to =
-          typeof unknownEv.restoredHeadSha === "string"
-            ? shortSha(unknownEv.restoredHeadSha)
-            : "unknown";
-        const branch =
-          typeof unknownEv.branchName === "string"
-            ? ` on ${unknownEv.branchName}`
-            : "";
-        return {
-          summary: `${from} -> ${to}${branch}`,
-        };
-      }
       const taskId =
         typeof unknownEv.taskId === "string" && unknownEv.taskId.length > 0
           ? unknownEv.taskId

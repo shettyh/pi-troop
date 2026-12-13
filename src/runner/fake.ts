@@ -106,7 +106,6 @@ export class FakeRunnerAdapter implements RunnerAdapter {
     req: SpawnRequest,
     handle: FakeRunHandle,
   ) => void | Promise<void>;
-  private spawnError?: Error;
   private nextRunSeq = 1;
   private readonly runs = new Map<string, FakeRunRecord>();
   private readonly requestIdToRunId = new Map<string, string>();
@@ -123,18 +122,6 @@ export class FakeRunnerAdapter implements RunnerAdapter {
 
   setAvailable(available: boolean): void {
     this.available = available;
-  }
-
-  setSpawnError(err: Error | undefined): void {
-    this.spawnError = err;
-  }
-
-  setOnSpawn(
-    handler:
-      | ((req: SpawnRequest, handle: FakeRunHandle) => void | Promise<void>)
-      | undefined,
-  ): void {
-    this.onSpawnHandler = handler;
   }
 
   /**
@@ -191,13 +178,6 @@ export class FakeRunnerAdapter implements RunnerAdapter {
     return this.setRunState(seed.runId, seed);
   }
 
-  /**
-   * Registers an additional requestId alias for `status("rpc-spawn-<reqId>")` lookups.
-   */
-  registerRequestAlias(requestId: string, runId: string): void {
-    this.requestIdToRunId.set(requestId, runId);
-  }
-
   enqueueScript(script: FakeRunScript, agent?: TroopRole): void {
     if (agent) {
       const list = this.agentScripts.get(agent) ?? [];
@@ -215,9 +195,6 @@ export class FakeRunnerAdapter implements RunnerAdapter {
   async spawn(req: SpawnRequest): Promise<{ runId: string }> {
     if (!this.available) {
       throw new Error("FakeRunnerAdapter is unavailable");
-    }
-    if (this.spawnError) {
-      throw this.spawnError;
     }
 
     const clonedReq: SpawnRequest = { ...req };
@@ -308,16 +285,8 @@ export class FakeRunnerAdapter implements RunnerAdapter {
     return this.createHandle(record);
   }
 
-  getLastRequest(): SpawnRequest | undefined {
-    return this.requests[this.requests.length - 1];
-  }
-
   getRequestsForAgent(agent: TroopRole): SpawnRequest[] {
     return this.requests.filter((r) => r.agent === agent);
-  }
-
-  getRequestsForNode(nodeId: string): SpawnRequest[] {
-    return this.requests.filter((r) => r.nodeId === nodeId);
   }
 
   emitStarted(runId: string): void {

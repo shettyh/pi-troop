@@ -565,7 +565,7 @@ export const contractAmendmentScenario: DogfoodScenario = {
   id: "contract-amendment",
   title: "Multi-Tenant Session Auth with Mid-Run Contract Amendment",
   description:
-    "Exercises mid-run `contract_blocker` escalation, `draftAmendment` + `applyAmendment` (bumping contract v1 -> v2, resetting stale downstream work in `queued_for_merge`, and adding reconciliation task `t_rec_1`), followed by resume and hidden acceptance grading.",
+    "Exercises mid-run `contract_blocker` escalation and `mutateDag` (`amendContracts`: bumping contract v1 -> v2, resetting stale downstream work in `queued_for_merge`, and adding reconciliation task `t_rec_1`), followed by resume and hidden acceptance grading.",
   category: "parallel",
   expectedSwarmRecommended: true,
   expectedMinParallelism: 1.3,
@@ -677,8 +677,6 @@ export const contractAmendmentScenario: DogfoodScenario = {
     },
     amendments: [
       {
-        guidance:
-          "Add required non-empty tenantId: string to SessionToken and CreateSessionInput in src/types.ts, add reconciliation task t_rec_1 to update src/types.ts and test/types.test.ts, and reset stale v1 downstream task t2.",
         draft: {
           summary: "Add required tenantId: string to SessionToken and CreateSessionInput",
           amendedContractsMarkdown: [

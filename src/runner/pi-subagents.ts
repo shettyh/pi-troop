@@ -1,7 +1,4 @@
-import {
-  resolvePreferredWorkerExecutionMode,
-  type ResolveWorkerExecutionModeOptions,
-} from "../config.ts";
+import { resolvePreferredWorkerExecutionMode } from "../config.ts";
 import type {
   RunUsage,
   RunnerAdapter,
@@ -17,8 +14,10 @@ import {
 } from "../user-config.ts";
 import {
   dispatchRunnerEvent,
+  formatToolActionSummary,
   normalizeToolBudget,
   resolveEffectiveSubagentTimeoutMs,
+  sanitizeSingleLine,
   stripRpcSpawnPrefix,
   type PiLike,
 } from "./common.ts";
@@ -32,24 +31,15 @@ import {
   SUBAGENT_RPC_REPLY_EVENT_PREFIX,
   SUBAGENT_RPC_REQUEST_EVENT,
 } from "./pi-subagents-rpc.ts";
+import { mapRpcUsage } from "./pi-subagents-rpc-protocol.ts";
 
-export {
-  resolvePreferredWorkerExecutionMode,
-  type ResolveWorkerExecutionModeOptions,
-};
 export type { PiEventBus, PiLike } from "./common.ts";
 export {
-  EXTERNAL_RUNS_REGISTRY_KEY,
   EXTERNAL_RUNS_REGISTRY_SYMBOL,
-  EXTERNAL_RUNS_REGISTRY_VERSION,
   FleetRunsPublisher,
   resolveFleetSessionId,
-  type ExternalRunRecord,
-  type ExternalRunState,
-  type SessionManagerLike,
 } from "./fleet-publisher.ts";
 export {
-  PiSubagentsRpcClient,
   SUBAGENT_RPC_READY_EVENT,
   SUBAGENT_RPC_REPLY_EVENT_PREFIX,
   SUBAGENT_RPC_REQUEST_EVENT,
@@ -59,8 +49,6 @@ export {
   buildTroopRuntimeRoleDefinitions,
   registerTroopRuntimeRoles,
   resolveTroopWorkerToolsPath,
-  type RegisterTroopRuntimeRolesOptions,
-  type RuntimeAgentDefinition,
   type RuntimeAgentRegisterPayload,
   type RuntimeRolesRegistrationResult,
 } from "./runtime-roles.ts";
@@ -197,44 +185,6 @@ export function buildDelegationRequest(
   }
 
   return payload;
-}
-
-function mapDelegationUsage(
-  raw: DelegationRawUsage | undefined,
-): RunUsage | undefined {
-  if (!raw || typeof raw !== "object") return undefined;
-  const finite = (v: unknown) =>
-    typeof v === "number" && Number.isFinite(v) ? v : undefined;
-  const usage: RunUsage = {
-    inputTokens: finite(raw.input) ?? 0,
-    outputTokens: finite(raw.output) ?? 0,
-    costUsd: finite(raw.cost) ?? 0,
-  };
-  const cacheRead = finite(raw.cacheRead);
-  const cacheWrite = finite(raw.cacheWrite);
-  const turns = finite(raw.turns);
-  if (cacheRead !== undefined) usage.cacheReadTokens = cacheRead;
-  if (cacheWrite !== undefined) usage.cacheWriteTokens = cacheWrite;
-  if (turns !== undefined) usage.turns = turns;
-  return usage;
-}
-
-function sanitizeSingleLine(raw: string, maxLen = 120): string {
-  const collapsed = raw.replace(/\s+/g, " ").trim();
-  if (collapsed.length <= maxLen) return collapsed;
-  return `${collapsed.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
-}
-
-function formatToolActionSummary(
-  toolName: string | undefined,
-  toolArgs: string | undefined,
-): string | undefined {
-  if (!toolName) return undefined;
-  const cleanArgs =
-    typeof toolArgs === "string" ? sanitizeSingleLine(toolArgs, 100) : "";
-  if (!cleanArgs) return sanitizeSingleLine(toolName, 120);
-  const sep = toolName.toLowerCase() === "bash" ? ": " : " ";
-  return sanitizeSingleLine(`${toolName}${sep}${cleanArgs}`, 120);
 }
 
 function formatDelegationFailure(
@@ -511,7 +461,7 @@ export class PiSubagentsAdapter implements RunnerAdapter {
     }
 
     entry.state = "running";
-    const usage = mapDelegationUsage(ev.usage);
+    const usage = mapRpcUsage(ev.usage);
     if (usage) entry.usage = usage;
 
     const toolName =
@@ -553,7 +503,7 @@ export class PiSubagentsAdapter implements RunnerAdapter {
     }
 
     entry.terminal = true;
-    const usage = mapDelegationUsage(ev.usage);
+    const usage = mapRpcUsage(ev.usage);
     if (usage) entry.usage = usage;
 
     const status = typeof ev.status === "string" ? ev.status : "failed";

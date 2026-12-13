@@ -20,6 +20,7 @@ import type {
   TaskInspection,
   TroopEvent,
   TroopRole,
+  UndoApplyResult,
 } from "../types.ts";
 import type { UserConfigOptions } from "../user-config.ts";
 import type {
@@ -29,24 +30,8 @@ import type {
   DiffStatAndPatchResult,
 } from "../worktree.ts";
 
-export type ApplyIntegrationModeWithAuto = ApplyIntegrationMode;
-
 export type ApplyIntegrationResultLike = ApplyIntegrationResult;
-
-export interface UndoIntegrationResultLike {
-  ok: boolean;
-  revertedFromSha?: string;
-  restoredHeadSha?: string;
-  branchName?: string;
-  error?: string;
-  manualCommand?: string;
-}
-
-export interface SteerTaskResultLike {
-  mode: "live" | "retry_with_note" | "queued_note";
-  taskId: string;
-  message: string;
-}
+export type UndoIntegrationResultLike = UndoApplyResult;
 
 export interface TroopCompletionSummaryTaskLike {
   id: string;
@@ -130,17 +115,16 @@ export interface TroopControllerLike {
   }): BlackboardEntry[];
   diff(taskId?: string): Promise<DiffStatAndPatchResult>;
   apply(
-    mode: ApplyIntegrationModeWithAuto,
+    mode: ApplyIntegrationMode,
     branchName?: string,
-  ): Promise<ApplyIntegrationResultLike>;
-  undo?(): Promise<UndoIntegrationResultLike>;
+  ): Promise<ApplyIntegrationResult>;
+  undo?(): Promise<UndoApplyResult>;
   getCompletionSummary?(): Promise<TroopCompletionSummaryLike>;
   abort(): Promise<unknown>;
   clean(opts?: { deleteBranches?: boolean }): Promise<void>;
   getSnapshot(): TroopStatusSnapshot;
   inspectTask(taskId: string): TaskInspection;
   getRecentAuditEvents(limit?: number): TroopEvent[];
-  getLastDiagnostic(): string | undefined;
   shutdown(): Promise<void>;
 }
 

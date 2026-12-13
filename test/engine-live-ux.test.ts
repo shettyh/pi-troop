@@ -8,7 +8,11 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, it } from "node:test";
 import { promisify } from "node:util";
 import { resolvePreferredWorkerExecutionMode } from "../src/config.ts";
-import { TroopController } from "../src/controller.ts";
+import {
+  TroopController,
+  type CreateFromPlanInput,
+  type CreateFromPlanTaskInput,
+} from "../src/controller.ts";
 import { buildCleanGitEnv } from "../src/io.ts";
 import { FakeRunnerAdapter, type FakeRunHandle } from "../src/runner/fake.ts";
 import {
@@ -19,7 +23,7 @@ import {
   type PiLike,
 } from "../src/runner/pi-subagents.ts";
 import { TroopStore, listRuns } from "../src/store.ts";
-import type { ScoutDraft, VerifierVerdict } from "../src/types.ts";
+import type { VerifierVerdict } from "../src/types.ts";
 import {
   WorktreeManager,
   applyIntegration,
@@ -94,15 +98,15 @@ function passVerdict(): VerifierVerdict {
   return { pass: true, blockers: [], nonBlockingNotes: [] };
 }
 
-function makeSimpleDraft(tasks: ScoutDraft["tasks"]): ScoutDraft {
+function makeSimplePlan(
+  goal: string,
+  tasks: CreateFromPlanTaskInput[],
+  contractsMarkdown = "# Contract\n\n- Keep exports typed and clean.\n",
+): CreateFromPlanInput {
   return {
-    swarmRecommendation: { recommended: true, rationale: "Independent work" },
-    contractsMarkdown: "# Contract\n\n- Keep exports typed and clean.\n",
+    goal,
+    contractsMarkdown,
     tasks,
-    suggestedPerMergeVerifyCommands: [],
-    suggestedFinalVerifyCommands: [],
-    assumptions: [],
-    risks: [],
   };
 }
 
@@ -252,7 +256,7 @@ describe("SQLite additive migration & targetBranch capture", () => {
     const wm1 = await WorktreeManager.create(repo.root, {
       cacheRoot: repo.cacheRoot,
     });
-    const draft = makeSimpleDraft([
+    const tasks: CreateFromPlanTaskInput[] = [
       {
         id: "t1",
         title: "Edit a",
@@ -261,15 +265,17 @@ describe("SQLite additive migration & targetBranch capture", () => {
         ownedPaths: ["src/a.ts"],
         acceptanceCriteria: ["a updated"],
       },
-    ]);
+    ];
 
     const runner1 = new FakeRunnerAdapter();
-    runner1.enqueueScript({ kind: "complete", structuredOutput: draft }, "troop-scout");
-    const { controller: c1 } = await TroopController.startScout("Named branch run", {
-      repoRoot: repo.root,
-      worktreeManager: wm1,
-      runner: runner1,
-    });
+    const c1 = await TroopController.createFromPlan(
+      makeSimplePlan("Named branch run", tasks),
+      {
+        repoRoot: repo.root,
+        worktreeManager: wm1,
+        runner: runner1,
+      },
+    );
     controllersToClose.push(c1);
     assert.equal(c1.getSnapshot().run.targetBranch, "main");
     await c1.abort();
@@ -280,12 +286,14 @@ describe("SQLite additive migration & targetBranch capture", () => {
       cacheRoot: repo.cacheRoot,
     });
     const runner2 = new FakeRunnerAdapter();
-    runner2.enqueueScript({ kind: "complete", structuredOutput: draft }, "troop-scout");
-    const { controller: c2 } = await TroopController.startScout("Detached run", {
-      repoRoot: repo.root,
-      worktreeManager: wm2,
-      runner: runner2,
-    });
+    const c2 = await TroopController.createFromPlan(
+      makeSimplePlan("Detached run", tasks),
+      {
+        repoRoot: repo.root,
+        worktreeManager: wm2,
+        runner: runner2,
+      },
+    );
     controllersToClose.push(c2);
     assert.equal(c2.getSnapshot().run.targetBranch, undefined);
     await c2.abort();
@@ -300,7 +308,7 @@ describe("Smart landing apply('auto') & safe undo()", () => {
     const wm = await WorktreeManager.create(repo.root, {
       cacheRoot: repo.cacheRoot,
     });
-    const draft = makeSimpleDraft([
+    const plan = makeSimplePlan("Update a", [
       {
         id: "t1",
         title: "Update a.ts",
@@ -313,10 +321,6 @@ describe("Smart landing apply('auto') & safe undo()", () => {
 
     const runner = new FakeRunnerAdapter({
       onSpawn: async (req, handle) => {
-        if (req.agent === "troop-scout") {
-          handle.complete({ structuredOutput: draft });
-          return;
-        }
         if (req.agent === "troop-worker") {
           await fs.writeFile(path.join(req.cwd, "src/a.ts"), newAContent);
           handle.complete({ output: "Updated src/a.ts" });
@@ -328,13 +332,12 @@ describe("Smart landing apply('auto') & safe undo()", () => {
       },
     });
 
-    const { controller } = await TroopController.startScout("Update a", {
+    const controller = await TroopController.createFromPlan(plan, {
       repoRoot: repo.root,
       worktreeManager: wm,
       runner,
     });
     controllersToClose.push(controller);
-    await controller.approveAndFreeze(draft);
     const settled = await controller.waitUntilSettled();
     assert.equal(settled.status, "completed");
     return controller;
@@ -566,7 +569,7 @@ describe("Smart landing apply('auto') & safe undo()", () => {
     const wm = await WorktreeManager.create(repo.root, {
       cacheRoot: repo.cacheRoot,
     });
-    const draft = makeSimpleDraft([
+    const plan = makeSimplePlan("Update a & delete b", [
       {
         id: "t1",
         title: "Update a and delete b",
@@ -578,10 +581,6 @@ describe("Smart landing apply('auto') & safe undo()", () => {
     ]);
     const runner = new FakeRunnerAdapter({
       onSpawn: async (req, handle) => {
-        if (req.agent === "troop-scout") {
-          handle.complete({ structuredOutput: draft });
-          return;
-        }
         if (req.agent === "troop-worker") {
           await fs.writeFile(path.join(req.cwd, "src/a.ts"), "export const a = 42;\n");
           await fs.rm(path.join(req.cwd, "src/b.ts"));
@@ -593,13 +592,12 @@ describe("Smart landing apply('auto') & safe undo()", () => {
         }
       },
     });
-    const { controller: ctrl } = await TroopController.startScout("Update a & delete b", {
+    const ctrl = await TroopController.createFromPlan(plan, {
       repoRoot: repo.root,
       worktreeManager: wm,
       runner,
     });
     controllersToClose.push(ctrl);
-    await ctrl.approveAndFreeze(draft);
     assert.equal((await ctrl.waitUntilSettled()).status, "completed");
 
     const applyRes = await ctrl.apply("auto");
@@ -642,24 +640,24 @@ describe("Smart landing apply('auto') & safe undo()", () => {
     );
   });
 
-  it("stacks follow-up wave on unapplied baseRef with warm followupContext, lands Wave 1 + Wave 2 together, and undoes to preApplyHeadSha", async () => {
+  it("stacks follow-up wave on unapplied baseRef, lands Wave 1 + Wave 2 together, and undoes to preApplyHeadSha", async () => {
     const repo = await createTempGitRepo();
 
-    // Wave 1: completes src/a.ts -> a = 10, lands on fallback branch because user has a tracked WIP edit
+    // Wave 1: completes src/a.ts -> a = 10, lands on fallback branch because user has an overlapping WIP edit on src/a.ts
     const ctrl1 = await runSingleTaskToCompletion(repo, "export const a = 10;\n");
-    const origReadme = await fs.readFile(path.join(repo.root, "README.md"), "utf8");
-    await fs.writeFile(path.join(repo.root, "README.md"), "# Temp WIP\n");
+    const origA = await fs.readFile(path.join(repo.root, "src/a.ts"), "utf8");
+    await fs.writeFile(path.join(repo.root, "src/a.ts"), "export const a = 999; // temp wip\n");
     const wave1Landing = await ctrl1.apply("auto");
     assert.equal(wave1Landing.ok, true);
     assert.equal(wave1Landing.strategyUsed, "branch");
     const wave1Branch = wave1Landing.branchName!;
     const wave1Sha = wave1Landing.headSha!;
     assert.equal((await git(repo.root, ["rev-parse", "HEAD"])).trim(), repo.baseCommit);
-    await fs.writeFile(path.join(repo.root, "README.md"), origReadme);
+    await fs.writeFile(path.join(repo.root, "src/a.ts"), origA);
     await ctrl1.shutdown();
 
-    // Wave 2: stacked on wave1Branch (unapplied, ahead of HEAD) with warm followupContext
-    const wave2Draft = makeSimpleDraft([
+    // Wave 2: stacked on wave1Branch (unapplied, ahead of HEAD)
+    const wave2Plan = makeSimplePlan("Update b.ts to match Wave 1", [
       {
         id: "t1",
         title: "Follow-up update b.ts",
@@ -669,19 +667,11 @@ describe("Smart landing apply('auto') & safe undo()", () => {
         acceptanceCriteria: ["src/b.ts exports b = 20"],
       },
     ]);
-    let capturedScoutPrompt = "";
-    let scoutSawWave1A = "";
 
     const runner2 = new FakeRunnerAdapter({
       onSpawn: async (req, handle) => {
-        if (req.agent === "troop-scout") {
-          capturedScoutPrompt = req.task;
-          scoutSawWave1A = await fs.readFile(path.join(req.cwd, "src/a.ts"), "utf8");
-          handle.complete({ structuredOutput: wave2Draft });
-          return;
-        }
         if (req.agent === "troop-worker") {
-          // Verify worker worktree also contains Wave 1's commit
+          // Verify worker worktree contains Wave 1's commit
           const aContent = await fs.readFile(path.join(req.cwd, "src/a.ts"), "utf8");
           assert.equal(aContent, "export const a = 10;\n");
           await fs.writeFile(path.join(req.cwd, "src/b.ts"), "export const b = 20;\n");
@@ -697,36 +687,18 @@ describe("Smart landing apply('auto') & safe undo()", () => {
     const wm2 = await WorktreeManager.create(repo.root, {
       cacheRoot: repo.cacheRoot,
     });
-    const { controller: ctrl2 } = await TroopController.startScout(
-      "Update b.ts to match Wave 1",
-      {
-        repoRoot: repo.root,
-        worktreeManager: wm2,
-        runner: runner2,
-        baseRef: wave1Branch,
-        followupContext: {
-          previousRunId: ctrl1.runId,
-          previousGoal: "Update a",
-          previousContractsExcerpt: "# Contract\n- Keep exports typed and clean.",
-          previousDiffStat: " src/a.ts | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)",
-          previousTaskSummaries: [
-            { id: "t1", title: "Update a.ts", status: "integrated", summary: "a=10" },
-          ],
-          stackedOnUnappliedBranch: wave1Branch,
-        },
-      },
-    );
+    const ctrl2 = await TroopController.createFromPlan(wave2Plan, {
+      repoRoot: repo.root,
+      worktreeManager: wm2,
+      runner: runner2,
+      baseRef: wave1Branch,
+    });
     controllersToClose.push(ctrl2);
 
     // baseCommit resolved to wave1Sha, while targetBranch remained "main"
     assert.equal(ctrl2.getSnapshot().run.baseCommit, wave1Sha);
     assert.equal(ctrl2.getSnapshot().run.targetBranch, "main");
-    assert.equal(scoutSawWave1A, "export const a = 10;\n");
-    assert.match(capturedScoutPrompt, /\[PRIOR WAVE CONTEXT\]/);
-    assert.match(capturedScoutPrompt, new RegExp(wave1Branch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
-    assert.match(capturedScoutPrompt, /1-task/i);
 
-    await ctrl2.approveAndFreeze(wave2Draft);
     assert.equal((await ctrl2.waitUntilSettled()).status, "completed");
 
     // diff() shows only Wave 2's diff (baseCommit..integrationSha), not Wave 1's src/a.ts
@@ -799,7 +771,7 @@ describe("Reliable steering (delegation fallback, live RPC, queued note, failed 
     const wm = await WorktreeManager.create(repo.root, {
       cacheRoot: repo.cacheRoot,
     });
-    const draft = makeSimpleDraft([
+    const plan = makeSimplePlan("Steer delegation", [
       {
         id: "t1",
         title: "Build a",
@@ -825,10 +797,6 @@ describe("Reliable steering (delegation fallback, live RPC, queued note, failed 
     const runner = new FakeRunnerAdapter({
       supportsSteer: true,
       onSpawn: async (req, handle) => {
-        if (req.agent === "troop-scout") {
-          handle.complete({ structuredOutput: draft });
-          return;
-        }
         if (req.agent === "troop-worker" && req.nodeId.startsWith("t1:")) {
           t1Handles.push(handle);
           t1Prompts.push(req.task);
@@ -856,14 +824,13 @@ describe("Reliable steering (delegation fallback, live RPC, queued note, failed 
       },
     });
 
-    const { controller } = await TroopController.startScout("Steer delegation", {
+    const controller = await TroopController.createFromPlan(plan, {
       repoRoot: repo.root,
       worktreeManager: wm,
       runner,
       config: { workerExecutionMode: "delegation", maxRetriesPerTask: 1 },
     });
     controllersToClose.push(controller);
-    await controller.approveAndFreeze(draft);
     await waitForCondition(() => t1Handles.length === 1);
 
     // Queue a steering note on pending t2
@@ -913,7 +880,7 @@ describe("Reliable steering (delegation fallback, live RPC, queued note, failed 
     const wm = await WorktreeManager.create(repo.root, {
       cacheRoot: repo.cacheRoot,
     });
-    const draft = makeSimpleDraft([
+    const plan = makeSimplePlan("Concurrent steer", [
       {
         id: "t1",
         title: "Build a",
@@ -934,10 +901,6 @@ describe("Reliable steering (delegation fallback, live RPC, queued note, failed 
 
     const runner = new FakeRunnerAdapter({
       onSpawn: async (req, handle) => {
-        if (req.agent === "troop-scout") {
-          handle.complete({ structuredOutput: draft });
-          return;
-        }
         if (req.agent === "troop-worker") {
           t1Handles.push(handle);
           t1Prompts.push(req.task);
@@ -959,14 +922,13 @@ describe("Reliable steering (delegation fallback, live RPC, queued note, failed 
       return origStop(runId);
     };
 
-    const { controller } = await TroopController.startScout("Concurrent steer", {
+    const controller = await TroopController.createFromPlan(plan, {
       repoRoot: repo.root,
       worktreeManager: wm,
       runner,
       config: { workerExecutionMode: "delegation" },
     });
     controllersToClose.push(controller);
-    await controller.approveAndFreeze(draft);
     await waitForCondition(() => t1Handles.length === 1);
 
     // Fire two concurrent steerTask calls against worker #1
@@ -1000,12 +962,12 @@ describe("Reliable steering (delegation fallback, live RPC, queued note, failed 
     assert.equal(settled.status, "completed");
   });
 
-  it("supports live rpc_detached steerTask and retryTask({ hint }) + steering failed tasks", async () => {
+  it("supports live rpc_detached steerTask and mutateDag retryTasks({ hint }) + steering failed tasks", async () => {
     const repo = await createTempGitRepo();
     const wm = await WorktreeManager.create(repo.root, {
       cacheRoot: repo.cacheRoot,
     });
-    const draft = makeSimpleDraft([
+    const plan = makeSimplePlan("Live steer & retry hint", [
       {
         id: "t1",
         title: "Build a",
@@ -1033,10 +995,6 @@ describe("Reliable steering (delegation fallback, live RPC, queued note, failed 
     const runner = new FakeRunnerAdapter({
       supportsSteer: true,
       onSpawn: async (req, handle) => {
-        if (req.agent === "troop-scout") {
-          handle.complete({ structuredOutput: draft });
-          return;
-        }
         if (req.agent === "troop-worker" && req.nodeId.startsWith("t1:")) {
           t1RunCount++;
           t1Prompts.push(req.task);
@@ -1068,23 +1026,25 @@ describe("Reliable steering (delegation fallback, live RPC, queued note, failed 
       },
     });
 
-    const { controller } = await TroopController.startScout("Live steer & retry hint", {
+    const controller = await TroopController.createFromPlan(plan, {
       repoRoot: repo.root,
       worktreeManager: wm,
       runner,
       config: { workerExecutionMode: "rpc_detached", maxRetriesPerTask: 0 },
     });
     controllersToClose.push(controller);
-    await controller.approveAndFreeze(draft);
 
     const paused = await controller.waitUntilSettled();
     assert.equal(paused.status, "paused");
     assert.equal(paused.pauseReason, "task_failed");
 
-    // 1. retryTask with hint persists note for t1
-    const retriedT1 = await controller.retryTask("t1", {
-      hint: "Handle edge case X",
+    // 1. mutateDag retryTasks with hint persists note for t1
+    const retryRes = await controller.mutateDag({
+      retryTasks: [{ taskId: "t1", hint: "Handle edge case X" }],
     });
+    assert.equal(retryRes.ok, true);
+    assert.deepEqual(retryRes.retriedTaskIds, ["t1"]);
+    const retriedT1 = controller.store.getTask("t1")!;
     assert.equal(retriedT1.status, "ready");
     assert.deepEqual(retriedT1.steeringNotes, ["Handle edge case X"]);
 
@@ -1135,8 +1095,9 @@ describe("Structured completion summary & suppressNotify rpc_detached auto-detec
       cacheRoot: repo.cacheRoot,
     });
     const longContract = `# Contract\n\n${"x".repeat(3000)}`;
-    const draft: ScoutDraft = {
-      ...makeSimpleDraft([
+    const plan = makeSimplePlan(
+      "Summary test",
+      [
         {
           id: "t1",
           title: "Update a.ts",
@@ -1145,16 +1106,12 @@ describe("Structured completion summary & suppressNotify rpc_detached auto-detec
           ownedPaths: ["src/a.ts"],
           acceptanceCriteria: ["a modified"],
         },
-      ]),
-      contractsMarkdown: longContract,
-    };
+      ],
+      longContract,
+    );
 
     const runner = new FakeRunnerAdapter({
       onSpawn: async (req, handle) => {
-        if (req.agent === "troop-scout") {
-          handle.complete({ structuredOutput: draft });
-          return;
-        }
         if (req.agent === "troop-worker") {
           await fs.writeFile(path.join(req.cwd, "src/a.ts"), "export const a = 77;\n");
           handle.complete({
@@ -1169,13 +1126,12 @@ describe("Structured completion summary & suppressNotify rpc_detached auto-detec
       },
     });
 
-    const { controller } = await TroopController.startScout("Summary test", {
+    const controller = await TroopController.createFromPlan(plan, {
       repoRoot: repo.root,
       worktreeManager: wm,
       runner,
     });
     controllersToClose.push(controller);
-    await controller.approveAndFreeze(draft);
     await controller.waitUntilSettled();
 
     // Post mixed blackboard entries; only decision/warning/interface_note should appear in highlights
