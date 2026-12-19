@@ -1,9 +1,18 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { Component, TUI } from "@earendil-works/pi-tui";
 import type { TroopStatusSnapshotLike } from "../src/cli-format.ts";
 import { DEFAULT_RUN_CONFIG } from "../src/config.ts";
+import { AgentStreamOverlayComponent } from "../src/extension/agent-stream-overlay.ts";
+import { AgentStreamStore } from "../src/extension/agent-stream-store.ts";
+import {
+  TroopTreeController,
+  shouldEnterTreeOnDownArrow,
+} from "../src/extension/tree-controller.ts";
 import type { TroopLandingState } from "../src/extension/types.ts";
 import {
+  TroopTreeWidget,
   createTroopWidgetFactory,
   measureVisibleWidth,
   renderTroopWidgetLines,
@@ -918,5 +927,559 @@ describe("below-editor Troop widget renderer", () => {
     const lines = renderTroopWidgetLines(sepSnap, { width: 100 });
     assert.match(lines[0], /Troop\(line1 line2 line3\)/);
     assert.equal(/[\u2028\u2029]/.test(lines[0]), false);
+  });
+
+  it("renders live verifier actions and tier badges only when tiered models are configured or escalated", () => {
+    const nowMs = Date.parse("2026-12-12T10:06:00Z");
+
+    // Without tiered models configured: no [easy]/[med]/[hard] badge
+    const untieredSnap = makeSnapshot({
+      tasks: [
+        makeTask({
+          id: "t1",
+          title: "Core",
+          status: "running",
+          complexity: "high",
+        }),
+        makeTask({ id: "t2", title: "Review", status: "verifying" }),
+      ],
+      activeWorkers: 1,
+      activeVerifyingTaskId: "t2",
+      activeWorkerActivities: {
+        t1: {
+          taskId: "t1",
+          attempt: 1,
+          startedAt: "2026-12-12T10:05:00Z",
+          lastActivityAt: "2026-12-12T10:05:50Z",
+          currentAction: "editing src/core.ts",
+          tier: "hard",
+        },
+      },
+      activeVerifierActivities: {
+        t2: {
+          agentNodeId: "verifier:t2",
+          taskId: "t2",
+          startedAt: "2026-12-12T10:05:40Z",
+          lastActivityAt: "2026-12-12T10:05:55Z",
+          currentAction: "checking contract invariants",
+        },
+      },
+    });
+    const untieredLines = renderTroopWidgetLines(untieredSnap, {
+      width: 110,
+      nowMs,
+    });
+    assert.equal(untieredLines[1]!.includes("[hard]"), false);
+    assert.match(
+      untieredLines[2]!,
+      /◆ review t2.*checking contract invariants.*20s$/,
+    );
+
+    // With complexityModels configured: shows [hard] badge
+    const tieredSnap = makeSnapshot({
+      run: makeRun({
+        config: {
+          ...DEFAULT_RUN_CONFIG,
+          complexityModels: {
+            low: { model: "anthropic/claude-haiku-4-5" },
+            high: { model: "anthropic/claude-opus-4-6" },
+          },
+        },
+      }),
+      tasks: [
+        makeTask({
+          id: "t1",
+          title: "Core",
+          status: "running",
+          complexity: "high",
+        }),
+      ],
+      activeWorkers: 1,
+      activeWorkerActivities: {
+        t1: {
+          taskId: "t1",
+          attempt: 1,
+          startedAt: "2026-12-12T10:05:00Z",
+          lastActivityAt: "2026-12-12T10:05:50Z",
+          currentAction: "editing src/core.ts",
+          tier: "hard",
+        },
+      },
+    });
+    const tieredLines = renderTroopWidgetLines(tieredSnap, {
+      width: 110,
+      nowMs,
+    });
+    assert.match(tieredLines[1]!, /t1.*\[hard\].*editing src\/core\.ts/);
+  });
+});
+
+describe("Interactive Focusable TroopTreeWidget, AgentStreamOverlay, and 5-condition ↓ guard", () => {
+  it("renders pre-dispatch scouts, auto-collapses scouts on dispatch, groups phases only when present, and navigates with ↑/↓/←/→/Enter/Esc/printable-passthrough", () => {
+    const nowMs = Date.parse("2026-12-19T10:05:30Z");
+    const selectedAgents: string[] = [];
+    const returnedToEditor: Array<string | undefined> = [];
+
+    const widget = new TroopTreeWidget({
+      getNowMs: () => nowMs,
+      onSelectAgent: (id) => selectedAgents.push(id),
+      onReturnToEditor: (fwd) => returnedToEditor.push(fwd),
+    });
+
+    // 1. Pre-dispatch scouting mode (snapshot === null, scouts active)
+    widget.update({
+      snapshot: null,
+      scouts: [
+        {
+          agentNodeId: "scout:auth",
+          role: "scout",
+          label: "Auth flow",
+          scoutId: "auth",
+          status: "running",
+          startedAt: "2026-12-19T10:05:00Z",
+          lastActivityAt: "2026-12-19T10:05:25Z",
+          currentAction: "grep verifyToken src/",
+        },
+      ],
+    });
+    const preDispatchLines = widget.render(100);
+    assert.match(preDispatchLines[0]!, /Troop\(Scouting codebase…\).*1 scouting.*↓ tree/);
+    assert.match(preDispatchLines[1]!, /⌕ scout Auth flow.*grep verifyToken src\/.*30s/);
+
+    // Mouse click directly on the scout row opens its stream immediately
+    const clickRes = widget.handleMouse({
+      type: "click",
+      button: "left",
+      x: 4,
+      y: 1,
+      screenX: 4,
+      screenY: 1,
+      width: 100,
+      height: preDispatchLines.length,
+      shift: false,
+      alt: false,
+      ctrl: false,
+    });
+    assert.equal(clickRes?.handled, true);
+    assert.deepEqual(selectedAgents, ["scout:auth"]);
+
+    // 2. Post-dispatch wave with completed scouts + phases + worker/verifier/merge children
+    const snap = makeSnapshot({
+      tasks: [
+        makeTask({
+          id: "t1",
+          title: "Schema",
+          phase: "Phase 1: Core",
+          status: "integrated",
+        }),
+        makeTask({
+          id: "t2",
+          title: "Queue",
+          phase: "Phase 1: Core",
+          status: "running",
+        }),
+        makeTask({
+          id: "t3",
+          title: "Resolver",
+          phase: "Phase 2: Sync",
+          status: "verifying",
+        }),
+      ],
+      activeWorkers: 1,
+      activeVerifyingTaskId: "t3",
+      activeWorkerActivities: {
+        t2: {
+          taskId: "t2",
+          attempt: 1,
+          startedAt: "2026-12-19T10:05:00Z",
+          lastActivityAt: "2026-12-19T10:05:28Z",
+          currentAction: "editing queue.ts",
+        },
+      },
+      activeVerifierActivities: {
+        t3: {
+          agentNodeId: "verifier:t3",
+          taskId: "t3",
+          startedAt: "2026-12-19T10:05:15Z",
+          lastActivityAt: "2026-12-19T10:05:29Z",
+          currentAction: "running security lens",
+        },
+      },
+    });
+    widget.update({
+      snapshot: snap,
+      scouts: [
+        {
+          agentNodeId: "scout:auth",
+          role: "scout",
+          label: "Auth flow",
+          scoutId: "auth",
+          status: "completed",
+          startedAt: "2026-12-19T10:04:00Z",
+          endedAt: "2026-12-19T10:04:30Z",
+          lastActivityAt: "2026-12-19T10:04:30Z",
+        },
+      ],
+    });
+
+    // Unfocused compact mode shows collapsed ✓ scouts (1/1)
+    const compactLines = widget.render(110);
+    assert.ok(compactLines.some((l) => /✓ scouts \(1\/1\)/.test(l)));
+
+    // Enter focus -> row 0 is collapsed scouts group
+    widget.enterFocus(0);
+    const expandedLines = widget.render(110);
+    assert.match(expandedLines[0]!, /↑\/↓.*Enter.*Esc/);
+    assert.match(expandedLines[1]!, /^▸├─ ▸ ✓ scouts \(1\/1\)/);
+
+    // ↑ at row 0 returns focus to editor immediately
+    widget.handleInput("\x1b[A");
+    assert.equal(widget.focused, false);
+    assert.deepEqual(returnedToEditor, [undefined]);
+
+    // Re-enter focus: → unfolds scouts group, ↓ selects scout:auth, Enter opens scout stream
+    widget.enterFocus(0);
+    widget.handleInput("\x1b[C"); // right arrow unfolds scouts
+    widget.handleInput("\x1b[B"); // down arrow moves to scout:auth
+    widget.handleInput("\r"); // Enter selects scout:auth
+    assert.deepEqual(selectedAgents, ["scout:auth", "scout:auth"]);
+
+    // ← jumps back to parent scouts group, ← again collapses it
+    widget.handleInput("\x1b[D");
+    assert.equal(widget.getSelectedIndex(), 0);
+    widget.handleInput("\x1b[D");
+    assert.equal(widget.getSelectedNode()?.kind, "group");
+
+    // Printable character passthrough ('a') returns focus & forwards keystroke to editor
+    widget.handleInput("a");
+    assert.equal(widget.focused, false);
+    assert.equal(returnedToEditor[returnedToEditor.length - 1], "a");
+
+    // Strict width clamp across widths in focused mode too
+    widget.enterFocus(0);
+    for (const width of [40, 80, 120]) {
+      for (const line of widget.render(width)) {
+        assert.ok(
+          measureVisibleWidth(line) <= width,
+          `Focused tree overflowed width=${width}: ${line}`,
+        );
+      }
+    }
+  });
+
+  it("supports AgentStreamOverlay live tailing, scrolling, agent cycling, direct worker steer, and Esc / /back / /main exit", async () => {
+    const store = new AgentStreamStore();
+    store.applyTelemetryEvent({
+      kind: "runner_event",
+      agentNodeId: "worker:t1",
+      role: "worker",
+      label: "t1 · Queue",
+      taskId: "t1",
+      attempt: 1,
+      model: "anthropic/claude-sonnet-4",
+      tier: "medium",
+      event: { type: "started", runId: "r1" },
+      timestamp: "2026-12-19T10:00:00Z",
+    });
+    for (let i = 1; i <= 30; i++) {
+      store.appendEntry("worker:t1", {
+        kind: "output",
+        text: `log line ${i}`,
+        ts: "2026-12-19T10:00:01Z",
+      });
+    }
+    store.applyTelemetryEvent({
+      kind: "runner_event",
+      agentNodeId: "verifier:t1",
+      role: "verifier",
+      label: "verifier t1",
+      taskId: "t1",
+      event: { type: "started", runId: "r2" },
+      timestamp: "2026-12-19T10:00:05Z",
+    });
+
+    let closeCount = 0;
+    const steered: Array<{ taskId: string; message: string }> = [];
+    let renderRequests = 0;
+    const fakeTui = {
+      terminal: { rows: 20 },
+      requestRender() {
+        renderRequests++;
+      },
+    } as unknown as TUI;
+
+    const overlay = new AgentStreamOverlayComponent({
+      store,
+      initialAgentNodeId: "worker:t1",
+      getAgentIds: () => ["worker:t1", "verifier:t1"],
+      tui: fakeTui,
+      throttleMs: 0,
+      onSteerWorker: async (taskId, message) => {
+        steered.push({ taskId, message });
+        return { ok: true, detail: "live" };
+      },
+      onClose: () => {
+        closeCount++;
+      },
+    });
+
+    const initialLines = overlay.render(100);
+    assert.match(initialLines[0]!, /t1 · Queue.*worker \[med: anthropic\/claude-sonnet-4\].*1\/2/);
+    assert.equal(overlay.isFollowingEnd(), true);
+    assert.ok(initialLines.some((l) => l.includes("log line 30")));
+
+    // Scroll up pauses follow; 'f' snaps back to end
+    overlay.handleInput("\x1b[A");
+    assert.equal(overlay.isFollowingEnd(), false);
+    overlay.handleInput("f");
+    assert.equal(overlay.isFollowingEnd(), true);
+
+    // Cycle right -> verifier:t1, cycle left -> back to worker:t1
+    overlay.handleInput("\x1b[C");
+    assert.equal(overlay.getCurrentAgentNodeId(), "verifier:t1");
+    overlay.handleInput("\x1b[D");
+    assert.equal(overlay.getCurrentAgentNodeId(), "worker:t1");
+
+    // Live store update triggers render notification
+    const rendersBefore = renderRequests;
+    store.appendEntry("worker:t1", { kind: "output", text: "live chunk 31" });
+    assert.ok(renderRequests > rendersBefore);
+
+    // Direct steering via non-command text in input bar
+    for (const ch of "add edge test") {
+      overlay.handleInput(ch);
+    }
+    overlay.handleInput("\r");
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(steered, [{ taskId: "t1", message: "add edge test" }]);
+    assert.ok(
+      store
+        .getEntries("worker:t1")
+        .some((e) => e.kind === "steer" && e.text.includes("add edge test")),
+    );
+
+    // Typing /back exits cleanly
+    for (const ch of "/back") {
+      overlay.handleInput(ch);
+    }
+    overlay.handleInput("\r");
+    assert.equal(closeCount, 1);
+
+    // Also verify /main and Esc exit cleanly on fresh overlays
+    let closedMain = 0;
+    const overlayMain = new AgentStreamOverlayComponent({
+      store,
+      initialAgentNodeId: "worker:t1",
+      getAgentIds: () => ["worker:t1"],
+      tui: fakeTui,
+      onClose: () => closedMain++,
+    });
+    for (const ch of "/main") overlayMain.handleInput(ch);
+    overlayMain.handleInput("\r");
+    assert.equal(closedMain, 1);
+
+    let closedEsc = 0;
+    const overlayEsc = new AgentStreamOverlayComponent({
+      store,
+      initialAgentNodeId: "worker:t1",
+      getAgentIds: () => ["worker:t1"],
+      tui: fakeTui,
+      onClose: () => closedEsc++,
+    });
+    overlayEsc.handleInput("\x1b");
+    assert.equal(closedEsc, 1);
+  });
+
+  it("enforces all 5 conditions in shouldEnterTreeOnDownArrow and wires persistent widget + overlay in TroopTreeController", async () => {
+    const fakeEditor = {
+      text: "",
+      showingAutocomplete: false,
+      receivedInputs: [] as string[],
+      getText() {
+        return this.text;
+      },
+      setText(t: string) {
+        this.text = t;
+      },
+      isShowingAutocomplete() {
+        return this.showingAutocomplete;
+      },
+      render() {
+        return [];
+      },
+      invalidate() {},
+      handleInput(data: string) {
+        this.receivedInputs.push(data);
+      },
+    };
+    const fakeDialog = {
+      render() {
+        return [];
+      },
+      invalidate() {},
+    };
+
+    const base = {
+      data: "\x1b[B", // down arrow
+      widgetMounted: true,
+      hasSelectableRows: true,
+      hasOverlay: false,
+      treeFocused: false,
+      editorText: "",
+      focusedComponent: fakeEditor as unknown as Component,
+    };
+
+    // Passes when all 5 conditions hold
+    assert.equal(shouldEnterTreeOnDownArrow(base), true);
+    // Rejects non-down key
+    assert.equal(shouldEnterTreeOnDownArrow({ ...base, data: "\x1b[A" }), false);
+    // Condition 1: widget not mounted or no selectable rows
+    assert.equal(
+      shouldEnterTreeOnDownArrow({ ...base, widgetMounted: false }),
+      false,
+    );
+    assert.equal(
+      shouldEnterTreeOnDownArrow({ ...base, hasSelectableRows: false }),
+      false,
+    );
+    // Condition 2: overlay open
+    assert.equal(
+      shouldEnterTreeOnDownArrow({ ...base, hasOverlay: true }),
+      false,
+    );
+    // Condition 3: tree already focused
+    assert.equal(
+      shouldEnterTreeOnDownArrow({ ...base, treeFocused: true }),
+      false,
+    );
+    // Condition 4: editor has text (preserves multiline nav & history down)
+    assert.equal(
+      shouldEnterTreeOnDownArrow({ ...base, editorText: "draft" }),
+      false,
+    );
+    // Condition 5: non-editor dialog focused OR autocomplete open
+    assert.equal(
+      shouldEnterTreeOnDownArrow({
+        ...base,
+        focusedComponent: fakeDialog as unknown as Component,
+      }),
+      false,
+    );
+    fakeEditor.showingAutocomplete = true;
+    assert.equal(shouldEnterTreeOnDownArrow(base), false);
+    fakeEditor.showingAutocomplete = false;
+
+    // End-to-end TroopTreeController lifecycle test
+    let focusedComp: Component | null = fakeEditor as unknown as Component;
+    let setWidgetCalls = 0;
+    let mountedWidget: Component | null = null;
+    let terminalListener: ((data: string) => { consume?: boolean } | undefined) | null =
+      null;
+    let unsubscribedTerminal = false;
+    let customOverlayCalled = false;
+
+    const fakeTui = {
+      terminal: { rows: 24 },
+      getFocusedComponent: () => focusedComp,
+      setFocus(c: Component | null) {
+        if (focusedComp && "focused" in focusedComp) {
+          (focusedComp as Component & { focused: boolean }).focused = false;
+        }
+        focusedComp = c;
+        if (c && "focused" in c) {
+          (c as Component & { focused: boolean }).focused = true;
+        }
+      },
+      hasOverlay: () => false,
+      requestRender() {},
+    } as unknown as TUI;
+
+    const fakeCtx = {
+      hasUI: true,
+      mode: "tui",
+      ui: {
+        setWidget(_key: string, content: unknown) {
+          setWidgetCalls++;
+          if (typeof content === "function") {
+            mountedWidget = content(fakeTui, undefined);
+          } else {
+            mountedWidget = null;
+          }
+        },
+        setStatus() {},
+        getEditorText: () => fakeEditor.text,
+        onTerminalInput(
+          handler: (data: string) => { consume?: boolean } | undefined,
+        ) {
+          terminalListener = handler;
+          return () => {
+            unsubscribedTerminal = true;
+            terminalListener = null;
+          };
+        },
+        async custom(
+          factory: (
+            tui: TUI,
+            theme: unknown,
+            kb: unknown,
+            done: (res: unknown) => void,
+          ) => Component,
+          opts?: { overlay?: boolean },
+        ) {
+          customOverlayCalled = Boolean(opts?.overlay);
+          let resolved = false;
+          const comp = factory(fakeTui, undefined, undefined, () => {
+            resolved = true;
+          });
+          // Simulate user typing /back inside the stream overlay
+          for (const ch of "/back") comp.handleInput?.(ch);
+          comp.handleInput?.("\r");
+          assert.equal(resolved, true);
+          return undefined;
+        },
+      },
+    } as unknown as ExtensionContext;
+
+    const ctrl = new TroopTreeController({ widgetKey: "pi-troop" });
+    const snap = makeSnapshot();
+
+    // Multiple refresh calls mount the widget ONCE (persistent component)
+    ctrl.refresh(fakeCtx, snap, null);
+    ctrl.refresh(fakeCtx, snap, null);
+    assert.equal(setWidgetCalls, 1);
+    const widgetRef = mountedWidget as Component | null;
+    const listenerRef = terminalListener as
+      | ((data: string) => { consume?: boolean } | undefined)
+      | null;
+    assert.ok(widgetRef);
+    assert.ok(listenerRef);
+
+    // Pressing ↓ on empty editor focuses the tree widget and consumes the event
+    const downRes = listenerRef("\x1b[B");
+    assert.equal(downRes?.consume, true);
+    assert.equal(focusedComp, widgetRef);
+
+    // Pressing Enter opens the full-pane overlay and restores editor focus on /back
+    widgetRef.handleInput?.("\r");
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(customOverlayCalled, true);
+    assert.equal(focusedComp, fakeEditor as unknown as Component);
+
+    // With draft text in editor, ↓ is NOT consumed, but Alt+T shortcut focuses tree
+    fakeEditor.text = "steer message";
+    assert.equal(listenerRef("\x1b[B"), undefined);
+    assert.equal(focusedComp, fakeEditor as unknown as Component);
+    ctrl.focusTreeFromShortcut(fakeCtx);
+    assert.equal(focusedComp, widgetRef);
+
+    // Typing a printable key 'x' restores editor focus and forwards 'x'
+    widgetRef.handleInput?.("x");
+    assert.equal(focusedComp, fakeEditor as unknown as Component);
+    assert.deepEqual(fakeEditor.receivedInputs, ["x"]);
+
+    // dispose() cleanly unsubscribes onTerminalInput and unmounts widget
+    ctrl.dispose(fakeCtx);
+    assert.equal(unsubscribedTerminal, true);
+    assert.equal(mountedWidget, null);
   });
 });

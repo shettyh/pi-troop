@@ -16,6 +16,7 @@ import type {
   BudgetState,
   PauseReason,
   RunnerAdapter,
+  SteerTaskResult,
   SwarmRun,
   TaskInspection,
   TroopEvent,
@@ -109,6 +110,7 @@ export interface TroopControllerLike {
     delta: BudgetState,
   ): Promise<void> | void;
   mutateDag?(mutation: MutateDagInput): Promise<MutateDagResult>;
+  steerTask?(taskId: string, message: string): Promise<SteerTaskResult>;
   getBlackboard?(opts?: {
     taskId?: string;
     limit?: number;
