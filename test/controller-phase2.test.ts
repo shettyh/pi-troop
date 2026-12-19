@@ -2122,7 +2122,7 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     // Whitespace-only --worktree-setup is rejected and preserves diagnostic
     await assert.rejects(
       () => c2Reopened.resume({ worktreeSetupCommand: "   " }),
-      /--worktree-setup must be a non-empty command/,
+      /worktreeSetupCommand must be a non-empty command/,
     );
     assert.equal(
       c2Reopened.getSnapshot().lastDiagnostic,
@@ -2219,7 +2219,7 @@ describe("RFC-0003 Phase B: Bounded Autonomy & Guardrails", () => {
       assert.equal(scoutCalls, 0, "Must not spawn hidden diagnose scout");
       const triage = controller.getSnapshot().triageContext;
       assert.ok(triage);
-      assert.equal(triage.remediationsRemaining, 2);
+      assert.equal(triage.remediationsRemaining, 5);
       assert.equal(triage.stagnated, false);
       assert.equal(triage.humanDecisionRequired, false);
 

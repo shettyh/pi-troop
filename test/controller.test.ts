@@ -2258,19 +2258,19 @@ describe("TroopController end-to-end & fault-injection suite", () => {
     // Validation rejects bad resume caps
     await assert.rejects(
       () => controller.resume({ maxTotalSpawns: 0 }),
-      /positive integer or none\/unlimited/,
+      /positive integer or null \(unlimited\)/,
     );
     await assert.rejects(
       () => controller.resume({ maxTotalSpawns: 1.5 }),
-      /positive integer or none\/unlimited/,
+      /positive integer or null \(unlimited\)/,
     );
     await assert.rejects(
       () => controller.resume({ maxBudgetUsd: 0 }),
-      /positive number or none\/unlimited/,
+      /positive number or null \(unlimited\)/,
     );
     await assert.rejects(
       () => controller.resume(),
-      /Spawn ceiling still reached.*none\/unlimited/,
+      /Spawn ceiling still reached.*Raise or clear maxTotalSpawns/,
     );
 
     // 2. Clearing maxTotalSpawns to unlimited (null) unblocks spawn_ceiling -> hits budget_exceeded
@@ -2282,7 +2282,7 @@ describe("TroopController end-to-end & fault-injection suite", () => {
     assert.equal(pausedBudget.pauseReason, "budget_exceeded");
     await assert.rejects(
       () => controller.resume(),
-      /Budget ceiling still reached.*none\/unlimited/,
+      /Budget ceiling still reached.*Raise or clear maxBudgetUsd/,
     );
 
     // 3. Clearing maxBudgetUsd to unlimited (null) unblocks budget_exceeded and finishes run

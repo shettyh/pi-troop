@@ -134,93 +134,61 @@ export function formatPauseReasonMessage(
         failedTasks.length > 0
           ? ` (${pluralize(failedTasks.length, "failed task")})`
           : "";
-      return `paused (proposal_review) — ${propLabel}${failedSuffix}; ask Pi to approve/reject via troop_update`;
+      return `paused (proposal_review) — ${propLabel}${failedSuffix}; reviewing proposals or tell Pi how to proceed`;
     }
     case "contract_amendment": {
       const blockerLabel =
         pendingBlockers > 0
           ? pluralize(pendingBlockers, "contract blocker")
           : "contract amendment needed";
-      return `paused (contract_amendment) — ${blockerLabel}; inspect via troop_inspect(action="blackboard") and amend via troop_update`;
+      return `paused (contract_amendment) — ${blockerLabel}; updating shared contracts or tell Pi how to proceed`;
     }
     case "budget_exceeded":
-      return 'paused (budget_exceeded) — ask Pi to raise budget and resume via troop_control(action="resume", maxBudgetUsd=...) or /troop stop';
+      return "paused (budget_exceeded) — tell Pi to raise the budget and continue, or run /troop stop";
     case "spawn_ceiling":
-      return 'paused (spawn_ceiling) — spawns are unlimited by default; ask Pi to raise or uncap maxTotalSpawns via troop_control(action="resume", maxTotalSpawns=...) or /troop stop';
+      return "paused (spawn_ceiling) — tell Pi to raise the spawn limit and continue, or run /troop stop";
     case "final_verify_failed":
-      return "paused (final_verify_failed) — inspect via troop_inspect and remediate via troop_update, or /troop stop";
+      return "paused (final_verify_failed) — final checks failed; tell Pi how to fix or run /troop stop";
     case "verifier_escalation":
-      return "paused (verifier_escalation) — inspect via troop_inspect and remediate via troop_update, or /troop stop";
+      return "paused (verifier_escalation) — review flagged an issue; tell Pi how to fix or run /troop stop";
     case "task_failed": {
-      const target = failedTasks[0]?.id ?? "<taskId>";
-      return `paused (task_failed) — inspect /troop status ${target} and retry/skip via troop_update, or /troop stop`;
+      const target = failedTasks[0]?.id ?? "task";
+      return `paused (task_failed) — ${target} failed; tell Pi to retry/skip or run /troop stop`;
     }
     case "verifier_error":
-      return 'paused (verifier_error) — inspect /troop status or resume via troop_control(action="resume")';
+      return "paused (verifier_error) — review hit a transient error; retrying or tell Pi to resume";
     case "recovered":
-      return 'paused (recovered) — inspect /troop status or resume via troop_control(action="resume")';
+      return "paused (recovered) — tell Pi to resume or run /troop stop";
     case "integrity_error":
-      return "paused (integrity_error) — the integration branch changed outside pi-troop (ref CAS mismatch); inspect with /troop diff and /troop status --logs, then /troop stop (resuming is unsafe)";
+      return "paused (integrity_error) — the integration branch changed outside pi-troop (ref CAS mismatch); ask Pi to inspect the diff, then run /troop stop";
     case "setup_required":
-      return 'paused (setup_required) — worktree dependency setup failed; fix repository dependencies or lockfile, then resume via troop_control(action="resume") or /troop stop';
+      return "paused (setup_required) — worktree dependency setup failed; fix repository dependencies or lockfile, then tell Pi to resume or run /troop stop";
     default:
-      return `paused (${reason}) — inspect /troop status or resume via troop_control(action="resume")`;
+      return `paused (${reason}) — tell Pi to resume or run /troop stop`;
   }
 }
 
 function buildNextCommandHints(snapshot: TroopStatusSnapshotLike): string[] {
   const { run } = snapshot;
-  const pendingProposals = snapshot.pendingProposalsCount ?? 0;
-  const pendingBlockers = snapshot.pendingContractBlockersCount ?? 0;
   const hints: string[] = [];
 
   if (run.status === "completed") {
     hints.push(
-      "/troop diff",
-      run.appliedHeadSha ? "/troop undo" : 'troop_control(action="apply")',
+      run.appliedHeadSha
+        ? "Ask Pi to inspect the diff or undo"
+        : "Ask Pi to inspect the diff or apply",
     );
     return hints;
   }
   if (run.status === "running") {
-    if (pendingProposals > 0 || pendingBlockers > 0) {
-      hints.push("troop_update (review pending items)");
-    }
-    hints.push("/troop diff", "/troop stop");
+    hints.push("Chat with Pi to steer or add work", "/troop stop");
     return hints;
   }
   if (run.status === "paused") {
-    switch (run.pauseReason) {
-      case "proposal_review":
-      case "contract_amendment":
-      case "final_verify_failed":
-      case "verifier_escalation":
-      case "task_failed":
-        hints.push("troop_update (remediate/resume)", "/troop stop");
-        break;
-      case "budget_exceeded":
-        hints.push(
-          'troop_control(action="resume", maxBudgetUsd=...)',
-          "/troop stop",
-        );
-        break;
-      case "spawn_ceiling":
-        hints.push(
-          'troop_control(action="resume", maxTotalSpawns=...)',
-          "/troop stop",
-        );
-        break;
-      case "setup_required":
-        hints.push('troop_control(action="resume")', "/troop stop");
-        break;
-      case "integrity_error":
-        hints.push("/troop diff", "/troop status --logs", "/troop stop");
-        break;
-      default:
-        if (pendingProposals > 0 || pendingBlockers > 0) {
-          hints.push("troop_update (review pending items)");
-        }
-        hints.push('troop_control(action="resume")', "/troop diff", "/troop stop");
-        break;
+    if (run.pauseReason === "integrity_error") {
+      hints.push("Ask Pi to inspect the diff", "/troop stop");
+    } else {
+      hints.push("Tell Pi how to proceed or resume", "/troop stop");
     }
   }
   return hints;
@@ -308,7 +276,7 @@ export function formatStatusReport(
   const lines: string[] = [
     `pi-troop run ${run.id}`,
     `Goal: ${run.goal}`,
-    `Status: ${statusLabel} | Contract: v${run.contractVersion} | Policy: ${run.config.proposalPolicy} | Workers: ${run.config.workerExecutionMode}`,
+    `Status: ${statusLabel} | Contract: v${run.contractVersion}`,
     `Integration: ${run.integrationBranch} @ ${shortSha(run.expectedIntegrationSha)} (base ${shortSha(run.baseCommit)})`,
     `Budget: ${formatBudgetCost(run.budget)}${run.config.maxBudgetUsd !== undefined ? ` / ${formatUsd(run.config.maxBudgetUsd)}` : ""} | Tokens: ${run.budget.inputTokens} in / ${run.budget.outputTokens} out | Spawns: ${run.budget.spawnsUsed}${run.config.maxTotalSpawns !== undefined ? `/${run.config.maxTotalSpawns}` : ""}`,
     `Activity: ${activityParts.join(", ")}`,
@@ -325,14 +293,10 @@ export function formatStatusReport(
 
   const attentionItems: string[] = [];
   if (pendingProposals > 0) {
-    attentionItems.push(
-      `${pluralize(pendingProposals, "pending proposal")} (troop_update)`,
-    );
+    attentionItems.push(pluralize(pendingProposals, "pending proposal"));
   }
   if (pendingBlockers > 0) {
-    attentionItems.push(
-      `${pluralize(pendingBlockers, "contract blocker")} (troop_update)`,
-    );
+    attentionItems.push(pluralize(pendingBlockers, "contract blocker"));
   }
   if (counts.failed > 0 && pendingProposals > 0) {
     attentionItems.push(pluralize(counts.failed, "failed task"));
@@ -421,7 +385,6 @@ export function formatStatusReport(
   if (hints.length > 0) {
     lines.push("", `Next: ${hints.join("  |  ")}`);
   }
-  lines.push("Inspect: /troop status <taskId>  |  /troop status --logs");
 
   return lines.join("\n");
 }
@@ -463,10 +426,7 @@ export function formatEffectiveConfig(effective: EffectiveConfigResult): string 
     }
   }
 
-  lines.push(
-    "",
-    "Commands: /troop configure  |  /troop configure set <model|scout.model|worker.model|verifier.model> <provider/model[:thinking]>  |  /troop configure unset <key>  |  /troop configure reset",
-  );
+  lines.push("", "Command: /troop models");
 
   return lines.join("\n");
 }

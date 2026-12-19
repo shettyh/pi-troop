@@ -1,11 +1,12 @@
 export {
   TROOP_SUBCOMMAND_SPECS,
-  REMOVED_SUBCOMMAND_HINTS,
-  RETIRED_FLAG_HINTS,
   formatHelpText,
   parseTroopCommand,
   tokenizeArgs,
+  type ParsedTroopCommand,
+  type SubcommandSpec,
   type TroopCommand,
+  type TroopConfigureAction,
 } from "./cli/parse.ts";
 export {
   countTasksByStatus,
