@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { describe, it } from "node:test";
 import {
   AgentStreamStore,
@@ -8,6 +11,9 @@ import {
   verifierAgentNodeId,
   workerAgentNodeId,
 } from "../src/extension/agent-stream-store.ts";
+import { executeTroopScout } from "../src/extension/scout-tool.ts";
+import { FakeRunnerAdapter } from "../src/runner/fake.ts";
+import type { AgentTelemetryEvent } from "../src/types.ts";
 
 describe("AgentStreamStore ring buffer & snapshot diffing", () => {
   it("deduplicates identical snapshots, extracts prefix growth, and diffs rolling tail overlaps", () => {
@@ -253,5 +259,154 @@ describe("AgentStreamStore ring buffer & snapshot diffing", () => {
     unsub();
     store.appendEntry(scoutId, { kind: "output", text: "after unsub" });
     assert.equal(notified.length, countBeforeUnsub);
+  });
+
+  it("clears stale endedAt/error/snapshot on verifier/scout restart and deduplicates consecutive steer entries", () => {
+    const store = new AgentStreamStore();
+    const verifierId = verifierAgentNodeId("t1");
+
+    // Attempt 1 fails with endedAt + error + action + output
+    store.applyTelemetryEvent({
+      kind: "runner_event",
+      agentNodeId: verifierId,
+      role: "verifier",
+      label: "verifier t1",
+      taskId: "t1",
+      event: { type: "started", runId: "v1" },
+      timestamp: "2026-12-19T10:00:00Z",
+    });
+    store.applyTelemetryEvent({
+      kind: "runner_event",
+      agentNodeId: verifierId,
+      role: "verifier",
+      label: "verifier t1",
+      taskId: "t1",
+      event: {
+        type: "progress",
+        runId: "v1",
+        currentAction: "read src/a.ts",
+        toolName: "read",
+        output: "checking a.ts",
+      },
+      timestamp: "2026-12-19T10:00:05Z",
+    });
+    store.applyTelemetryEvent({
+      kind: "runner_event",
+      agentNodeId: verifierId,
+      role: "verifier",
+      label: "verifier t1",
+      taskId: "t1",
+      event: { type: "failed", runId: "v1", error: "transient error" },
+      timestamp: "2026-12-19T10:00:10Z",
+    });
+    assert.equal(store.getMeta(verifierId)?.endedAt, "2026-12-19T10:00:10Z");
+    assert.equal(store.getMeta(verifierId)?.error, "transient error");
+
+    // Restarted verifier (no attempt field) clears endedAt/error/lastOutputSnapshot/lastActionSignature
+    store.applyTelemetryEvent({
+      kind: "runner_event",
+      agentNodeId: verifierId,
+      role: "verifier",
+      label: "verifier t1",
+      taskId: "t1",
+      event: { type: "started", runId: "v2" },
+      timestamp: "2026-12-19T10:01:00Z",
+    });
+    const restartedMeta = store.getMeta(verifierId)!;
+    assert.equal(restartedMeta.status, "running");
+    assert.equal(restartedMeta.startedAt, "2026-12-19T10:01:00Z");
+    assert.equal(restartedMeta.endedAt, undefined);
+    assert.equal(restartedMeta.error, undefined);
+
+    // Same action/output text on retry is NOT suppressed by stale signatures
+    store.applyTelemetryEvent({
+      kind: "runner_event",
+      agentNodeId: verifierId,
+      role: "verifier",
+      label: "verifier t1",
+      taskId: "t1",
+      event: {
+        type: "progress",
+        runId: "v2",
+        currentAction: "read src/a.ts",
+        toolName: "read",
+        output: "checking a.ts",
+      },
+      timestamp: "2026-12-19T10:01:02Z",
+    });
+    assert.equal(
+      store.getEntries(verifierId).filter((e) => e.kind === "action").length,
+      2,
+    );
+    assert.equal(
+      store.getEntries(verifierId).filter((e) => e.kind === "output").length,
+      2,
+    );
+
+    // Consecutive identical steer (e.g., controller telemetry + overlay confirmation) deduplicates
+    const workerId = workerAgentNodeId("t1");
+    store.recordSteer(workerId, "fix null check", "live");
+    store.recordSteer(workerId, "fix null check", "live");
+    assert.equal(
+      store.getEntries(workerId).filter((e) => e.kind === "steer").length,
+      1,
+    );
+  });
+
+  it("emits terminal scout telemetry on spawn failure and AbortSignal cancellation so scouts never stay stuck running", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-troop-scout-tel-"));
+    try {
+      const store = new AgentStreamStore();
+      const events: AgentTelemetryEvent[] = [];
+
+      // Case 1: runner.spawn throws synchronously/async
+      const throwingRunner = new FakeRunnerAdapter();
+      throwingRunner.spawn = async () => {
+        throw new Error("spawn boom");
+      };
+      await executeTroopScout(
+        {
+          queries: [{ id: "q-fail", topic: "Fail topic", question: "Why?" }],
+          includeRepoContext: false,
+        },
+        {
+          repoRoot: tmpDir,
+          runner: throwingRunner,
+          onAgentTelemetry: (ev) => {
+            events.push(ev);
+            store.applyTelemetryEvent(ev);
+          },
+        },
+      );
+      assert.equal(store.getMeta("scout:q-fail")?.status, "failed");
+      assert.match(store.getMeta("scout:q-fail")?.error ?? "", /spawn boom/);
+
+      // Case 2: AbortSignal fires while scout is running
+      const ac = new AbortController();
+      const abortRunner = new FakeRunnerAdapter({
+        onSpawn: () => {
+          setTimeout(() => ac.abort(), 10);
+        },
+      });
+      await executeTroopScout(
+        {
+          queries: [{ id: "q-abort", topic: "Abort topic", question: "Cancel me" }],
+          includeRepoContext: false,
+        },
+        {
+          repoRoot: tmpDir,
+          runner: abortRunner,
+          signal: ac.signal,
+          onAgentTelemetry: (ev) => {
+            events.push(ev);
+            store.applyTelemetryEvent(ev);
+          },
+        },
+      );
+      assert.equal(store.getMeta("scout:q-abort")?.status, "stopped");
+      assert.ok(events.length >= 4);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

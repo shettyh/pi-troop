@@ -1482,4 +1482,195 @@ describe("Interactive Focusable TroopTreeWidget, AgentStreamOverlay, and 5-condi
     assert.equal(unsubscribedTerminal, true);
     assert.equal(mountedWidget, null);
   });
+
+  it("handles mouse press+click without double-toggling, captures savedEditor on mouse focus, preserves leading 'f' while following, resolves overlay on dispose, and rebinds ctx on terminal input", async () => {
+    // 1. Mouse press+click does not double-fire & captures savedEditor before focus
+    const fakeEditor = {
+      text: "",
+      receivedInputs: [] as string[],
+      getText() {
+        return this.text;
+      },
+      setText(t: string) {
+        this.text = t;
+      },
+      render() {
+        return [];
+      },
+      invalidate() {},
+      handleInput(d: string) {
+        this.receivedInputs.push(d);
+      },
+    };
+    let focusedComp: Component | null = fakeEditor as unknown as Component;
+    let mountedWidget: Component | null = null;
+    let ctx1Unsubscribed = false;
+    let ctx2Listener: ((data: string) => { consume?: boolean } | undefined) | null =
+      null;
+    let overlayPromiseResolved = false;
+
+    const fakeTui = {
+      terminal: { rows: 24 },
+      getFocusedComponent: () => focusedComp,
+      setFocus(c: Component | null) {
+        if (focusedComp && "focused" in focusedComp) {
+          (focusedComp as Component & { focused: boolean }).focused = false;
+        }
+        focusedComp = c;
+        if (c && "focused" in c) {
+          (c as Component & { focused: boolean }).focused = true;
+        }
+      },
+      hasOverlay: () => false,
+      requestRender() {},
+    } as unknown as TUI;
+
+    const makeFakeCtx = (
+      getText: () => string,
+      onReg: (
+        handler: (data: string) => { consume?: boolean } | undefined,
+      ) => () => void,
+    ) =>
+      ({
+        hasUI: true,
+        mode: "tui",
+        ui: {
+          setWidget(_key: string, content: unknown) {
+            if (typeof content === "function") {
+              mountedWidget = content(fakeTui, undefined);
+            } else {
+              mountedWidget = null;
+            }
+          },
+          setStatus() {},
+          getEditorText: getText,
+          onTerminalInput: onReg,
+          custom(
+            factory: (
+              tui: TUI,
+              theme: unknown,
+              kb: unknown,
+              done: (res: unknown) => void,
+            ) => Component,
+          ) {
+            return new Promise<void>((resolve) => {
+              factory(fakeTui, undefined, undefined, () => {
+                overlayPromiseResolved = true;
+                resolve();
+              });
+            });
+          },
+        },
+      }) as unknown as ExtensionContext;
+
+    const ctx1 = makeFakeCtx(
+      () => "stale-non-empty",
+      () => () => {
+        ctx1Unsubscribed = true;
+      },
+    );
+    const ctx2 = makeFakeCtx(
+      () => fakeEditor.text,
+      (handler) => {
+        ctx2Listener = handler;
+        return () => {
+          ctx2Listener = null;
+        };
+      },
+    );
+
+    const ctrl = new TroopTreeController({ widgetKey: "pi-troop" });
+    const snap = makeSnapshot();
+    ctrl.refresh(ctx1, snap, null);
+    // Switching ctx rebinds onTerminalInput cleanly (unsubscribing ctx1)
+    ctrl.refresh(ctx2, snap, null);
+    assert.equal(ctx1Unsubscribed, true);
+    assert.ok(ctx2Listener);
+
+    const widgetRef = mountedWidget as TroopTreeWidget | null;
+    assert.ok(widgetRef);
+    const lines = widgetRef.render(100);
+    assert.ok(lines.length >= 2);
+
+    // Simulate pi-tui's press + click sequence on root row (y=0) BEFORE any keyboard ↓
+    const pressRes = widgetRef.handleMouse({
+      type: "press",
+      button: "left",
+      x: 2,
+      y: 0,
+      screenX: 2,
+      screenY: 0,
+      width: 100,
+      height: lines.length,
+      shift: false,
+      alt: false,
+      ctrl: false,
+    });
+    assert.equal(pressRes?.handled, true);
+    assert.equal(widgetRef.focused, false, "press must not toggle state early");
+
+    const clickRes = widgetRef.handleMouse({
+      type: "click",
+      button: "left",
+      x: 2,
+      y: 0,
+      screenX: 2,
+      screenY: 0,
+      width: 100,
+      height: lines.length,
+      shift: false,
+      alt: false,
+      ctrl: false,
+    });
+    assert.equal(clickRes?.handled, true);
+    assert.equal(clickRes?.focus, true);
+    fakeTui.setFocus(widgetRef);
+    assert.equal(widgetRef.focused, true);
+
+    // Pressing Esc now restores focus cleanly to fakeEditor (no focus trap!)
+    widgetRef.handleInput("\x1b");
+    assert.equal(focusedComp, fakeEditor as unknown as Component);
+
+    // 2. Leading 'f' while already following end goes into commandInput (e.g. "fix ...")
+    const store = new AgentStreamStore();
+    store.upsertAgent("worker:t1", {
+      role: "worker",
+      label: "t1",
+      taskId: "t1",
+      status: "running",
+    });
+    const steerCalls: string[] = [];
+    const overlay = new AgentStreamOverlayComponent({
+      store,
+      initialAgentNodeId: "worker:t1",
+      getAgentIds: () => ["worker:t1"],
+      tui: fakeTui,
+      onSteerWorker: async (_taskId, message) => {
+        steerCalls.push(message);
+        // Simulate controller emitting worker_steered telemetry simultaneously
+        store.recordSteer("worker:t1", message, "live");
+        return { ok: true, detail: "live" };
+      },
+      onClose: () => {},
+    });
+    overlay.render(100);
+    assert.equal(overlay.isFollowingEnd(), true);
+    for (const ch of "fix bug") overlay.handleInput(ch);
+    assert.equal(overlay.getInputValue(), "fix bug");
+    overlay.handleInput("\r");
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(steerCalls, ["fix bug"]);
+    assert.equal(
+      store.getEntries("worker:t1").filter((e) => e.kind === "steer").length,
+      1,
+      "steer must not be double-recorded when controller telemetry also fires",
+    );
+
+    // 3. Disposing controller while overlay is open resolves ctx.ui.custom Promise via done()
+    const openPromise = ctrl.openStreamForAgent(ctx2, "worker:t1");
+    await new Promise((r) => setTimeout(r, 5));
+    ctrl.dispose(ctx2);
+    await openPromise;
+    assert.equal(overlayPromiseResolved, true);
+  });
 });

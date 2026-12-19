@@ -395,23 +395,33 @@ export class AgentStreamStore {
   ): AgentStreamMeta {
     const existing = this.buffers.get(agentNodeId);
     const now = patch.lastActivityAt ?? new Date().toISOString();
-    if (
-      existing &&
-      opts?.resetOnNewAttempt &&
-      patch.attempt !== undefined &&
-      existing.meta.attempt !== undefined &&
-      patch.attempt > existing.meta.attempt
-    ) {
-      existing.lastOutputSnapshot = undefined;
-      existing.lastActionSignature = undefined;
-      existing.meta.endedAt = undefined;
-      existing.meta.error = undefined;
-      existing.meta.stalled = false;
-      this.pushEntry(existing, {
-        ts: now,
-        kind: "status",
-        text: `── Attempt #${patch.attempt} started ──`,
-      });
+    if (existing && opts?.resetOnNewAttempt) {
+      const isNewAttempt =
+        patch.attempt !== undefined &&
+        existing.meta.attempt !== undefined &&
+        patch.attempt > existing.meta.attempt;
+      const isRestartAfterTerminal =
+        patch.status === "running" &&
+        (existing.meta.status === "completed" ||
+          existing.meta.status === "failed" ||
+          existing.meta.status === "stopped" ||
+          existing.meta.endedAt !== undefined);
+      if (isNewAttempt || isRestartAfterTerminal) {
+        existing.lastOutputSnapshot = undefined;
+        existing.lastActionSignature = undefined;
+        existing.meta.endedAt = undefined;
+        existing.meta.error = undefined;
+        existing.meta.stalled = false;
+        existing.meta.currentAction = undefined;
+        existing.meta.toolName = undefined;
+        this.pushEntry(existing, {
+          ts: now,
+          kind: "status",
+          text: isNewAttempt
+            ? `── Attempt #${patch.attempt} started ──`
+            : "── Restarted ──",
+        });
+      }
     }
     const buf = this.ensureBuffer(agentNodeId, patch);
     this.notify(agentNodeId);
@@ -749,10 +759,21 @@ export class AgentStreamStore {
     if (!clean) return;
     const buf = this.ensureBuffer(agentNodeId, { lastActivityAt: ts });
     const modeTag = mode ? ` (${mode})` : "";
+    const text = `Steer${modeTag}: ${clean}`;
+    // Avoid duplicate steer entries when both controller audit telemetry
+    // (`worker_steered`) and local overlay confirmation record the same steer.
+    const last = buf.entries[buf.entries.length - 1];
+    if (
+      last &&
+      last.kind === "steer" &&
+      (last.text === text || last.text.endsWith(`: ${clean}`))
+    ) {
+      return;
+    }
     this.pushEntry(buf, {
       ts,
       kind: "steer",
-      text: `Steer${modeTag}: ${clean}`,
+      text,
     });
     this.notify(agentNodeId);
   }

@@ -1337,6 +1337,7 @@ export interface TroopTreeWidgetOptions {
   tui?: TUI;
   theme?: MinimalWidgetThemeLike;
   getNowMs?: () => number;
+  onBeforeFocus?: () => void;
   onSelectAgent?: (agentNodeId: string) => void;
   onReturnToEditor?: (forwardInput?: string) => void;
 }
@@ -1456,6 +1457,7 @@ export class TroopTreeWidget implements Component, Focusable {
   private tui?: TUI;
   private theme?: MinimalWidgetThemeLike;
   private readonly getNowMs: () => number;
+  private readonly onBeforeFocus?: () => void;
   private readonly onSelectAgent?: (agentNodeId: string) => void;
   private readonly onReturnToEditor?: (forwardInput?: string) => void;
 
@@ -1475,6 +1477,7 @@ export class TroopTreeWidget implements Component, Focusable {
     this.tui = opts?.tui;
     this.theme = opts?.theme;
     this.getNowMs = opts?.getNowMs ?? (() => Date.now());
+    this.onBeforeFocus = opts?.onBeforeFocus;
     this.onSelectAgent = opts?.onSelectAgent;
     this.onReturnToEditor = opts?.onReturnToEditor;
   }
@@ -1708,11 +1711,21 @@ export class TroopTreeWidget implements Component, Focusable {
   }
 
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-    if (event.type !== "click" && !(event.type === "press" && event.button === "left")) {
+    if (event.button !== "left") {
       return undefined;
     }
     const target = this.renderedRowTargets[event.y];
     if (!target) return undefined;
+
+    // In pi-tui, a left click dispatches `press` (mousedown) followed by `click`
+    // (mouseup) when `press` returns handled. Consume `press` without mutating
+    // state so `click` executes the action exactly once.
+    if (event.type === "press") {
+      return { handled: true, render: false };
+    }
+    if (event.type !== "click") {
+      return undefined;
+    }
 
     if (target.kind === "root") {
       if (this.focused) {
@@ -1721,6 +1734,7 @@ export class TroopTreeWidget implements Component, Focusable {
         return { handled: true, render: true };
       }
       if (this.hasSelectableRows()) {
+        this.onBeforeFocus?.();
         this.enterFocus(0);
         return { handled: true, focus: true, render: true };
       }
@@ -1728,6 +1742,7 @@ export class TroopTreeWidget implements Component, Focusable {
     }
 
     if (target.kind === "group") {
+      this.onBeforeFocus?.();
       this.selectedIndex = target.nodeIndex;
       this.toggleGroup(target.groupId);
       return { handled: true, focus: true, render: true };
