@@ -23,7 +23,7 @@ import {
   type PiLike,
 } from "../src/runner/pi-subagents.ts";
 import { TroopStore, listRuns } from "../src/store.ts";
-import type { VerifierVerdict } from "../src/types.ts";
+import type { AgentTelemetryEvent, VerifierVerdict } from "../src/types.ts";
 import {
   WorktreeManager,
   applyIntegration,
@@ -1281,5 +1281,92 @@ describe("Structured completion summary & suppressNotify rpc_detached auto-detec
     } finally {
       adapter.dispose();
     }
+  });
+
+  it("streams live worker & verifier progress, activeVerifierActivities, and verdicts through onAgentTelemetry", async () => {
+    const repo = await createTempGitRepo();
+    const wm = await WorktreeManager.create(repo.root, {
+      cacheRoot: repo.cacheRoot,
+    });
+    const plan = makeSimplePlan("Telemetry test", [
+      {
+        id: "t1",
+        title: "Edit a",
+        description: "Update src/a.ts",
+        dependsOn: [],
+        ownedPaths: ["src/a.ts"],
+        acceptanceCriteria: ["src/a.ts updated"],
+        complexity: "high",
+      },
+    ]);
+
+    const telemetryEvents: AgentTelemetryEvent[] = [];
+    let observedVerifierAction: string | undefined;
+
+    const runner = new FakeRunnerAdapter({
+      onSpawn: async (req, handle) => {
+        if (req.agent === "troop-worker") {
+          handle.emitProgress({
+            output: "editing src/a.ts",
+            currentAction: "edit src/a.ts",
+            toolName: "edit",
+          });
+          await fs.writeFile(path.join(req.cwd, "src/a.ts"), "export const a = 77;\n");
+          handle.complete({ output: "Updated src/a.ts" });
+          return;
+        }
+        if (req.agent === "troop-verifier") {
+          handle.emitProgress({
+            output: "checking diff",
+            currentAction: "checking contracts",
+            toolName: "read",
+          });
+          const snap = ctrl.getSnapshot();
+          observedVerifierAction =
+            snap.activeVerifierActivities?.t1?.currentAction ??
+            snap.activeVerifierActivities?.final?.currentAction;
+          handle.complete({ structuredOutput: passVerdict() });
+        }
+      },
+    });
+
+    const ctrl = await TroopController.createFromPlan(plan, {
+      repoRoot: repo.root,
+      worktreeManager: wm,
+      runner,
+      config: { verifierPolicy: "always" },
+      onAgentTelemetry: (ev) => telemetryEvents.push(ev),
+    });
+    controllersToClose.push(ctrl);
+
+    const settled = await ctrl.waitUntilSettled();
+    assert.equal(settled.status, "completed");
+    assert.equal(observedVerifierAction, "checking contracts");
+    assert.ok(
+      telemetryEvents.some(
+        (e) =>
+          e.kind === "runner_event" &&
+          e.agentNodeId === "worker:t1" &&
+          e.event.type === "progress" &&
+          e.event.currentAction === "edit src/a.ts",
+      ),
+    );
+    assert.ok(
+      telemetryEvents.some(
+        (e) =>
+          e.kind === "runner_event" &&
+          e.agentNodeId === "verifier:t1" &&
+          e.event.type === "progress" &&
+          e.event.currentAction === "checking contracts",
+      ),
+    );
+    assert.ok(
+      telemetryEvents.some(
+        (e) =>
+          e.kind === "verdict" &&
+          e.agentNodeId === "verifier:t1" &&
+          e.verdict.pass === true,
+      ),
+    );
   });
 });

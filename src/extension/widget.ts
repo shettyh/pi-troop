@@ -1,4 +1,12 @@
 import {
+  type Component,
+  type Focusable,
+  type TUI,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
+  decodePrintableKey,
+  isKeyRelease,
+  matchesKey,
   replaceControlCharacters,
   sliceByColumn,
   stripTerminalSequences,
@@ -12,10 +20,13 @@ import {
 import { formatDurationMs, formatUsd } from "../format-utils.ts";
 import { formatShortRoleLabel } from "../task-lookup.ts";
 import type {
+  ActiveVerifierActivity,
   ActiveWorkerActivity,
   PauseReason,
   TaskNode,
+  WorkerTier,
 } from "../types.ts";
+import type { AgentStreamMeta } from "./agent-stream-store.ts";
 import type { TroopLandingState } from "./types.ts";
 
 export type WidgetThemeTone =
@@ -47,12 +58,15 @@ export interface TroopWidgetRenderOptions {
   width?: number;
   theme?: MinimalWidgetThemeLike;
   landing?: TroopLandingState | null;
+  scouts?: readonly AgentStreamMeta[];
   nowMs?: number;
   includeDivider?: boolean;
+  showTreeHint?: boolean;
 }
 
 const DEFAULT_WIDTH = 100;
 const MAX_TREE_ROWS = 5;
+const MAX_EXPANDED_ROWS = 12;
 const PROGRESS_BAR_WIDTH = 8;
 
 interface StyledSegment {
@@ -631,7 +645,8 @@ function buildSummarySegments(
 }
 
 interface ActiveAgentRow {
-  kind: "worker" | "verifier";
+  kind: "worker" | "verifier" | "scout" | "final_verifier";
+  agentNodeId?: string;
   taskId: string;
   taskTitle?: string;
   phase?: string;
@@ -639,6 +654,42 @@ interface ActiveAgentRow {
   attempt?: number;
   elapsed?: string;
   stalled?: boolean;
+  tierBadge?: string;
+}
+
+function hasConfiguredTierModels(snapshot: TroopStatusSnapshotLike): boolean {
+  const cm = snapshot.run.config.complexityModels;
+  if (!cm) return false;
+  return Boolean(
+    cm.low?.model ||
+      cm.low?.thinking ||
+      cm.medium?.model ||
+      cm.medium?.thinking ||
+      cm.high?.model ||
+      cm.high?.thinking,
+  );
+}
+
+function formatTierBadge(
+  tier: WorkerTier | undefined,
+  showTier: boolean,
+): string | undefined {
+  if (!showTier || !tier) return undefined;
+  if (tier === "easy") return "[easy]";
+  if (tier === "medium") return "[med]";
+  return "[hard]";
+}
+
+function resolveWorkerTier(
+  act: ActiveWorkerActivity | undefined,
+  task: TaskNode | undefined,
+): WorkerTier | undefined {
+  const explicit = act?.tier ?? act?.difficulty;
+  if (explicit) return explicit;
+  if (task?.complexity === "low") return "easy";
+  if (task?.complexity === "medium") return "medium";
+  if (task?.complexity === "high") return "hard";
+  return undefined;
 }
 
 function resolveActivePhaseSummary(tasks: readonly TaskNode[]): string | undefined {
@@ -732,25 +783,41 @@ function collectActiveAgentRows(
   snapshot: TroopStatusSnapshotLike,
   nowMs: number,
 ): { rows: ActiveAgentRow[]; verifyingCount: number; hasStalled: boolean } {
-  const { tasks, activeWorkerActivities } = snapshot;
+  const { tasks, activeWorkerActivities, activeVerifierActivities } = snapshot;
   const taskMap = new Map<string, TaskNode>();
   for (const t of tasks) {
     taskMap.set(t.id, t);
   }
+  const tieredConfigured = hasConfiguredTierModels(snapshot);
 
   // Collect verifying task IDs first so verifying tasks are never duplicated as workers.
   const seenVerifying = new Set<string>();
   const verifierRows: ActiveAgentRow[] = [];
+  let hasStalled = false;
   const pushVerifying = (taskId: string) => {
     if (seenVerifying.has(taskId)) return;
     seenVerifying.add(taskId);
     const task = taskMap.get(taskId);
+    const vAct: ActiveVerifierActivity | undefined =
+      activeVerifierActivities?.[taskId];
+    const cleanAction = vAct?.currentAction
+      ? sanitizeInline(vAct.currentAction)
+      : "";
+    const cleanRecent = vAct?.recentOutput
+      ? sanitizeInline(vAct.recentOutput)
+      : "";
+    if (vAct?.stalled) hasStalled = true;
     verifierRows.push({
       kind: "verifier",
+      agentNodeId: `verifier:${taskId}`,
       taskId: sanitizeInline(taskId),
       taskTitle: task?.title ? sanitizeInline(task.title) : undefined,
       phase: task?.phase?.trim() ? sanitizeInline(task.phase) : undefined,
-      action: "verifying…",
+      action: cleanAction || cleanRecent || "verifying…",
+      elapsed: vAct?.startedAt
+        ? formatElapsed(vAct.startedAt, nowMs)
+        : undefined,
+      stalled: vAct?.stalled,
     });
   };
 
@@ -765,7 +832,6 @@ function collectActiveAgentRows(
 
   const workerRows: ActiveAgentRow[] = [];
   const seenWorkers = new Set<string>();
-  let hasStalled = false;
 
   const pushActivity = (act: ActiveWorkerActivity) => {
     if (seenVerifying.has(act.taskId) || seenWorkers.has(act.taskId)) return;
@@ -779,8 +845,14 @@ function collectActiveAgentRows(
       : "";
     const cleanRecent = act.recentOutput ? sanitizeInline(act.recentOutput) : "";
     const action = cleanAction || cleanRecent || "working…";
+    const tier = resolveWorkerTier(act, task);
+    const tierBadge = formatTierBadge(
+      tier,
+      tieredConfigured || Boolean(act.escalated || act.escalatedFrom),
+    );
     workerRows.push({
       kind: "worker",
+      agentNodeId: `worker:${act.taskId}`,
       taskId: sanitizeInline(act.taskId),
       taskTitle: task?.title ? sanitizeInline(task.title) : undefined,
       phase: task?.phase?.trim() ? sanitizeInline(task.phase) : undefined,
@@ -788,6 +860,7 @@ function collectActiveAgentRows(
       attempt: act.attempt,
       elapsed: formatElapsed(act.startedAt, nowMs),
       stalled: act.stalled,
+      tierBadge,
     });
   };
 
@@ -811,8 +884,10 @@ function collectActiveAgentRows(
     ) {
       seenWorkers.add(t.id);
       const lastAttempt = t.attempts[t.attempts.length - 1];
+      const tier = resolveWorkerTier(undefined, t);
       workerRows.push({
         kind: "worker",
+        agentNodeId: `worker:${t.id}`,
         taskId: sanitizeInline(t.id),
         taskTitle: t.title ? sanitizeInline(t.title) : undefined,
         phase: t.phase?.trim() ? sanitizeInline(t.phase) : undefined,
@@ -821,6 +896,7 @@ function collectActiveAgentRows(
         elapsed: lastAttempt?.startedAt
           ? formatElapsed(lastAttempt.startedAt, nowMs)
           : undefined,
+        tierBadge: formatTierBadge(tier, tieredConfigured),
       });
     }
   }
@@ -963,9 +1039,15 @@ function renderActiveAgentTreeLine(
 ): string {
   const connector = isLast ? " └─ " : " ├─ ";
   const glyph =
-    row.kind === "verifier" ? "◆" : row.stalled ? "⚠" : "●";
+    row.kind === "verifier" || row.kind === "final_verifier"
+      ? "◆"
+      : row.kind === "scout"
+        ? "⌕"
+        : row.stalled
+          ? "⚠"
+          : "●";
   const glyphTone: WidgetThemeTone =
-    row.kind === "verifier"
+    row.kind === "verifier" || row.kind === "final_verifier"
       ? "accent"
       : row.stalled
         ? "warning"
@@ -976,12 +1058,15 @@ function renderActiveAgentTreeLine(
 
   const attemptText =
     row.attempt !== undefined && row.attempt > 1 ? ` #${row.attempt}` : "";
+  const tierText = row.tierBadge ? ` ${row.tierBadge}` : "";
 
   const cleanTaskId = sanitizeInline(row.taskId);
   const rolePrefix =
     row.kind === "verifier"
       ? `${formatShortRoleLabel("troop-verifier")} `
-      : "";
+      : row.kind === "scout"
+        ? "scout "
+        : "";
   const showTitle =
     width >= 96 && Boolean(row.taskTitle && row.taskTitle.trim().length > 0);
   const titleBudget = Math.min(24, Math.max(10, Math.floor(contentWidth * 0.25)));
@@ -1009,7 +1094,9 @@ function renderActiveAgentTreeLine(
   }
 
   const labelTotalWidth =
-    visibleWidth(labelPlain) + visibleWidth(attemptText);
+    visibleWidth(labelPlain) +
+    visibleWidth(tierText) +
+    visibleWidth(attemptText);
   const minActionGap = 2;
   const trailingGap = trailingWidth > 0 ? 2 : 0;
   const actionBudget =
@@ -1022,6 +1109,9 @@ function renderActiveAgentTreeLine(
     { text: labelPlain, tone: "text" },
   ];
 
+  if (tierText) {
+    segments.push({ text: tierText, tone: "accent" });
+  }
   if (attemptText) {
     segments.push({ text: attemptText, tone: "dim" });
   }
@@ -1059,6 +1149,8 @@ function renderTreeRowLine(
   switch (row.kind) {
     case "worker":
     case "verifier":
+    case "scout":
+    case "final_verifier":
       return renderActiveAgentTreeLine(row, isLast, width, theme);
 
     case "overflow": {
@@ -1189,4 +1281,1216 @@ export function createTroopWidgetFactory(
       // Stateless per snapshot; pi calls render(width) on resize/redraw.
     },
   });
+}
+
+// ---------------------------------------------------------------------------
+// Persistent Stateful Focusable Tree Widget
+// ---------------------------------------------------------------------------
+
+export interface InteractiveTreeGroupNode {
+  kind: "group";
+  groupId: string;
+  label: string;
+  doneCount: number;
+  totalCount: number;
+  allDone: boolean;
+  collapsed: boolean;
+  depth: number;
+}
+
+export interface InteractiveTreeAgentNode {
+  kind: "agent";
+  agentNodeId: string;
+  parentGroupId?: string;
+  role: "scout" | "worker" | "verifier" | "merge" | "final_verifier";
+  glyph: string;
+  tone: WidgetThemeTone;
+  label: string;
+  tierBadge?: string;
+  attempt?: number;
+  action: string;
+  elapsed?: string;
+  stalled?: boolean;
+  depth: number;
+  isLastInBranch: boolean;
+  ancestorHasMore: boolean[];
+}
+
+export type InteractiveTreeNode =
+  | InteractiveTreeGroupNode
+  | InteractiveTreeAgentNode;
+
+type RenderedRowTarget =
+  | { kind: "root" }
+  | { kind: "group"; groupId: string; nodeIndex: number }
+  | { kind: "agent"; agentNodeId: string; nodeIndex?: number }
+  | null;
+
+export interface TroopTreeWidgetState {
+  snapshot?: TroopStatusSnapshotLike | null;
+  landing?: TroopLandingState | null;
+  scouts?: readonly AgentStreamMeta[];
+  hasFinalVerifierStream?: boolean;
+}
+
+export interface TroopTreeWidgetOptions {
+  tui?: TUI;
+  theme?: MinimalWidgetThemeLike;
+  getNowMs?: () => number;
+  onSelectAgent?: (agentNodeId: string) => void;
+  onReturnToEditor?: (forwardInput?: string) => void;
+}
+
+function taskStatusGlyphAndTone(
+  task: TaskNode,
+  stalled: boolean | undefined,
+): { glyph: string; tone: WidgetThemeTone } {
+  if (stalled) return { glyph: "⚠", tone: "warning" };
+  switch (task.status) {
+    case "running":
+      return { glyph: "●", tone: "accent" };
+    case "verifying":
+      return { glyph: "◆", tone: "accent" };
+    case "queued_for_merge":
+      return { glyph: "⧗", tone: "muted" };
+    case "integrated":
+      return { glyph: "✓", tone: "success" };
+    case "failed":
+      return { glyph: "✗", tone: "error" };
+    case "blocked":
+      return { glyph: "⚠", tone: "warning" };
+    case "skipped":
+      return { glyph: "–", tone: "dim" };
+    case "pending":
+    case "ready":
+    default:
+      return { glyph: "○", tone: "dim" };
+  }
+}
+
+function scoutStatusGlyphAndTone(
+  scout: AgentStreamMeta,
+): { glyph: string; tone: WidgetThemeTone } {
+  if (scout.stalled) return { glyph: "⚠", tone: "warning" };
+  switch (scout.status) {
+    case "running":
+    case "queued":
+      return { glyph: "⌕", tone: "accent" };
+    case "completed":
+      return { glyph: "✓", tone: "success" };
+    case "failed":
+      return { glyph: "✗", tone: "error" };
+    case "stopped":
+    default:
+      return { glyph: "–", tone: "dim" };
+  }
+}
+
+function isPlainPrintableInput(data: string): boolean {
+  if (!data) return false;
+  const decoded = decodePrintableKey(data);
+  if (decoded !== undefined && decoded.length > 0) {
+    return true;
+  }
+  if (data.length === 1) {
+    const code = data.charCodeAt(0);
+    return code >= 0x20 && code <= 0x7e;
+  }
+  return false;
+}
+
+function renderTreePrefix(
+  depth: number,
+  isLast: boolean,
+  ancestorHasMore: readonly boolean[],
+): string {
+  let prefix = " ";
+  for (let d = 0; d < depth - 1; d++) {
+    prefix += ancestorHasMore[d] ? "│  " : "   ";
+  }
+  prefix += isLast ? "└─ " : "├─ ";
+  return prefix;
+}
+
+function appendRightHintToLine(
+  baseSegments: StyledSegment[],
+  hintCandidates: string | readonly string[],
+  width: number,
+  theme: MinimalWidgetThemeLike | undefined,
+): string {
+  const candidates =
+    typeof hintCandidates === "string" ? [hintCandidates] : hintCandidates;
+  const baseWidth = baseSegments.reduce(
+    (acc, seg) => acc + visibleWidth(seg.text),
+    0,
+  );
+  if (width >= 60) {
+    for (const hintText of candidates) {
+      const hintWidth = visibleWidth(hintText);
+      if (baseWidth + 2 + hintWidth <= width) {
+        const pad = width - baseWidth - hintWidth;
+        return renderSegmentsClamped(
+          [
+            ...baseSegments,
+            { text: " ".repeat(pad), separator: true },
+            { text: hintText, tone: "dim" },
+          ],
+          width,
+          theme,
+        );
+      }
+    }
+  }
+  return renderSegmentsClamped(baseSegments, width, theme);
+}
+
+/**
+ * Persistent, stateful, Focusable below-editor swarm tree widget.
+ * Mounted once via `ctx.ui.setWidget("pi-troop", factory, { placement: "belowEditor" })`
+ * and updated in-place via `.update(...)` so selection, fold state, and mouse hit-targets
+ * survive every live telemetry redraw.
+ */
+export class TroopTreeWidget implements Component, Focusable {
+  focused = false;
+
+  private tui?: TUI;
+  private theme?: MinimalWidgetThemeLike;
+  private readonly getNowMs: () => number;
+  private readonly onSelectAgent?: (agentNodeId: string) => void;
+  private readonly onReturnToEditor?: (forwardInput?: string) => void;
+
+  private snapshot: TroopStatusSnapshotLike | null = null;
+  private landing: TroopLandingState | null = null;
+  private scouts: AgentStreamMeta[] = [];
+  private hasFinalVerifierStream = false;
+
+  private selectedIndex = 0;
+  private scrollOffset = 0;
+  private readonly collapsedGroups = new Set<string>();
+  private readonly userToggledGroups = new Set<string>();
+  private cachedNodes: InteractiveTreeNode[] = [];
+  private renderedRowTargets: RenderedRowTarget[] = [];
+
+  constructor(opts?: TroopTreeWidgetOptions) {
+    this.tui = opts?.tui;
+    this.theme = opts?.theme;
+    this.getNowMs = opts?.getNowMs ?? (() => Date.now());
+    this.onSelectAgent = opts?.onSelectAgent;
+    this.onReturnToEditor = opts?.onReturnToEditor;
+  }
+
+  bindHost(tui: TUI | undefined, theme: MinimalWidgetThemeLike | undefined): void {
+    this.tui = tui;
+    this.theme = theme;
+  }
+
+  update(state: TroopTreeWidgetState): void {
+    if ("snapshot" in state) {
+      this.snapshot = state.snapshot ?? null;
+    }
+    if ("landing" in state) {
+      this.landing = state.landing ?? null;
+    }
+    if (state.scouts !== undefined) {
+      this.scouts = [...state.scouts];
+    }
+    if (state.hasFinalVerifierStream !== undefined) {
+      this.hasFinalVerifierStream = state.hasFinalVerifierStream;
+    }
+
+    // Auto-collapse finished scouts once a wave starts unless user explicitly toggled scouts.
+    const anyScoutActive = this.scouts.some(
+      (s) => s.status === "running" || s.status === "queued",
+    );
+    if (!this.userToggledGroups.has("scouts")) {
+      if (anyScoutActive || !this.snapshot) {
+        this.collapsedGroups.delete("scouts");
+      } else if (this.scouts.length > 0 && this.snapshot) {
+        this.collapsedGroups.add("scouts");
+      }
+    }
+
+    this.cachedNodes = this.buildInteractiveNodes(this.getNowMs());
+    this.clampSelection();
+    this.tui?.requestRender();
+  }
+
+  isEmpty(): boolean {
+    const hasRun =
+      this.snapshot !== null && this.snapshot.run.status !== "aborted";
+    return !hasRun && this.scouts.length === 0;
+  }
+
+  hasSelectableRows(): boolean {
+    const nodes = this.buildInteractiveNodes(this.getNowMs());
+    return nodes.length > 0;
+  }
+
+  getSelectableAgentIds(): string[] {
+    const ids: string[] = [];
+    const seen = new Set<string>();
+    const push = (id: string) => {
+      if (!seen.has(id)) {
+        seen.add(id);
+        ids.push(id);
+      }
+    };
+    for (const scout of this.scouts) {
+      push(scout.agentNodeId);
+    }
+    if (this.snapshot && this.snapshot.run.status !== "aborted") {
+      for (const task of this.snapshot.tasks) {
+        push(`worker:${task.id}`);
+        const hasVerifier =
+          task.status === "verifying" ||
+          Boolean(this.snapshot.activeVerifierActivities?.[task.id]) ||
+          task.attempts.some((a) => a.verdict !== undefined);
+        if (hasVerifier) {
+          push(`verifier:${task.id}`);
+        }
+      }
+      if (
+        this.snapshot.run.status === "verifying_final" ||
+        Boolean(this.snapshot.activeVerifierActivities?.final) ||
+        this.hasFinalVerifierStream
+      ) {
+        push("verifier:final");
+      }
+    }
+    return ids;
+  }
+
+  enterFocus(index = 0): void {
+    this.focused = true;
+    this.cachedNodes = this.buildInteractiveNodes(this.getNowMs());
+    this.selectedIndex = Math.max(
+      0,
+      Math.min(index, Math.max(0, this.cachedNodes.length - 1)),
+    );
+    this.ensureSelectedVisible();
+    this.tui?.requestRender();
+  }
+
+  getSelectedIndex(): number {
+    return this.selectedIndex;
+  }
+
+  getSelectedNode(): InteractiveTreeNode | undefined {
+    return this.cachedNodes[this.selectedIndex];
+  }
+
+  invalidate(): void {
+    // Re-computed dynamically per render.
+  }
+
+  dispose(): void {
+    this.focused = false;
+    this.renderedRowTargets = [];
+  }
+
+  private clampSelection(): void {
+    if (this.cachedNodes.length === 0) {
+      this.selectedIndex = 0;
+      this.scrollOffset = 0;
+      return;
+    }
+    if (this.selectedIndex >= this.cachedNodes.length) {
+      this.selectedIndex = this.cachedNodes.length - 1;
+    }
+    if (this.selectedIndex < 0) {
+      this.selectedIndex = 0;
+    }
+    this.ensureSelectedVisible();
+  }
+
+  private ensureSelectedVisible(): void {
+    if (this.selectedIndex < this.scrollOffset) {
+      this.scrollOffset = this.selectedIndex;
+    } else if (this.selectedIndex >= this.scrollOffset + MAX_EXPANDED_ROWS) {
+      this.scrollOffset = Math.max(0, this.selectedIndex - MAX_EXPANDED_ROWS + 1);
+    }
+  }
+
+  private toggleGroup(groupId: string): void {
+    this.userToggledGroups.add(groupId);
+    if (this.collapsedGroups.has(groupId)) {
+      this.collapsedGroups.delete(groupId);
+    } else {
+      this.collapsedGroups.add(groupId);
+    }
+    this.cachedNodes = this.buildInteractiveNodes(this.getNowMs());
+    this.clampSelection();
+    this.tui?.requestRender();
+  }
+
+  handleInput(data: string): void {
+    if (!data || isKeyRelease(data)) return;
+
+    this.cachedNodes = this.buildInteractiveNodes(this.getNowMs());
+    this.clampSelection();
+
+    if (matchesKey(data, "escape")) {
+      this.focused = false;
+      this.onReturnToEditor?.();
+      this.tui?.requestRender();
+      return;
+    }
+
+    if (matchesKey(data, "down") || data === "j") {
+      if (this.cachedNodes.length > 0) {
+        this.selectedIndex = Math.min(
+          this.cachedNodes.length - 1,
+          this.selectedIndex + 1,
+        );
+        this.ensureSelectedVisible();
+        this.tui?.requestRender();
+      }
+      return;
+    }
+
+    if (matchesKey(data, "up") || data === "k") {
+      if (this.selectedIndex <= 0) {
+        this.focused = false;
+        this.onReturnToEditor?.();
+        this.tui?.requestRender();
+        return;
+      }
+      this.selectedIndex -= 1;
+      this.ensureSelectedVisible();
+      this.tui?.requestRender();
+      return;
+    }
+
+    const current = this.cachedNodes[this.selectedIndex];
+
+    if (matchesKey(data, "right")) {
+      if (current?.kind === "group" && current.collapsed) {
+        this.toggleGroup(current.groupId);
+      }
+      return;
+    }
+
+    if (matchesKey(data, "left")) {
+      if (current?.kind === "group" && !current.collapsed) {
+        this.toggleGroup(current.groupId);
+        return;
+      }
+      if (current?.kind === "agent" && current.parentGroupId) {
+        const parentIdx = this.cachedNodes.findIndex(
+          (n) => n.kind === "group" && n.groupId === current.parentGroupId,
+        );
+        if (parentIdx >= 0) {
+          this.selectedIndex = parentIdx;
+          this.ensureSelectedVisible();
+          this.tui?.requestRender();
+        }
+      }
+      return;
+    }
+
+    if (matchesKey(data, "enter") || matchesKey(data, "return")) {
+      if (!current) return;
+      if (current.kind === "group") {
+        this.toggleGroup(current.groupId);
+        return;
+      }
+      this.onSelectAgent?.(current.agentNodeId);
+      return;
+    }
+
+    // Never trap the user: any printable character immediately returns focus to the
+    // main editor and forwards the keystroke.
+    if (isPlainPrintableInput(data)) {
+      this.focused = false;
+      this.onReturnToEditor?.(data);
+      this.tui?.requestRender();
+    }
+  }
+
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (event.type !== "click" && !(event.type === "press" && event.button === "left")) {
+      return undefined;
+    }
+    const target = this.renderedRowTargets[event.y];
+    if (!target) return undefined;
+
+    if (target.kind === "root") {
+      if (this.focused) {
+        this.focused = false;
+        this.onReturnToEditor?.();
+        return { handled: true, render: true };
+      }
+      if (this.hasSelectableRows()) {
+        this.enterFocus(0);
+        return { handled: true, focus: true, render: true };
+      }
+      return { handled: true };
+    }
+
+    if (target.kind === "group") {
+      this.selectedIndex = target.nodeIndex;
+      this.toggleGroup(target.groupId);
+      return { handled: true, focus: true, render: true };
+    }
+
+    if (target.kind === "agent") {
+      if (target.nodeIndex !== undefined) {
+        this.selectedIndex = target.nodeIndex;
+      }
+      this.onSelectAgent?.(target.agentNodeId);
+      return { handled: true, render: true };
+    }
+
+    return undefined;
+  }
+
+  private buildInteractiveNodes(nowMs: number): InteractiveTreeNode[] {
+    const nodes: InteractiveTreeNode[] = [];
+    const snap =
+      this.snapshot && this.snapshot.run.status !== "aborted"
+        ? this.snapshot
+        : null;
+    const hasTasks = Boolean(snap && snap.tasks.length > 0);
+    const hasFinalVerify = Boolean(
+      snap &&
+        (snap.run.status === "verifying_final" ||
+          snap.activeVerifierActivities?.final ||
+          this.hasFinalVerifierStream),
+    );
+
+    // 1. Scouts branch (only when present)
+    if (this.scouts.length > 0) {
+      const doneScouts = this.scouts.filter(
+        (s) => s.status === "completed",
+      ).length;
+      const allDone =
+        doneScouts === this.scouts.length &&
+        this.scouts.every(
+          (s) => s.status !== "running" && s.status !== "queued",
+        );
+      const collapsed = this.collapsedGroups.has("scouts");
+      const hasSiblingsAfterScouts = hasTasks || hasFinalVerify;
+      nodes.push({
+        kind: "group",
+        groupId: "scouts",
+        label: "scouts",
+        doneCount: doneScouts,
+        totalCount: this.scouts.length,
+        allDone,
+        collapsed,
+        depth: 1,
+      });
+      if (!collapsed) {
+        for (let i = 0; i < this.scouts.length; i++) {
+          const scout = this.scouts[i]!;
+          const { glyph, tone } = scoutStatusGlyphAndTone(scout);
+          const action =
+            scout.currentAction ||
+            (scout.status === "completed"
+              ? "done"
+              : scout.status === "failed"
+                ? (scout.error ?? "failed")
+                : scout.status === "stopped"
+                  ? "stopped"
+                  : "scouting…");
+          const endRef = scout.endedAt ? Date.parse(scout.endedAt) : nowMs;
+          const elapsed = formatElapsed(
+            scout.startedAt,
+            Number.isFinite(endRef) ? endRef : nowMs,
+          );
+          nodes.push({
+            kind: "agent",
+            agentNodeId: scout.agentNodeId,
+            parentGroupId: "scouts",
+            role: "scout",
+            glyph,
+            tone,
+            label: sanitizeInline(scout.label),
+            action: sanitizeInline(action),
+            elapsed,
+            stalled: scout.stalled,
+            depth: 2,
+            isLastInBranch: i === this.scouts.length - 1,
+            ancestorHasMore: [hasSiblingsAfterScouts],
+          });
+        }
+      }
+    }
+
+    if (!snap) {
+      return nodes;
+    }
+
+    const tieredConfigured = hasConfiguredTierModels(snap);
+    const hasPhases = snap.tasks.some(
+      (t) => typeof t.phase === "string" && t.phase.trim().length > 0,
+    );
+
+    const pushTaskSubtree = (
+      task: TaskNode,
+      depth: number,
+      isLastTask: boolean,
+      ancestorHasMore: boolean[],
+      parentGroupId?: string,
+    ) => {
+      const act = snap.activeWorkerActivities?.[task.id];
+      const vAct = snap.activeVerifierActivities?.[task.id];
+      const { glyph, tone } = taskStatusGlyphAndTone(task, act?.stalled);
+      const tier = resolveWorkerTier(act, task);
+      const tierBadge = formatTierBadge(
+        tier,
+        tieredConfigured || Boolean(act?.escalated || act?.escalatedFrom),
+      );
+      const lastAttempt = task.attempts[task.attempts.length - 1];
+      const attempt = act?.attempt ?? lastAttempt?.attempt;
+
+      let action: string;
+      if (task.status === "running") {
+        action =
+          (act?.currentAction && sanitizeInline(act.currentAction)) ||
+          (act?.recentOutput && sanitizeInline(act.recentOutput)) ||
+          "working…";
+      } else if (task.status === "verifying") {
+        action =
+          (vAct?.currentAction && sanitizeInline(vAct.currentAction)) ||
+          "verifying…";
+      } else if (task.status === "queued_for_merge") {
+        action = "queued for merge";
+      } else if (task.status === "integrated") {
+        action = "integrated";
+      } else if (task.status === "failed") {
+        action = lastAttempt?.summary
+          ? sanitizeInline(lastAttempt.summary)
+          : "failed";
+      } else if (task.status === "blocked") {
+        action = "blocked";
+      } else if (task.status === "skipped") {
+        action = "skipped";
+      } else {
+        action = "pending";
+      }
+
+      const elapsed = act?.startedAt
+        ? formatElapsed(act.startedAt, nowMs)
+        : task.status === "running" && lastAttempt?.startedAt
+          ? formatElapsed(lastAttempt.startedAt, nowMs)
+          : undefined;
+
+      const cleanId = sanitizeInline(task.id);
+      const cleanTitle = task.title ? sanitizeInline(task.title) : "";
+      const label = cleanTitle ? `${cleanId} · ${cleanTitle}` : cleanId;
+
+      nodes.push({
+        kind: "agent",
+        agentNodeId: `worker:${task.id}`,
+        parentGroupId,
+        role: "worker",
+        glyph,
+        tone,
+        label,
+        tierBadge,
+        attempt,
+        action,
+        elapsed,
+        stalled: act?.stalled,
+        depth,
+        isLastInBranch: isLastTask,
+        ancestorHasMore,
+      });
+
+      // Child sub-nodes under task: verifier / merge
+      const children: Array<{
+        role: "verifier" | "merge";
+        agentNodeId: string;
+        glyph: string;
+        tone: WidgetThemeTone;
+        label: string;
+        action: string;
+        elapsed?: string;
+        stalled?: boolean;
+      }> = [];
+
+      const hasVerifierNode =
+        task.status === "verifying" ||
+        Boolean(vAct) ||
+        (lastAttempt?.verdict !== undefined && !lastAttempt.verdict.pass);
+      if (hasVerifierNode) {
+        const vAction =
+          (vAct?.currentAction && sanitizeInline(vAct.currentAction)) ||
+          (task.status === "verifying"
+            ? "verifying…"
+            : lastAttempt?.verdict && !lastAttempt.verdict.pass
+              ? `rejected (${lastAttempt.verdict.blockers.length} blocker${lastAttempt.verdict.blockers.length === 1 ? "" : "s"})`
+              : "verified");
+        children.push({
+          role: "verifier",
+          agentNodeId: `verifier:${task.id}`,
+          glyph: vAct?.stalled ? "⚠" : "◆",
+          tone:
+            vAct?.stalled
+              ? "warning"
+              : task.status === "verifying"
+                ? "accent"
+                : lastAttempt?.verdict?.pass === false
+                  ? "error"
+                  : "success",
+          label: "verifier",
+          action: vAction,
+          elapsed: vAct?.startedAt
+            ? formatElapsed(vAct.startedAt, nowMs)
+            : undefined,
+          stalled: vAct?.stalled,
+        });
+      }
+
+      if (task.status === "queued_for_merge") {
+        children.push({
+          role: "merge",
+          agentNodeId: `worker:${task.id}`,
+          glyph: "⇄",
+          tone: "muted",
+          label: "merge",
+          action: "waiting in merge lane…",
+        });
+      }
+
+      const childAncestors = [...ancestorHasMore, !isLastTask];
+      for (let c = 0; c < children.length; c++) {
+        const child = children[c]!;
+        nodes.push({
+          kind: "agent",
+          agentNodeId: child.agentNodeId,
+          parentGroupId,
+          role: child.role,
+          glyph: child.glyph,
+          tone: child.tone,
+          label: child.label,
+          action: child.action,
+          elapsed: child.elapsed,
+          stalled: child.stalled,
+          depth: depth + 1,
+          isLastInBranch: c === children.length - 1,
+          ancestorHasMore: childAncestors,
+        });
+      }
+    };
+
+    if (hasPhases) {
+      const phaseOrder: string[] = [];
+      const phaseBuckets = new Map<string, TaskNode[]>();
+      for (const t of snap.tasks) {
+        const key = t.phase?.trim() || "General";
+        let list = phaseBuckets.get(key);
+        if (!list) {
+          list = [];
+          phaseBuckets.set(key, list);
+          phaseOrder.push(key);
+        }
+        list.push(t);
+      }
+
+      for (let p = 0; p < phaseOrder.length; p++) {
+        const phaseName = phaseOrder[p]!;
+        const bucket = phaseBuckets.get(phaseName)!;
+        const doneCount = bucket.filter(
+          (t) => t.status === "integrated" || t.status === "skipped",
+        ).length;
+        const groupId = `phase:${phaseName}`;
+        const collapsed = this.collapsedGroups.has(groupId);
+        const hasSiblingsAfterPhase = p < phaseOrder.length - 1 || hasFinalVerify;
+        nodes.push({
+          kind: "group",
+          groupId,
+          label: sanitizeInline(phaseName),
+          doneCount,
+          totalCount: bucket.length,
+          allDone: doneCount === bucket.length,
+          collapsed,
+          depth: 1,
+        });
+        if (!collapsed) {
+          for (let i = 0; i < bucket.length; i++) {
+            pushTaskSubtree(
+              bucket[i]!,
+              2,
+              i === bucket.length - 1,
+              [hasSiblingsAfterPhase],
+              groupId,
+            );
+          }
+        }
+      }
+    } else {
+      for (let i = 0; i < snap.tasks.length; i++) {
+        pushTaskSubtree(
+          snap.tasks[i]!,
+          1,
+          i === snap.tasks.length - 1 && !hasFinalVerify,
+          [],
+        );
+      }
+    }
+
+    if (hasFinalVerify) {
+      const fv = snap.activeVerifierActivities?.final;
+      nodes.push({
+        kind: "agent",
+        agentNodeId: "verifier:final",
+        role: "final_verifier",
+        glyph: fv?.stalled ? "⚠" : "◆",
+        tone: fv?.stalled ? "warning" : "accent",
+        label: "final-verify",
+        action:
+          (fv?.currentAction && sanitizeInline(fv.currentAction)) ||
+          (snap.run.status === "verifying_final"
+            ? "final verification…"
+            : "completed"),
+        elapsed: fv?.startedAt ? formatElapsed(fv.startedAt, nowMs) : undefined,
+        stalled: fv?.stalled,
+        depth: 1,
+        isLastInBranch: true,
+        ancestorHasMore: [],
+      });
+    }
+
+    return nodes;
+  }
+
+  private renderRootLine(
+    width: number,
+    nowMs: number,
+    hint: string | readonly string[] | undefined,
+  ): string {
+    const theme = this.theme;
+    const snap =
+      this.snapshot && this.snapshot.run.status !== "aborted"
+        ? this.snapshot
+        : null;
+
+    if (!snap) {
+      const runningScouts = this.scouts.filter(
+        (s) => s.status === "running" || s.status === "queued",
+      ).length;
+      const doneScouts = this.scouts.filter(
+        (s) => s.status === "completed",
+      ).length;
+      const dotTone: WidgetThemeTone = runningScouts > 0 ? "accent" : "success";
+      const summary =
+        runningScouts > 0
+          ? `${runningScouts} scouting`
+          : `${doneScouts}/${this.scouts.length} scouted`;
+      const baseSegments: StyledSegment[] = [
+        { text: " " },
+        { text: "●", tone: dotTone },
+        { text: " " },
+        { text: "Troop(Scouting codebase…)", bold: true },
+        { text: "  ", separator: true },
+        { text: summary, tone: runningScouts > 0 ? "accent" : "success" },
+      ];
+      return hint
+        ? appendRightHintToLine(baseSegments, hint, width, theme)
+        : renderSegmentsClamped(baseSegments, width, theme);
+    }
+
+    const { verifyingCount, hasStalled } = collectActiveAgentRows(snap, nowMs);
+    const dotTone = resolveDotTone(snap, this.landing, hasStalled);
+    const summarySegments = buildSummarySegments(
+      snap,
+      this.landing,
+      width,
+      verifyingCount,
+    );
+    const shortestHint =
+      typeof hint === "string"
+        ? hint
+        : Array.isArray(hint) && hint.length > 0
+          ? hint[hint.length - 1]
+          : undefined;
+    const hintBudget =
+      shortestHint && width >= 60 ? visibleWidth(shortestHint) + 2 : 0;
+    const summaryWidth = summarySegments.reduce(
+      (acc, s) => acc + visibleWidth(s.text),
+      0,
+    );
+    const goalWrapperCols = 12;
+    const minGoalCols = Math.min(10, Math.max(1, width - 10));
+    const maxGoalCols = Math.min(
+      44,
+      Math.max(minGoalCols, Math.floor(width * 0.4)),
+    );
+    const availableForGoal = Math.max(
+      minGoalCols,
+      Math.min(maxGoalCols, width - goalWrapperCols - summaryWidth - hintBudget),
+    );
+    const goalRaw = sanitizeInline(snap.run.goal || snap.run.id);
+    const clippedGoal = clipText(goalRaw, availableForGoal);
+
+    const rootSegments: StyledSegment[] = [
+      { text: " " },
+      { text: "●", tone: dotTone },
+      { text: " " },
+      { text: `Troop(${clippedGoal})`, bold: true },
+    ];
+    if (summarySegments.length > 0) {
+      rootSegments.push({ text: "  ", separator: true });
+      rootSegments.push(...summarySegments);
+    }
+
+    return hint
+      ? appendRightHintToLine(rootSegments, hint, width, theme)
+      : renderSegmentsClamped(rootSegments, width, theme);
+  }
+
+  private renderInteractiveNodeLine(
+    node: InteractiveTreeNode,
+    selected: boolean,
+    width: number,
+  ): string {
+    const theme = this.theme;
+    const cursor = selected ? "▸" : " ";
+
+    if (node.kind === "group") {
+      const fold = node.collapsed ? "▸" : "▾";
+      const statusGlyph = node.allDone ? "✓ " : "";
+      const countText = `(${node.doneCount}/${node.totalCount})`;
+      const segs: StyledSegment[] = [
+        { text: cursor, tone: selected ? "accent" : "dim", bold: selected },
+        { text: "├─ ", tone: "borderMuted" },
+        { text: `${fold} `, tone: selected ? "accent" : "muted" },
+        ...(statusGlyph
+          ? [{ text: statusGlyph, tone: "success" as const }]
+          : []),
+        {
+          text: `${node.label} `,
+          tone: selected ? "accent" : "text",
+          bold: selected,
+        },
+        { text: countText, tone: "dim" },
+      ];
+      return renderSegmentsClamped(segs, width, theme);
+    }
+
+    const rawPrefix = renderTreePrefix(
+      node.depth,
+      node.isLastInBranch,
+      node.ancestorHasMore,
+    );
+    // Replace leading space with selection cursor when selected.
+    const prefixBody = rawPrefix.slice(1);
+    const prefixCols = 1 + visibleWidth(prefixBody) + 2; // cursor + prefixBody + glyph + space
+    const contentWidth = Math.max(0, width - prefixCols);
+
+    const tierText = node.tierBadge ? ` ${node.tierBadge}` : "";
+    const attemptText =
+      node.attempt !== undefined && node.attempt > 1 ? ` #${node.attempt}` : "";
+
+    const trailingSegments: StyledSegment[] = [];
+    let trailingWidth = 0;
+    if (node.stalled) {
+      trailingSegments.push({ text: "[stalled?]", tone: "warning" });
+      trailingWidth += visibleWidth("[stalled?]");
+    }
+    if (node.elapsed) {
+      if (trailingSegments.length > 0) {
+        trailingSegments.push({ text: " ", separator: true });
+        trailingWidth += 1;
+      }
+      trailingSegments.push({ text: node.elapsed, tone: "dim" });
+      trailingWidth += visibleWidth(node.elapsed);
+    }
+
+    const labelBudget = Math.max(
+      12,
+      Math.min(40, Math.floor(contentWidth * 0.48)),
+    );
+    const clippedLabel = clipText(node.label, labelBudget);
+    const labelTotalWidth =
+      visibleWidth(clippedLabel) +
+      visibleWidth(tierText) +
+      visibleWidth(attemptText);
+    const minActionGap = 2;
+    const trailingGap = trailingWidth > 0 ? 2 : 0;
+    const actionBudget =
+      contentWidth -
+      labelTotalWidth -
+      minActionGap -
+      trailingGap -
+      trailingWidth;
+
+    const segs: StyledSegment[] = [
+      { text: cursor, tone: selected ? "accent" : "dim", bold: selected },
+      { text: prefixBody, tone: "borderMuted" },
+      { text: node.glyph, tone: node.tone },
+      { text: " " },
+      {
+        text: clippedLabel,
+        tone: selected ? "accent" : "text",
+        bold: selected,
+      },
+    ];
+
+    if (tierText) {
+      segs.push({ text: tierText, tone: "accent" });
+    }
+    if (attemptText) {
+      segs.push({ text: attemptText, tone: "dim" });
+    }
+
+    const clippedAction =
+      actionBudget >= 6 ? clipText(node.action, actionBudget) : "";
+    if (clippedAction.length > 0) {
+      segs.push({ text: "  ", separator: true });
+      segs.push({ text: clippedAction, tone: selected ? "text" : "muted" });
+      if (trailingWidth > 0) {
+        const usedSoFar =
+          labelTotalWidth + minActionGap + visibleWidth(clippedAction);
+        const pad = Math.max(2, contentWidth - usedSoFar - trailingWidth);
+        segs.push({ text: " ".repeat(pad), separator: true });
+        segs.push(...trailingSegments);
+      }
+    } else if (
+      trailingWidth > 0 &&
+      contentWidth - labelTotalWidth - 2 >= trailingWidth
+    ) {
+      const pad = Math.max(2, contentWidth - labelTotalWidth - trailingWidth);
+      segs.push({ text: " ".repeat(pad), separator: true });
+      segs.push(...trailingSegments);
+    }
+
+    return renderSegmentsClamped(segs, width, theme);
+  }
+
+  render(rawWidth: number): string[] {
+    this.renderedRowTargets = [];
+    if (this.isEmpty()) return [];
+    if (!Number.isFinite(rawWidth)) return [];
+    const width = Math.floor(rawWidth);
+    if (width <= 0) return [];
+
+    const nowMs = this.getNowMs();
+    this.cachedNodes = this.buildInteractiveNodes(nowMs);
+    this.clampSelection();
+
+    const lines: string[] = [];
+
+    if (this.focused && this.cachedNodes.length > 0) {
+      lines.push(
+        this.renderRootLine(width, nowMs, [
+          "↑/↓ select · Enter stream · Esc editor",
+          "↑/↓ · Enter · Esc",
+        ]),
+      );
+      this.renderedRowTargets.push({ kind: "root" });
+
+      const start = this.scrollOffset;
+      const end = Math.min(
+        this.cachedNodes.length,
+        start + MAX_EXPANDED_ROWS,
+      );
+
+      if (start > 0) {
+        lines.push(
+          renderSegmentsClamped(
+            [{ text: ` │  ↑ ${start} more above`, tone: "dim" }],
+            width,
+            this.theme,
+          ),
+        );
+        this.renderedRowTargets.push(null);
+      }
+
+      for (let i = start; i < end; i++) {
+        const node = this.cachedNodes[i]!;
+        lines.push(
+          this.renderInteractiveNodeLine(node, i === this.selectedIndex, width),
+        );
+        this.renderedRowTargets.push(
+          node.kind === "group"
+            ? { kind: "group", groupId: node.groupId, nodeIndex: i }
+            : { kind: "agent", agentNodeId: node.agentNodeId, nodeIndex: i },
+        );
+      }
+
+      const remainingBelow = this.cachedNodes.length - end;
+      if (remainingBelow > 0) {
+        lines.push(
+          renderSegmentsClamped(
+            [{ text: ` │  ↓ ${remainingBelow} more below`, tone: "dim" }],
+            width,
+            this.theme,
+          ),
+        );
+        this.renderedRowTargets.push(null);
+      }
+
+      lines.push(styleFg(this.theme, "borderMuted", "─".repeat(width)));
+      this.renderedRowTargets.push(null);
+      return lines;
+    }
+
+    // Compact unfocused mode
+    const hint = this.cachedNodes.length > 0 ? "↓ tree" : undefined;
+    lines.push(this.renderRootLine(width, nowMs, hint));
+    this.renderedRowTargets.push({ kind: "root" });
+
+    const snap =
+      this.snapshot && this.snapshot.run.status !== "aborted"
+        ? this.snapshot
+        : null;
+
+    if (!snap) {
+      // Pre-dispatch scouting mode: show active/recent scout rows directly.
+      const visibleScouts = this.scouts.slice(0, MAX_TREE_ROWS);
+      for (let i = 0; i < visibleScouts.length; i++) {
+        const s = visibleScouts[i]!;
+        const isLast =
+          i === visibleScouts.length - 1 &&
+          this.scouts.length <= MAX_TREE_ROWS;
+        const endRef = s.endedAt ? Date.parse(s.endedAt) : nowMs;
+        const row: ActiveAgentRow = {
+          kind: "scout",
+          agentNodeId: s.agentNodeId,
+          taskId: sanitizeInline(s.label),
+          action:
+            s.currentAction ||
+            (s.status === "completed"
+              ? "done"
+              : s.status === "failed"
+                ? (s.error ?? "failed")
+                : "scouting…"),
+          elapsed: formatElapsed(
+            s.startedAt,
+            Number.isFinite(endRef) ? endRef : nowMs,
+          ),
+          stalled: s.stalled,
+        };
+        lines.push(renderTreeRowLine(row, isLast, width, this.theme));
+        this.renderedRowTargets.push({
+          kind: "agent",
+          agentNodeId: s.agentNodeId,
+        });
+      }
+      if (this.scouts.length > MAX_TREE_ROWS) {
+        lines.push(
+          renderTreeRowLine(
+            {
+              kind: "overflow",
+              count: this.scouts.length - MAX_TREE_ROWS,
+              shown: MAX_TREE_ROWS,
+            },
+            true,
+            width,
+            this.theme,
+          ),
+        );
+        this.renderedRowTargets.push(null);
+      }
+      lines.push(styleFg(this.theme, "borderMuted", "─".repeat(width)));
+      this.renderedRowTargets.push(null);
+      return lines;
+    }
+
+    const { rows: activeAgents } = collectActiveAgentRows(snap, nowMs);
+    const treeRows = buildTreeRows(snap, activeAgents);
+
+    // Include compact collapsed scouts summary when running and scouts ran.
+    const compactItems: Array<{
+      line: string;
+      target: RenderedRowTarget;
+    }> = [];
+
+    if (this.scouts.length > 0 && snap.run.status === "running") {
+      const doneScouts = this.scouts.filter((s) => s.status === "completed").length;
+      const runningScouts = this.scouts.filter(
+        (s) => s.status === "running" || s.status === "queued",
+      );
+      if (runningScouts.length > 0) {
+        const s = runningScouts[0]!;
+        const row: ActiveAgentRow = {
+          kind: "scout",
+          agentNodeId: s.agentNodeId,
+          taskId: sanitizeInline(s.label),
+          action: s.currentAction || "scouting…",
+          elapsed: formatElapsed(s.startedAt, nowMs),
+          stalled: s.stalled,
+        };
+        compactItems.push({
+          line: renderTreeRowLine(
+            row,
+            treeRows.length === 0,
+            width,
+            this.theme,
+          ),
+          target: { kind: "agent", agentNodeId: s.agentNodeId },
+        });
+      } else {
+        const connector = treeRows.length === 0 ? " └─ " : " ├─ ";
+        compactItems.push({
+          line: renderSegmentsClamped(
+            [
+              { text: connector, tone: "borderMuted" },
+              { text: "✓ ", tone: "success" },
+              {
+                text: `scouts (${doneScouts}/${this.scouts.length})`,
+                tone: "muted",
+              },
+            ],
+            width,
+            this.theme,
+          ),
+          target: { kind: "group", groupId: "scouts", nodeIndex: 0 },
+        });
+      }
+    }
+
+    if (snap.run.status === "verifying_final") {
+      const fv = snap.activeVerifierActivities?.final;
+      const row: ActiveAgentRow = {
+        kind: "final_verifier",
+        agentNodeId: "verifier:final",
+        taskId: "final-verify",
+        action:
+          (fv?.currentAction && sanitizeInline(fv.currentAction)) ||
+          "final verification…",
+        elapsed: fv?.startedAt ? formatElapsed(fv.startedAt, nowMs) : undefined,
+        stalled: fv?.stalled,
+      };
+      compactItems.push({
+        line: renderTreeRowLine(row, true, width, this.theme),
+        target: { kind: "agent", agentNodeId: "verifier:final" },
+      });
+    } else {
+      for (let i = 0; i < treeRows.length; i++) {
+        const row = treeRows[i]!;
+        const isLast = i === treeRows.length - 1;
+        const target: RenderedRowTarget =
+          row.kind === "worker" ||
+          row.kind === "verifier" ||
+          row.kind === "scout" ||
+          row.kind === "final_verifier"
+            ? {
+                kind: "agent",
+                agentNodeId:
+                  row.agentNodeId ??
+                  (row.kind === "verifier"
+                    ? `verifier:${row.taskId}`
+                    : `worker:${row.taskId}`),
+              }
+            : null;
+        compactItems.push({
+          line: renderTreeRowLine(row, isLast, width, this.theme),
+          target,
+        });
+      }
+    }
+
+    for (const item of compactItems) {
+      lines.push(item.line);
+      this.renderedRowTargets.push(item.target);
+    }
+
+    lines.push(styleFg(this.theme, "borderMuted", "─".repeat(width)));
+    this.renderedRowTargets.push(null);
+    return lines;
+  }
 }

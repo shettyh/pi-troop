@@ -2,7 +2,9 @@ import type { ProposalArbitrationResult } from "../proposals.ts";
 import type { recomputeTaskStates } from "../dag.ts";
 import type { TroopStore } from "../store.ts";
 import type {
+  ActiveVerifierActivity,
   ActiveWorkerActivity,
+  AgentTelemetryEvent,
   BudgetState,
   PauseReason,
   RunConfig,
@@ -25,7 +27,9 @@ import type {
   WorkerDifficulty,
 } from "../types.ts";
 export type {
+  ActiveVerifierActivity,
   ActiveWorkerActivity,
+  AgentTelemetryEvent,
   SteerTaskResult,
   TaskInspection,
   TroopCompletionSummary,
@@ -46,6 +50,7 @@ export interface TroopControllerOptions {
   autoResumeOnRecover?: boolean;
   onStateChange?: (snapshot: TroopStatusSnapshot) => void;
   onAlert?: (message: string, level: "info" | "warning" | "error") => void;
+  onAgentTelemetry?: (event: AgentTelemetryEvent) => void;
 }
 
 export interface CreateFromPlanTaskInput {

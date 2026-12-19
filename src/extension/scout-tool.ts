@@ -9,6 +9,7 @@ import {
   readRepoMemory,
 } from "../repo-memory.ts";
 import type {
+  AgentTelemetryEvent,
   BudgetState,
   RunUsage,
   RunnerAdapter,
@@ -69,6 +70,7 @@ export interface ExecuteTroopScoutOptions {
   userConfigOpts?: UserConfigOptions;
   signal?: AbortSignal;
   onUpdate?: (update: TroopScoutProgressUpdate) => void;
+  onAgentTelemetry?: (event: AgentTelemetryEvent) => void;
 }
 
 export interface TroopScoutResult {
@@ -420,11 +422,35 @@ export async function executeTroopScout(
     }
 
     if (event.type === "progress") {
+      opts.onAgentTelemetry?.({
+        kind: "runner_event",
+        agentNodeId: `scout:${waiter.queryId}`,
+        role: "scout",
+        label: waiter.topic,
+        scoutId: waiter.queryId,
+        ...(scoutModelOverride?.model
+          ? { model: scoutModelOverride.model }
+          : {}),
+        event,
+        timestamp: new Date().toISOString(),
+      });
       waiter.onProgress?.(event.currentAction ?? event.toolName);
       return;
     }
 
     if (event.type === "completed") {
+      opts.onAgentTelemetry?.({
+        kind: "runner_event",
+        agentNodeId: `scout:${waiter.queryId}`,
+        role: "scout",
+        label: waiter.topic,
+        scoutId: waiter.queryId,
+        ...(scoutModelOverride?.model
+          ? { model: scoutModelOverride.model }
+          : {}),
+        event,
+        timestamp: new Date().toISOString(),
+      });
       settleWaiter(waiter, {
         id: waiter.queryId,
         topic: waiter.topic,
@@ -434,6 +460,18 @@ export async function executeTroopScout(
         runId: waiter.runId ?? event.runId,
       });
     } else if (event.type === "failed" || event.type === "stopped") {
+      opts.onAgentTelemetry?.({
+        kind: "runner_event",
+        agentNodeId: `scout:${waiter.queryId}`,
+        role: "scout",
+        label: waiter.topic,
+        scoutId: waiter.queryId,
+        ...(scoutModelOverride?.model
+          ? { model: scoutModelOverride.model }
+          : {}),
+        event,
+        timestamp: new Date().toISOString(),
+      });
       settleWaiter(waiter, {
         id: waiter.queryId,
         topic: waiter.topic,
@@ -505,6 +543,21 @@ export async function executeTroopScout(
     });
 
     runningTopics.set(query.id, query.topic);
+    opts.onAgentTelemetry?.({
+      kind: "runner_event",
+      agentNodeId: `scout:${query.id}`,
+      role: "scout",
+      label: query.topic,
+      scoutId: query.id,
+      ...(scoutModelOverride?.model ? { model: scoutModelOverride.model } : {}),
+      event: {
+        type: "started",
+        runId: requestId,
+        requestId,
+        nodeId: `scout:${query.id}`,
+      },
+      timestamp: new Date().toISOString(),
+    });
     emitProgress(`started ${query.id}`);
 
     let resolveWaiter!: (outcome: TroopScoutQueryOutcome) => void;
