@@ -37,6 +37,7 @@ import {
 } from "../repo-memory.ts";
 import { resolveTaskByRef } from "../task-lookup.ts";
 import type {
+  AgentTelemetryEvent,
   BudgetState,
   RunConfig,
   RunnerAdapter,
@@ -88,6 +89,7 @@ export interface TroopOrchestratorHost {
   ): Promise<TroopControllerLike>;
   getPreDispatchScoutCostUsd?(): number;
   recordScoutUsage(delta: BudgetState): void;
+  onScoutTelemetry?(ctx: ExtensionContext, event: AgentTelemetryEvent): void;
   suppressWakeupForRunId(runId: string): () => void;
   handleTerminal(
     ctrl: TroopControllerLike,
@@ -941,6 +943,11 @@ export function registerTroopOrchestratorHooksAndTools(
             : {}),
           userConfigOpts: host.getUserConfigOpts(),
           signal,
+          onAgentTelemetry: host.onScoutTelemetry
+            ? (event) => {
+                host.onScoutTelemetry?.(ctx, event);
+              }
+            : undefined,
           onUpdate: onUpdate
             ? (update) => {
                 onUpdate(update);
