@@ -7,6 +7,7 @@ import path from "node:path";
 import { DEFAULT_PROTECTED_PATHS, DEFAULT_RUN_CONFIG } from "../src/config.ts";
 import { buildCleanGitEnv } from "../src/io.ts";
 import { isPathProtected } from "../src/paths.ts";
+import { resolveAutoVerifyCommandsForRepo } from "../src/extension/orchestrator-tools.ts";
 import {
   MAX_COMMAND_CHARS,
   MAX_CONVENTIONS,
@@ -1027,5 +1028,91 @@ describe("formatRepoMemoryForScoutPrompt", () => {
     assert.ok(defaultFormatted);
     assert.ok(defaultFormatted.length <= 3000);
     assert.ok(defaultFormatted.endsWith("... (truncated)"));
+  });
+
+  it("tracks verify command durations and auto-demotes slow (>30s) per-merge commands to final-only", () => {
+    const repoRoot = makeTempRepo();
+    try {
+      const mem = updateRepoMemoryFromRun(
+        repoRoot,
+        makeBaseInput({
+          run: {
+            status: "completed",
+            config: {
+              perMergeVerifyCommands: ["npm run typecheck", "npm run slow-lint"],
+              finalVerifyCommands: ["npm test"],
+            },
+          },
+          tasks: [
+            {
+              id: "t1",
+              title: "Task 1",
+              status: "integrated",
+              ownedPaths: ["src/a.ts"],
+              dependsOn: [],
+              attempts: [{ outcome: "integrated", summary: "ok" }],
+            },
+          ],
+          events: [
+            {
+              type: "verify_command_finished",
+              phase: "per_merge",
+              command: "npm run typecheck",
+              exitCode: 0,
+              durationMs: 2400,
+            },
+            {
+              type: "verify_command_finished",
+              phase: "per_merge",
+              command: "npm run slow-lint",
+              exitCode: 0,
+              durationMs: 35_000,
+            },
+          ],
+        }),
+      );
+
+      assert.deepEqual(mem.verifiedCommands.perMerge, ["npm run typecheck"]);
+      assert.ok(mem.verifiedCommands.final.includes("npm run slow-lint"));
+      assert.ok(mem.verifiedCommands.final.includes("npm test"));
+      assert.deepEqual(mem.verifiedCommands.slowCommands, ["npm run slow-lint"]);
+      assert.equal(mem.verifiedCommands.commandDurationsMs?.["npm run typecheck"], 2400);
+      assert.equal(mem.verifiedCommands.commandDurationsMs?.["npm run slow-lint"], 35_000);
+
+      const reloaded = readRepoMemory(repoRoot)!;
+      assert.deepEqual(reloaded.verifiedCommands.perMerge, ["npm run typecheck"]);
+      assert.deepEqual(reloaded.verifiedCommands.slowCommands, ["npm run slow-lint"]);
+
+      // resolveAutoVerifyCommandsForRepo moves demoted slow repoMemory perMerge commands
+      // into finalVerifyCommands instead of dropping them, and preserves prior final commands.
+      fs.writeFileSync(
+        path.join(repoRoot, "package.json"),
+        JSON.stringify({
+          scripts: { typecheck: "tsc --noEmit", test: "node --test" },
+        }),
+        "utf8",
+      );
+      const memWithSlowPerMerge: RepoMemory = {
+        ...reloaded,
+        verifiedCommands: {
+          perMerge: ["npm run typecheck", "npm run custom-slow"],
+          final: ["npm run custom-final"],
+          slowCommands: ["npm run custom-slow"],
+          commandDurationsMs: { "npm run custom-slow": 45_000 },
+        },
+      };
+      fs.writeFileSync(
+        getRepoMemoryPath(repoRoot),
+        JSON.stringify(memWithSlowPerMerge, null, 2),
+        "utf8",
+      );
+      const autoVerify = resolveAutoVerifyCommandsForRepo(repoRoot);
+      assert.deepEqual(autoVerify.perMerge, ["npm run typecheck"]);
+      assert.ok(autoVerify.final.includes("npm test"));
+      assert.ok(autoVerify.final.includes("npm run custom-slow"));
+      assert.ok(autoVerify.final.includes("npm run custom-final"));
+    } finally {
+      cleanupDir(repoRoot);
+    }
   });
 });

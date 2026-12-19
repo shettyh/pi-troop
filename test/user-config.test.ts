@@ -14,6 +14,7 @@ import {
   RETIRED_PERSISTED_KEYS,
   VALID_THINKING_LEVELS,
   detectSuggestedFinalVerifyCommands,
+  detectSuggestedVerifyCommands,
   getPersistedConfigValue,
   isConfigurableKey,
   isValidThinkingLevel,
@@ -23,6 +24,7 @@ import {
   resolveConfigurableKey,
   resolveGlobalConfigPath,
   resolveRoleModels,
+  resolveWorkerTierModels,
   saveGlobalConfig,
   setPersistedConfigKey,
   unsetPersistedConfigKey,
@@ -30,6 +32,10 @@ import {
   type PersistedTroopConfig,
   type UserConfigOptions,
 } from "../src/user-config.ts";
+import {
+  TroopModelsOverlayComponent,
+  runModelsOverlay,
+} from "../src/extension/configure-ui.ts";
 
 const tempDirs: string[] = [];
 
@@ -79,6 +85,9 @@ describe("user-config paths & atomic global load/save", () => {
       model: "default",
       "scout.model": "default",
       "worker.model": "default",
+      "worker.easy": "default",
+      "worker.medium": "default",
+      "worker.hard": "default",
       "verifier.model": "default",
     });
 
@@ -156,6 +165,9 @@ describe("models-only schema, default fallback & role overrides", () => {
       model: "global",
       "scout.model": "global",
       "worker.model": "default",
+      "worker.easy": "default",
+      "worker.medium": "default",
+      "worker.hard": "default",
       "verifier.model": "global",
     });
   });
@@ -405,6 +417,9 @@ describe("parseModelThinkingSpec & key mutation helpers", () => {
       "model",
       "scout.model",
       "worker.model",
+      "worker.easy",
+      "worker.medium",
+      "worker.hard",
       "verifier.model",
     ]);
     assert.deepEqual([...MODEL_SLOTS], ["default", "scout", "worker", "verifier"]);
@@ -613,5 +628,334 @@ describe("detectSuggestedFinalVerifyCommands", () => {
 
     const emptyRepo = makeTempDir("empty-");
     assert.deepEqual(detectSuggestedFinalVerifyCommands(emptyRepo), []);
+
+    assert.deepEqual(detectSuggestedVerifyCommands(npmRepo), {
+      perMerge: ["npm run typecheck", "npm run lint"],
+      final: ["npm run typecheck", "npm run lint", "npm test"],
+    });
+    assert.deepEqual(detectSuggestedVerifyCommands(pnpmRepo), {
+      perMerge: [],
+      final: ["pnpm test"],
+    });
+  });
+});
+
+describe("hierarchical worker tier config & strict no-thinking-on-inherit validation", () => {
+  it("supports string or tiered worker config with graceful inheritance and canonical JSON collapsing", () => {
+    const fakeHome = makeTempDir("tiered-");
+    const opts: UserConfigOptions = { homeDir: fakeHome, env: {} };
+
+    let cfg: PersistedTroopConfig = {};
+    cfg = setPersistedConfigKey(cfg, "scout.model", "anthropic/claude-haiku-4");
+    cfg = setPersistedConfigKey(cfg, "worker.model", "anthropic/claude-sonnet-4:medium");
+    assert.deepEqual(cfg, {
+      models: {
+        scout: "anthropic/claude-haiku-4",
+        worker: "anthropic/claude-sonnet-4:medium",
+      },
+    });
+
+    // Adding a tier promotes worker string -> object with default
+    cfg = setPersistedConfigKey(cfg, "worker.easy", "anthropic/claude-haiku-4");
+    cfg = setPersistedConfigKey(cfg, "worker.hard", "anthropic/claude-opus-4:high");
+    assert.deepEqual(cfg, {
+      models: {
+        scout: "anthropic/claude-haiku-4",
+        worker: {
+          default: "anthropic/claude-sonnet-4:medium",
+          easy: "anthropic/claude-haiku-4",
+          hard: "anthropic/claude-opus-4:high",
+        },
+      },
+    });
+    assert.equal(getPersistedConfigValue(cfg, "worker.easy"), "anthropic/claude-haiku-4");
+    assert.equal(getPersistedConfigValue(cfg, "worker.medium"), undefined);
+    assert.equal(getPersistedConfigValue(cfg, "worker.hard"), "anthropic/claude-opus-4:high");
+
+    saveGlobalConfig(cfg, opts);
+    const eff = loadEffectiveConfig(opts);
+    assert.deepEqual(eff.config.roleModels, {
+      "troop-scout": { model: "anthropic/claude-haiku-4" },
+      "troop-worker": { model: "anthropic/claude-sonnet-4", thinking: "medium" },
+    });
+    assert.deepEqual(eff.config.workerTierModels, {
+      easy: { model: "anthropic/claude-haiku-4" },
+      hard: { model: "anthropic/claude-opus-4", thinking: "high" },
+    });
+    assert.equal(eff.sources["worker.easy"], "global");
+    assert.equal(eff.sources["worker.medium"], "default");
+    assert.equal(eff.sources["worker.hard"], "global");
+
+    // Resolve worker tier models without worker.default -> unset tiers inherit session
+    const partialTiered = resolveWorkerTierModels({
+      worker: { easy: "anthropic/claude-haiku-4" },
+    });
+    assert.deepEqual(partialTiered, {
+      easy: { model: "anthropic/claude-haiku-4" },
+    });
+    assert.equal(resolveRoleModels({ worker: { easy: "anthropic/claude-haiku-4" } }), undefined);
+
+    // Unsetting all tiers collapses { default: "..." } back to a plain string
+    cfg = unsetPersistedConfigKey(cfg, "worker.easy");
+    cfg = unsetPersistedConfigKey(cfg, "worker.hard");
+    assert.deepEqual(cfg, {
+      models: {
+        scout: "anthropic/claude-haiku-4",
+        worker: "anthropic/claude-sonnet-4:medium",
+      },
+    });
+  });
+
+  it("strictly rejects standalone :thinking without an explicit model on all slots and tiers", () => {
+    for (const badSpec of [":low", ":medium", ":high", ":xhigh", ":off", "inherit:high", "none:low"]) {
+      assert.throws(() => validatePersistedConfig({ models: { default: badSpec } }));
+      assert.throws(() => validatePersistedConfig({ models: { scout: badSpec } }));
+      assert.throws(() => validatePersistedConfig({ models: { verifier: badSpec } }));
+      assert.throws(() => validatePersistedConfig({ models: { worker: badSpec } }));
+      assert.throws(() =>
+        validatePersistedConfig({ models: { worker: { easy: badSpec } } }),
+      );
+      assert.throws(() =>
+        validatePersistedConfig({ models: { worker: { medium: badSpec } } }),
+      );
+      assert.throws(() =>
+        validatePersistedConfig({ models: { worker: { hard: badSpec } } }),
+      );
+    }
+
+    assert.throws(
+      () => validatePersistedConfig({ models: { worker: { turbo: "openai/gpt-5" } } }),
+      /Unknown worker tier "turbo"/,
+    );
+    assert.throws(
+      () => resolveRunConfig({ workerTierModels: { hard: { thinking: "high" } } }),
+      /thinking requires an explicit model override/,
+    );
+  });
+});
+
+describe("unified /troop models SettingsList overlay UI", () => {
+  it("renders slots, hides [r reasoning] on inherited/non-reasoning slots, supports 1-keypress reasoning, Backspace inherit, and Reset all", async () => {
+    const fakeHome = makeTempDir("models-ui-");
+    const opts: UserConfigOptions = { homeDir: fakeHome, env: {} };
+    let closed = false;
+    let renderCount = 0;
+
+    const overlay = new TroopModelsOverlayComponent({
+      availableModels: [
+        { id: "anthropic/claude-haiku-4", reasoning: false },
+        { id: "anthropic/claude-opus-4", reasoning: true },
+      ],
+      sessionModel: "anthropic/claude-sonnet-4",
+      userConfigOpts: opts,
+      onRequestRender: () => {
+        renderCount++;
+      },
+      onClose: () => {
+        closed = true;
+      },
+    });
+
+    // Initial render: all slots inherit session model, [r reasoning] must NOT appear
+    const initialRender = overlay.render(100).join("\n");
+    assert.match(initialRender, /Scout/);
+    assert.match(initialRender, /Verifier/);
+    assert.match(initialRender, /Workers \(default\)/);
+    assert.match(initialRender, /Easy/);
+    assert.match(initialRender, /Medium/);
+    assert.match(initialRender, /Hard/);
+    assert.match(initialRender, /inherit \(anthropic\/claude-sonnet-4\)/);
+    assert.doesNotMatch(initialRender, /\[r reasoning\]/);
+    assert.equal(overlay.canEditReasoningForSelectedSlot(), false);
+
+    // Pressing 'r' on inherited slot is a no-op (never opens reasoning picker)
+    overlay.handleInput("r");
+    assert.doesNotMatch(overlay.render(100).join("\n"), /Reasoning for/);
+
+    // Select Scout (row 0) -> pick non-reasoning haiku (item index 2: Inherit, Custom, haiku)
+    overlay.handleInput("\r");
+    overlay.handleInput("\x1b[B"); // Custom
+    overlay.handleInput("\x1b[B"); // haiku (reasoning: false)
+    overlay.handleInput("\r");
+    // Non-reasoning model saves immediately without reasoning prompt!
+    assert.equal(loadGlobalConfig(opts).models?.scout, "anthropic/claude-haiku-4");
+    assert.doesNotMatch(overlay.render(100).join("\n"), /Reasoning for/);
+    assert.doesNotMatch(overlay.render(100).join("\n"), /\[r reasoning\]/);
+
+    // Move down to Verifier (row 1) -> select reasoning-capable opus -> 1-keypress 'h' for high
+    overlay.handleInput("\x1b[B"); // Verifier
+    overlay.handleInput("\r");
+    overlay.handleInput("\x1b[B"); // Custom
+    overlay.handleInput("\x1b[B"); // haiku
+    overlay.handleInput("\x1b[B"); // opus (reasoning: true)
+    overlay.handleInput("\r");
+    assert.match(overlay.render(100).join("\n"), /Reasoning for Verifier/);
+    overlay.handleInput("h"); // 1-keypress high
+    assert.equal(loadGlobalConfig(opts).models?.verifier, "anthropic/claude-opus-4:high");
+    assert.equal(overlay.canEditReasoningForSelectedSlot(), true);
+    assert.match(overlay.render(100).join("\n"), /\[r reasoning\]/);
+
+    // Pressing 'r' on explicitly overridden reasoning slot changes reasoning via 1-keypress 'x'
+    overlay.handleInput("r");
+    assert.match(overlay.render(100).join("\n"), /Reasoning for Verifier/);
+    overlay.handleInput("x");
+    assert.equal(loadGlobalConfig(opts).models?.verifier, "anthropic/claude-opus-4:xhigh");
+
+    // Backspace resets Verifier (both model & reasoning) back to inherit
+    overlay.handleInput("\x7f");
+    assert.equal(loadGlobalConfig(opts).models?.verifier, undefined);
+    assert.equal(overlay.canEditReasoningForSelectedSlot(), false);
+
+    // Move to Workers (default) -> set opus:medium, then verify Easy shows `inherit → Workers (...)`
+    overlay.handleInput("\x1b[B"); // Workers (default)
+    overlay.handleInput("\r");
+    overlay.handleInput("\x1b[B");
+    overlay.handleInput("\x1b[B");
+    overlay.handleInput("\x1b[B"); // opus
+    overlay.handleInput("\r");
+    overlay.handleInput("m");
+    assert.match(
+      overlay.render(100).join("\n"),
+      /inherit → Workers \(anthropic\/claude-opus-4:medium\)/,
+    );
+
+    // Navigate to Reset all to inherit (4 rows down: Easy, Medium, Hard, Reset)
+    overlay.handleInput("\x1b[B");
+    overlay.handleInput("\x1b[B");
+    overlay.handleInput("\x1b[B");
+    overlay.handleInput("\x1b[B");
+    overlay.handleInput("\r");
+    assert.deepEqual(loadGlobalConfig(opts), {});
+
+    // Esc closes overlay
+    overlay.handleInput("\x1b");
+    assert.equal(closed, true);
+    assert.ok(renderCount > 0);
+  });
+
+  it("opens via ctx.ui.custom({ overlay: true }) when in tui mode", async () => {
+    const fakeHome = makeTempDir("models-custom-");
+    const opts: UserConfigOptions = { homeDir: fakeHome, env: {} };
+    let usedOverlay = false;
+
+    const fakeCtx = {
+      mode: "tui",
+      hasUI: true,
+      model: { provider: "anthropic", id: "claude-sonnet-4" },
+      modelRegistry: {
+        getAvailable: () => [
+          { provider: "anthropic", id: "claude-haiku-4", reasoning: false },
+        ],
+      },
+      ui: {
+        custom: async (
+          factory: (
+            tui: { requestRender: () => void },
+            theme: Record<string, unknown>,
+            kb: unknown,
+            done: (v: void) => void,
+          ) => TroopModelsOverlayComponent,
+          customOpts?: { overlay?: boolean },
+        ) => {
+          usedOverlay = customOpts?.overlay === true;
+          let resolved = false;
+          const comp = factory(
+            { requestRender: () => {} },
+            {},
+            {},
+            () => {
+              resolved = true;
+            },
+          );
+          comp.handleInput("\x1b");
+          assert.equal(resolved, true);
+        },
+        select: async () => {
+          throw new Error("should not use select fallback in tui mode");
+        },
+        notify: () => {},
+      },
+    } as never;
+
+    await runModelsOverlay(fakeCtx, opts);
+    assert.equal(usedOverlay, true);
+  });
+
+  it("adjusts mouse y offsets for headers, ignores out-of-bounds clicks, and cancels fallback reasoning without saving", async () => {
+    const fakeHome = makeTempDir("models-mouse-");
+    const opts: UserConfigOptions = { homeDir: fakeHome, env: {} };
+
+    const overlay = new TroopModelsOverlayComponent({
+      availableModels: [
+        { id: "anthropic/claude-haiku-4", reasoning: false },
+        { id: "anthropic/claude-opus-4", reasoning: true },
+      ],
+      sessionModel: "anthropic/claude-sonnet-4",
+      userConfigOpts: opts,
+      onClose: () => {},
+    });
+
+    // Clicking header (y=0, y=1) or footer (y=12) must NOT handle or open picker
+    assert.equal(
+      overlay.handleMouse({ type: "click", button: "left", x: 5, y: 0 } as never),
+      undefined,
+    );
+    assert.equal(
+      overlay.handleMouse({ type: "click", button: "left", x: 5, y: 1 } as never),
+      undefined,
+    );
+    assert.equal(
+      overlay.handleMouse({ type: "click", button: "left", x: 5, y: 12 } as never),
+      undefined,
+    );
+    assert.doesNotMatch(overlay.render(100).join("\n"), /Select model for/);
+
+    // Clicking y=2 (first row after 2-line header) selects Scout (index 0) and opens model picker
+    overlay.handleMouse({ type: "press", button: "left", x: 5, y: 2 } as never);
+    const clickRes = overlay.handleMouse({
+      type: "click",
+      button: "left",
+      x: 5,
+      y: 2,
+    } as never);
+    assert.equal(clickRes?.handled, true);
+    assert.equal(overlay.getSelectedSlot().id, "scout.model");
+    assert.match(overlay.render(100).join("\n"), /Select model for Scout/);
+
+    // Inside model_picker (3 header rows), y=2 is out of bounds and y=5 (3+2) selects haiku
+    assert.equal(
+      overlay.handleMouse({ type: "click", button: "left", x: 5, y: 2 } as never),
+      undefined,
+    );
+    overlay.handleMouse({ type: "press", button: "left", x: 5, y: 5 } as never);
+    overlay.handleMouse({ type: "click", button: "left", x: 5, y: 5 } as never);
+    assert.equal(loadGlobalConfig(opts).models?.scout, "anthropic/claude-haiku-4");
+
+    // Fallback select wizard: cancelling reasoning select (undefined) must NOT save the model
+    const fallbackSelects: Array<string | undefined> = [
+      "Verifier model: inherit session",
+      "anthropic/claude-opus-4",
+      undefined, // Esc/cancel on reasoning prompt
+      "Done",
+    ];
+    let selIdx = 0;
+    const fallbackCtx = {
+      mode: "rpc",
+      hasUI: true,
+      modelRegistry: {
+        getAvailable: () => [
+          { provider: "anthropic", id: "claude-opus-4", reasoning: true },
+        ],
+      },
+      ui: {
+        select: async () => fallbackSelects[selIdx++],
+        input: async () => undefined,
+        confirm: async () => false,
+        notify: () => {},
+      },
+    } as never;
+
+    await runModelsOverlay(fallbackCtx, opts);
+    assert.equal(loadGlobalConfig(opts).models?.verifier, undefined);
   });
 });

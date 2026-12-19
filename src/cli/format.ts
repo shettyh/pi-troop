@@ -8,7 +8,12 @@ import type {
   TroopEvent,
   TroopStatusSnapshot,
 } from "../types.ts";
-import type { EffectiveConfigResult } from "../user-config.ts";
+import {
+  getWorkerDefaultModelSpec,
+  getWorkerTierModelSpec,
+  hasTieredWorkerModels,
+  type EffectiveConfigResult,
+} from "../user-config.ts";
 
 export type TroopStatusSnapshotLike = TroopStatusSnapshot;
 
@@ -401,9 +406,17 @@ function formatCompactOwnedPaths(
 export function formatEffectiveConfig(effective: EffectiveConfigResult): string {
   const models = effective.globalConfig.models;
   const defaultModel = models?.default;
+  const workerDefault = getWorkerDefaultModelSpec(models?.worker);
   const formatRole = (slot: "scout" | "worker" | "verifier"): string => {
-    const explicit = models?.[slot];
+    const explicit = slot === "worker" ? workerDefault : models?.[slot];
     if (explicit) return `${explicit} [global]`;
+    if (defaultModel) return `${defaultModel} [from model]`;
+    return "(inherit session) [default]";
+  };
+  const formatWorkerTier = (tier: "easy" | "medium" | "hard"): string => {
+    const explicit = getWorkerTierModelSpec(models?.worker, tier);
+    if (explicit) return `${explicit} [global]`;
+    if (workerDefault) return `${workerDefault} [from worker.model]`;
     if (defaultModel) return `${defaultModel} [from model]`;
     return "(inherit session) [default]";
   };
@@ -416,6 +429,13 @@ export function formatEffectiveConfig(effective: EffectiveConfigResult): string 
     `  model (default): ${defaultModel ?? "(inherit session)"} [${effective.sources.model}]`,
     `  scout.model:     ${formatRole("scout")}`,
     `  worker.model:    ${formatRole("worker")}`,
+    ...(hasTieredWorkerModels(models?.worker)
+      ? [
+          `    worker.easy:   ${formatWorkerTier("easy")}`,
+          `    worker.medium: ${formatWorkerTier("medium")}`,
+          `    worker.hard:   ${formatWorkerTier("hard")}`,
+        ]
+      : []),
     `  verifier.model:  ${formatRole("verifier")}`,
   ];
 

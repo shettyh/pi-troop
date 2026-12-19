@@ -2,11 +2,28 @@ import type {
   ExtensionCommandContext,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import {
+  Input,
+  Key,
+  SelectList,
+  SettingsList,
+  matchesKey,
+  truncateToWidth,
+  type Component,
+  type SelectItem,
+  type SelectListTheme,
+  type SettingItem,
+  type SettingsListTheme,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
+} from "@earendil-works/pi-tui";
 import { formatEffectiveConfig, type TroopCommand } from "../cli-format.ts";
 import {
   getPersistedConfigValue,
+  getWorkerDefaultModelSpec,
   loadEffectiveConfig,
   loadGlobalConfig,
+  parseModelThinkingSpec,
   resolveGlobalConfigPath,
   saveGlobalConfig,
   setPersistedConfigKey,
@@ -14,11 +31,80 @@ import {
   type ConfigurableKey,
   type EffectiveConfigResult,
   type PersistedTroopConfig,
+  type ThinkingLevelValue,
   type UserConfigOptions,
 } from "../user-config.ts";
 import { formatError } from "./types.ts";
 
-const MODEL_SLOT_ITEMS: ReadonlyArray<{
+export interface AvailableModelInfo {
+  id: string;
+  /** `true` if model supports reasoning, `false` if explicitly non-reasoning, `undefined` if unknown. */
+  reasoning?: boolean;
+}
+
+export interface OverlaySlotDef {
+  id: ConfigurableKey | "reset";
+  label: string;
+  description: string;
+  isWorkerTier?: boolean;
+}
+
+export const MODELS_OVERLAY_SLOTS: ReadonlyArray<OverlaySlotDef> = [
+  {
+    id: "scout.model",
+    label: "Scout",
+    description: "Read-only codebase research agents (inherits session model by default).",
+  },
+  {
+    id: "verifier.model",
+    label: "Verifier",
+    description: "Fresh-context merge-lane adversarial review (inherits session model by default).",
+  },
+  {
+    id: "worker.model",
+    label: "Workers (default)",
+    description: "Default implementation worker model and fallback for unset Easy/Medium/Hard tiers.",
+  },
+  {
+    id: "worker.easy",
+    label: "  Easy",
+    description: "Fast/cheap worker tier for docs, isolated tests, and simple leaf tasks.",
+    isWorkerTier: true,
+  },
+  {
+    id: "worker.medium",
+    label: "  Medium",
+    description: "Balanced worker tier for standard feature and integration tasks.",
+    isWorkerTier: true,
+  },
+  {
+    id: "worker.hard",
+    label: "  Hard",
+    description: "High-capability worker tier for sensitive, complex, or escalated tasks.",
+    isWorkerTier: true,
+  },
+  {
+    id: "reset",
+    label: "Reset all to inherit",
+    description: "Clear all model overrides so every role inherits the active Pi session model.",
+  },
+];
+
+const REASONING_PICKER_OPTIONS: ReadonlyArray<{
+  value: "default" | ThinkingLevelValue;
+  label: string;
+  hotkey: string;
+  description: string;
+}> = [
+  { value: "default", label: "default", hotkey: "d", description: "Inherit model default reasoning" },
+  { value: "low", label: "low", hotkey: "l", description: "Fast, minimal reasoning" },
+  { value: "medium", label: "medium", hotkey: "m", description: "Balanced reasoning effort" },
+  { value: "high", label: "high", hotkey: "h", description: "Deep reasoning effort" },
+  { value: "xhigh", label: "xhigh", hotkey: "x", description: "Maximum extended reasoning" },
+  { value: "off", label: "off", hotkey: "o", description: "Disable reasoning" },
+];
+
+const SELECT_FALLBACK_SLOTS: ReadonlyArray<{
   key: ConfigurableKey;
   label: string;
   promptLabel: string;
@@ -34,18 +120,59 @@ const MODEL_SLOT_ITEMS: ReadonlyArray<{
     promptLabel: "scout model",
   },
   {
+    key: "verifier.model",
+    label: "Verifier model",
+    promptLabel: "verifier model",
+  },
+  {
     key: "worker.model",
     label: "Worker model",
     promptLabel: "worker model",
   },
   {
-    key: "verifier.model",
-    label: "Verifier model",
-    promptLabel: "verifier model",
+    key: "worker.easy",
+    label: "  Worker tier: Easy",
+    promptLabel: "easy worker model",
+  },
+  {
+    key: "worker.medium",
+    label: "  Worker tier: Medium",
+    promptLabel: "medium worker model",
+  },
+  {
+    key: "worker.hard",
+    label: "  Worker tier: Hard",
+    promptLabel: "hard worker model",
   },
 ];
 
-function getAvailableModelIds(ctx: ExtensionCommandContext): string[] {
+interface MinimalOverlayTheme {
+  fg?: (token: string, text: string) => string;
+  bold?: (text: string) => string;
+}
+
+function getSessionModelLabel(ctx: ExtensionContext): string | undefined {
+  try {
+    const rec = (
+      ctx as unknown as {
+        model?: { provider?: unknown; id?: unknown } | string;
+      }
+    ).model;
+    if (typeof rec === "string" && rec.trim().length > 0) {
+      return rec.trim();
+    }
+    if (rec && typeof rec === "object") {
+      const id = typeof rec.id === "string" ? rec.id.trim() : "";
+      const provider = typeof rec.provider === "string" ? rec.provider.trim() : "";
+      if (id) return provider ? `${provider}/${id}` : id;
+    }
+  } catch {
+    // Ignore unavailable session model metadata.
+  }
+  return undefined;
+}
+
+export function getAvailableModels(ctx: ExtensionContext): AvailableModelInfo[] {
   try {
     const registry = (
       ctx as unknown as {
@@ -54,30 +181,79 @@ function getAvailableModelIds(ctx: ExtensionCommandContext): string[] {
     ).modelRegistry;
     const avail = registry?.getAvailable?.();
     if (!Array.isArray(avail)) return [];
-    const out: string[] = [];
+    const out: AvailableModelInfo[] = [];
     const seen = new Set<string>();
     for (const item of avail) {
       let id: string | undefined;
+      let reasoning: boolean | undefined;
       if (typeof item === "string") {
         id = item.trim();
       } else if (item && typeof item === "object") {
-        const rec = item as { provider?: unknown; id?: unknown };
+        const rec = item as {
+          provider?: unknown;
+          id?: unknown;
+          reasoning?: unknown;
+        };
         if (typeof rec.id === "string" && rec.id.trim().length > 0) {
           id =
             typeof rec.provider === "string" && rec.provider.trim().length > 0
               ? `${rec.provider.trim()}/${rec.id.trim()}`
               : rec.id.trim();
         }
+        if (typeof rec.reasoning === "boolean") {
+          reasoning = rec.reasoning;
+        }
       }
       if (id && !seen.has(id)) {
         seen.add(id);
-        out.push(id);
+        out.push({
+          id,
+          ...(reasoning !== undefined ? { reasoning } : {}),
+        });
       }
     }
     return out;
   } catch {
     return [];
   }
+}
+
+function getAvailableModelIds(ctx: ExtensionContext): string[] {
+  return getAvailableModels(ctx).map((m) => m.id);
+}
+
+export function isModelReasoningCapable(
+  modelId: string,
+  availableModels: readonly AvailableModelInfo[],
+): boolean {
+  const found = availableModels.find((m) => m.id === modelId);
+  if (found && typeof found.reasoning === "boolean") {
+    return found.reasoning;
+  }
+  // Custom or unknown model IDs allow reasoning selection so power users aren't blocked.
+  return true;
+}
+
+export function formatOverlaySlotValue(
+  cfg: PersistedTroopConfig,
+  slot: OverlaySlotDef,
+  sessionModel?: string,
+): string {
+  if (slot.id === "reset") return "";
+  const explicit = getPersistedConfigValue(cfg, slot.id);
+  if (explicit) return explicit;
+
+  const sessionLabel = sessionModel ? `inherit (${sessionModel})` : "inherit (session)";
+  if (slot.isWorkerTier) {
+    const workerDefault = getWorkerDefaultModelSpec(cfg.models?.worker);
+    if (workerDefault) return `inherit → Workers (${workerDefault})`;
+    if (cfg.models?.default) return `inherit (${cfg.models.default})`;
+    return sessionLabel;
+  }
+  if (cfg.models?.default) {
+    return `inherit (${cfg.models.default})`;
+  }
+  return sessionLabel;
 }
 
 const notifiedWarningSignatures = new WeakMap<ExtensionContext, Set<string>>();
@@ -109,21 +285,580 @@ export function loadEffectiveConfigWithWarnings(
   return effective;
 }
 
+// ---------------------------------------------------------------------------
+// Unified SettingsList Overlay Component (`/troop models`)
+// ---------------------------------------------------------------------------
+
+export interface ModelsOverlayOptions {
+  availableModels: readonly AvailableModelInfo[];
+  sessionModel?: string;
+  userConfigOpts?: UserConfigOptions;
+  theme?: MinimalOverlayTheme;
+  onRequestRender?: () => void;
+  onClose: () => void;
+}
+
+type ActiveSubView =
+  | { kind: "none" }
+  | { kind: "model_picker"; slot: OverlaySlotDef; list: SelectList }
+  | { kind: "custom_input"; slot: OverlaySlotDef; input: Input; error?: string }
+  | { kind: "reasoning_picker"; slot: OverlaySlotDef; modelId: string; list: SelectList };
+
+export class TroopModelsOverlayComponent implements Component {
+  private readonly availableModels: readonly AvailableModelInfo[];
+  private readonly sessionModel?: string;
+  private readonly userConfigOpts?: UserConfigOptions;
+  private readonly theme?: MinimalOverlayTheme;
+  private readonly onRequestRender?: () => void;
+  private readonly onClose: () => void;
+
+  private readonly settingsList: SettingsList;
+  private selectedSlotIndex = 0;
+  private subView: ActiveSubView = { kind: "none" };
+  private statusNotice?: { text: string; isError?: boolean };
+
+  constructor(opts: ModelsOverlayOptions) {
+    this.availableModels = opts.availableModels;
+    this.sessionModel = opts.sessionModel;
+    this.userConfigOpts = opts.userConfigOpts;
+    this.theme = opts.theme;
+    this.onRequestRender = opts.onRequestRender;
+    this.onClose = opts.onClose;
+
+    const fg = (token: string, text: string): string =>
+      this.theme?.fg ? this.theme.fg(token, text) : text;
+    const bold = (text: string): string =>
+      this.theme?.bold ? this.theme.bold(text) : text;
+
+    const settingsTheme: SettingsListTheme = {
+      label: (text, selected) => (selected ? bold(fg("accent", text)) : text),
+      value: (text, selected) =>
+        selected ? fg("accent", text) : fg("muted", text),
+      description: (text) => fg("dim", text),
+      cursor: fg("accent", "▸ "),
+      hint: (text) => fg("dim", text),
+    };
+
+    const cfg = loadGlobalConfig(this.userConfigOpts);
+    const items: SettingItem[] = MODELS_OVERLAY_SLOTS.map((slot) => ({
+      id: slot.id,
+      label: slot.label,
+      description: slot.description,
+      currentValue: formatOverlaySlotValue(cfg, slot, this.sessionModel),
+    }));
+
+    this.settingsList = new SettingsList(
+      items,
+      MODELS_OVERLAY_SLOTS.length + 1,
+      settingsTheme,
+      () => {},
+      () => this.onClose(),
+    );
+  }
+
+  private getSelectListTheme(): SelectListTheme {
+    const fg = (token: string, text: string): string =>
+      this.theme?.fg ? this.theme.fg(token, text) : text;
+    const bold = (text: string): string =>
+      this.theme?.bold ? this.theme.bold(text) : text;
+    return {
+      selectedPrefix: (text) => fg("accent", text),
+      selectedText: (text) => bold(fg("accent", text)),
+      description: (text) => fg("dim", text),
+      scrollInfo: (text) => fg("dim", text),
+      noMatch: (text) => fg("dim", text),
+    };
+  }
+
+  private syncSelectedIndexFromSettingsList(): void {
+    const idx = (this.settingsList as unknown as { selectedIndex?: unknown })
+      .selectedIndex;
+    if (
+      typeof idx === "number" &&
+      idx >= 0 &&
+      idx < MODELS_OVERLAY_SLOTS.length
+    ) {
+      this.selectedSlotIndex = idx;
+    }
+  }
+
+  getSelectedSlot(): OverlaySlotDef {
+    this.syncSelectedIndexFromSettingsList();
+    return MODELS_OVERLAY_SLOTS[this.selectedSlotIndex] ?? MODELS_OVERLAY_SLOTS[0]!;
+  }
+
+  canEditReasoningForSelectedSlot(): boolean {
+    const slot = this.getSelectedSlot();
+    if (slot.id === "reset") return false;
+    const cfg = loadGlobalConfig(this.userConfigOpts);
+    const raw = getPersistedConfigValue(cfg, slot.id);
+    if (!raw) return false;
+    try {
+      const parsed = parseModelThinkingSpec(raw);
+      if (!parsed.model) return false;
+      return isModelReasoningCapable(parsed.model, this.availableModels);
+    } catch {
+      return false;
+    }
+  }
+
+  private refreshValues(): void {
+    const cfg = loadGlobalConfig(this.userConfigOpts);
+    for (const slot of MODELS_OVERLAY_SLOTS) {
+      this.settingsList.updateValue(
+        slot.id,
+        formatOverlaySlotValue(cfg, slot, this.sessionModel),
+      );
+    }
+    this.onRequestRender?.();
+  }
+
+  private saveSlotSpec(slot: OverlaySlotDef, spec: string): void {
+    if (slot.id === "reset") return;
+    try {
+      const updated = setPersistedConfigKey(
+        loadGlobalConfig(this.userConfigOpts),
+        slot.id,
+        spec,
+      );
+      saveGlobalConfig(updated, this.userConfigOpts);
+      const savedVal = getPersistedConfigValue(updated, slot.id);
+      this.statusNotice = {
+        text: savedVal
+          ? `${slot.label.trim()} → ${savedVal}`
+          : `${slot.label.trim()} → inherit`,
+      };
+      this.subView = { kind: "none" };
+      this.refreshValues();
+    } catch (err) {
+      this.statusNotice = { text: formatError(err), isError: true };
+      this.onRequestRender?.();
+    }
+  }
+
+  private clearSlot(slot: OverlaySlotDef): void {
+    if (slot.id === "reset") return;
+    try {
+      const updated = unsetPersistedConfigKey(
+        loadGlobalConfig(this.userConfigOpts),
+        slot.id,
+      );
+      saveGlobalConfig(updated, this.userConfigOpts);
+      this.statusNotice = { text: `${slot.label.trim()} → inherit` };
+      this.subView = { kind: "none" };
+      this.refreshValues();
+    } catch (err) {
+      this.statusNotice = { text: formatError(err), isError: true };
+      this.onRequestRender?.();
+    }
+  }
+
+  private resetAll(): void {
+    try {
+      saveGlobalConfig({}, this.userConfigOpts);
+      this.statusNotice = { text: "All slots reset to inherit session model." };
+      this.subView = { kind: "none" };
+      this.refreshValues();
+    } catch (err) {
+      this.statusNotice = { text: formatError(err), isError: true };
+      this.onRequestRender?.();
+    }
+  }
+
+  private openReasoningPicker(slot: OverlaySlotDef, modelId: string): void {
+    const items: SelectItem[] = REASONING_PICKER_OPTIONS.map((opt) => ({
+      value: opt.value,
+      label: `[${opt.hotkey}] ${opt.label}`,
+      description: opt.description,
+    }));
+    const list = new SelectList(items, items.length, this.getSelectListTheme());
+    list.onSelect = (item) => {
+      const spec =
+        item.value === "default" ? modelId : `${modelId}:${item.value}`;
+      this.saveSlotSpec(slot, spec);
+    };
+    list.onCancel = () => {
+      this.subView = { kind: "none" };
+      this.onRequestRender?.();
+    };
+    this.subView = { kind: "reasoning_picker", slot, modelId, list };
+    this.onRequestRender?.();
+  }
+
+  private openCustomInput(slot: OverlaySlotDef): void {
+    const input = new Input({
+      placeholder: "provider/model[:thinking] (blank keeps current)",
+    });
+    input.focused = true;
+    input.onSubmit = (raw) => {
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        this.subView = { kind: "none" };
+        this.onRequestRender?.();
+        return;
+      }
+      try {
+        const parsed = parseModelThinkingSpec(trimmed);
+        if (parsed.clear) {
+          this.clearSlot(slot);
+          return;
+        }
+        if (!parsed.model) {
+          throw new Error("Missing model ID");
+        }
+        if (
+          parsed.thinking !== undefined ||
+          !isModelReasoningCapable(parsed.model, this.availableModels)
+        ) {
+          this.saveSlotSpec(slot, trimmed);
+        } else {
+          this.openReasoningPicker(slot, parsed.model);
+        }
+      } catch (err) {
+        this.subView = {
+          kind: "custom_input",
+          slot,
+          input,
+          error: formatError(err),
+        };
+        this.onRequestRender?.();
+      }
+    };
+    input.onEscape = () => {
+      this.subView = { kind: "none" };
+      this.onRequestRender?.();
+    };
+    this.subView = { kind: "custom_input", slot, input };
+    this.onRequestRender?.();
+  }
+
+  private openModelPicker(slot: OverlaySlotDef): void {
+    if (slot.id === "reset") {
+      this.resetAll();
+      return;
+    }
+    const items: SelectItem[] = [
+      {
+        value: "__inherit__",
+        label: "Inherit (clear override)",
+        description: slot.isWorkerTier
+          ? "Inherit from Workers (default) or active session"
+          : "Inherit active Pi session model",
+      },
+      {
+        value: "__custom__",
+        label: "Custom provider/model...",
+        description: "Type an explicit provider/model or provider/model:thinking",
+      },
+      ...this.availableModels.map((m) => ({
+        value: m.id,
+        label: m.id,
+        ...(m.reasoning === true
+          ? { description: "reasoning" }
+          : m.reasoning === false
+            ? { description: "standard" }
+            : {}),
+      })),
+    ];
+
+    const list = new SelectList(items, Math.min(12, items.length), this.getSelectListTheme());
+    list.onSelect = (item) => {
+      if (item.value === "__inherit__") {
+        this.clearSlot(slot);
+        return;
+      }
+      if (item.value === "__custom__") {
+        this.openCustomInput(slot);
+        return;
+      }
+      const modelId = item.value;
+      if (isModelReasoningCapable(modelId, this.availableModels)) {
+        this.openReasoningPicker(slot, modelId);
+      } else {
+        this.saveSlotSpec(slot, modelId);
+      }
+    };
+    list.onCancel = () => {
+      this.subView = { kind: "none" };
+      this.onRequestRender?.();
+    };
+    this.subView = { kind: "model_picker", slot, list };
+    this.onRequestRender?.();
+  }
+
+  invalidate(): void {
+    this.settingsList.invalidate();
+  }
+
+  handleInput(data: string): void {
+    if (this.subView.kind === "custom_input") {
+      this.subView.input.handleInput(data);
+      this.onRequestRender?.();
+      return;
+    }
+
+    if (this.subView.kind === "model_picker") {
+      this.subView.list.handleInput(data);
+      this.onRequestRender?.();
+      return;
+    }
+
+    if (this.subView.kind === "reasoning_picker") {
+      // 1-keypress hotkeys: d/l/m/h/x/o
+      const lower = data.length === 1 ? data.toLowerCase() : "";
+      const hotkeyMatch = REASONING_PICKER_OPTIONS.find(
+        (opt) => opt.hotkey === lower,
+      );
+      if (hotkeyMatch) {
+        const { slot, modelId } = this.subView;
+        const spec =
+          hotkeyMatch.value === "default"
+            ? modelId
+            : `${modelId}:${hotkeyMatch.value}`;
+        this.saveSlotSpec(slot, spec);
+        return;
+      }
+      this.subView.list.handleInput(data);
+      this.onRequestRender?.();
+      return;
+    }
+
+    // Main SettingsList view
+    this.syncSelectedIndexFromSettingsList();
+    const slot = this.getSelectedSlot();
+
+    if (matchesKey(data, Key.escape) || matchesKey(data, Key.ctrl("c"))) {
+      this.onClose();
+      return;
+    }
+
+    if (matchesKey(data, Key.enter) || matchesKey(data, Key.return)) {
+      this.openModelPicker(slot);
+      return;
+    }
+
+    if (matchesKey(data, Key.backspace)) {
+      if (slot.id !== "reset") {
+        this.clearSlot(slot);
+      }
+      return;
+    }
+
+    if (data === "r" || data === "R") {
+      if (slot.id !== "reset" && this.canEditReasoningForSelectedSlot()) {
+        const cfg = loadGlobalConfig(this.userConfigOpts);
+        const raw = getPersistedConfigValue(cfg, slot.id);
+        if (raw) {
+          const parsed = parseModelThinkingSpec(raw);
+          if (parsed.model) {
+            this.openReasoningPicker(slot, parsed.model);
+          }
+        }
+      }
+      return;
+    }
+
+    this.settingsList.handleInput(data);
+    this.syncSelectedIndexFromSettingsList();
+    this.onRequestRender?.();
+  }
+
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    // Adjust y for header lines rendered above the active child component:
+    //   main settingsList: 2 (header + divider)
+    //   model_picker / reasoning_picker: 3 (header + divider + picker title)
+    //   custom_input: 4 (header + divider + title + hint)
+    if (
+      this.subView.kind === "model_picker" ||
+      this.subView.kind === "reasoning_picker"
+    ) {
+      const y = event.y - 3;
+      if (y < 0) return undefined;
+      const res = this.subView.list.handleMouse({ ...event, y });
+      if (res) this.onRequestRender?.();
+      return res;
+    }
+    if (this.subView.kind === "custom_input") {
+      const y = event.y - 4;
+      if (y < 0) return undefined;
+      const res = this.subView.input.handleMouse({ ...event, y });
+      if (res) this.onRequestRender?.();
+      return res;
+    }
+    const y = event.y - 2;
+    if (y < 0) return undefined;
+    const res = this.settingsList.handleMouse({ ...event, y });
+    this.syncSelectedIndexFromSettingsList();
+    if (res?.handled && event.button === "left" && event.type === "click") {
+      this.openModelPicker(this.getSelectedSlot());
+      return { handled: true };
+    }
+    if (res) this.onRequestRender?.();
+    return res;
+  }
+
+  render(width: number): string[] {
+    const safeWidth = Math.max(30, width);
+    const fg = (token: string, text: string): string =>
+      this.theme?.fg ? this.theme.fg(token, text) : text;
+    const bold = (text: string): string =>
+      this.theme?.bold ? this.theme.bold(text) : text;
+
+    const lines: string[] = [];
+    const headerTitle = bold(fg("accent", "pi-troop Models"));
+    const sessionSubtitle = this.sessionModel
+      ? fg("dim", `Session: ${this.sessionModel}`)
+      : fg("dim", "All roles inherit active session model by default");
+    lines.push(truncateToWidth(`${headerTitle}  ${sessionSubtitle}`, safeWidth));
+    lines.push(fg("borderMuted", "─".repeat(safeWidth)));
+
+    if (this.subView.kind === "model_picker") {
+      lines.push(
+        truncateToWidth(
+          bold(`Select model for ${this.subView.slot.label.trim()}`),
+          safeWidth,
+        ),
+      );
+      lines.push(...this.subView.list.render(safeWidth));
+      lines.push("");
+      lines.push(
+        truncateToWidth(
+          fg("dim", "[↑/↓ navigate]  [Enter choose]  [Esc back]"),
+          safeWidth,
+        ),
+      );
+      return lines;
+    }
+
+    if (this.subView.kind === "custom_input") {
+      lines.push(
+        truncateToWidth(
+          bold(`Custom model for ${this.subView.slot.label.trim()}`),
+          safeWidth,
+        ),
+      );
+      lines.push(
+        truncateToWidth(
+          fg("dim", "Enter provider/model or provider/model:thinking (blank keeps current)"),
+          safeWidth,
+        ),
+      );
+      lines.push(...this.subView.input.render(safeWidth));
+      if (this.subView.error) {
+        lines.push(truncateToWidth(fg("error", this.subView.error), safeWidth));
+      }
+      lines.push("");
+      lines.push(truncateToWidth(fg("dim", "[Enter save]  [Esc cancel]"), safeWidth));
+      return lines;
+    }
+
+    if (this.subView.kind === "reasoning_picker") {
+      lines.push(
+        truncateToWidth(
+          bold(`Reasoning for ${this.subView.slot.label.trim()} (${this.subView.modelId})`),
+          safeWidth,
+        ),
+      );
+      lines.push(...this.subView.list.render(safeWidth));
+      lines.push("");
+      lines.push(
+        truncateToWidth(
+          fg("dim", "[d/l/m/h/x/o quick-pick]  [Enter select]  [Esc back]"),
+          safeWidth,
+        ),
+      );
+      return lines;
+    }
+
+    // Main SettingsList view
+    lines.push(...this.settingsList.render(safeWidth));
+
+    if (this.statusNotice) {
+      lines.push("");
+      lines.push(
+        truncateToWidth(
+          fg(
+            this.statusNotice.isError ? "error" : "success",
+            `  ${this.statusNotice.text}`,
+          ),
+          safeWidth,
+        ),
+      );
+    }
+
+    const canReason = this.canEditReasoningForSelectedSlot();
+    const slot = this.getSelectedSlot();
+    const hints = [
+      "[Enter select]",
+      ...(canReason ? ["[r reasoning]"] : []),
+      ...(slot.id !== "reset" ? ["[Backspace inherit]"] : []),
+      "[Esc close]",
+    ];
+    lines.push("");
+    lines.push(truncateToWidth(fg("dim", `  ${hints.join("  ")}`), safeWidth));
+    return lines;
+  }
+}
+
+export async function runModelsOverlay(
+  ctx: ExtensionCommandContext,
+  userConfigOpts?: UserConfigOptions,
+): Promise<void> {
+  const canUseCustomOverlay =
+    typeof ctx.ui.custom === "function" &&
+    (ctx.mode === "tui" || ctx.mode === undefined);
+
+  if (canUseCustomOverlay) {
+    const availableModels = getAvailableModels(ctx);
+    const sessionModel = getSessionModelLabel(ctx);
+    await ctx.ui.custom<void>(
+      (tui, theme, _keybindings, done) =>
+        new TroopModelsOverlayComponent({
+          availableModels,
+          sessionModel,
+          userConfigOpts,
+          theme: theme as unknown as MinimalOverlayTheme,
+          onRequestRender: () => tui.requestRender(),
+          onClose: () => done(undefined),
+        }),
+      {
+        overlay: true,
+        overlayOptions: {
+          width: "80%",
+          maxHeight: "85%",
+          anchor: "center",
+        },
+      },
+    );
+    return;
+  }
+
+  await runSelectFallbackWizard(ctx, userConfigOpts);
+}
+
+// ---------------------------------------------------------------------------
+// Select-Dialog Fallback (non-TUI / RPC / test mocks without ctx.ui.custom)
+// ---------------------------------------------------------------------------
+
 function formatSlotMenuValue(
   cfg: PersistedTroopConfig,
   key: ConfigurableKey,
 ): string {
   const current = getPersistedConfigValue(cfg, key);
   if (current) return current;
+  if (key === "worker.easy" || key === "worker.medium" || key === "worker.hard") {
+    const workerDefault = getWorkerDefaultModelSpec(cfg.models?.worker);
+    if (workerDefault) return `inherit → Workers (${workerDefault})`;
+  }
   if (key !== "model" && cfg.models?.default) {
     return `inherit default (${cfg.models.default})`;
   }
   return "inherit session";
 }
 
-async function editModelSlot(
+async function editModelSlotFallback(
   ctx: ExtensionCommandContext,
-  item: (typeof MODEL_SLOT_ITEMS)[number],
+  item: (typeof SELECT_FALLBACK_SLOTS)[number],
   userConfigOpts?: UserConfigOptions,
 ): Promise<void> {
   const cfg = loadGlobalConfig(userConfigOpts);
@@ -131,6 +866,7 @@ async function editModelSlot(
   const keepOpt = `Keep current (${current ?? "inherit"})`;
   const inheritOpt = "Inherit (clear override)";
   const customOpt = "Custom provider/model[:thinking]...";
+  const availableModels = getAvailableModels(ctx);
 
   const choice = await ctx.ui.select(`Select ${item.promptLabel}`, [
     keepOpt,
@@ -159,6 +895,17 @@ async function editModelSlot(
       );
       if (raw === undefined || raw.trim().length === 0) return;
       spec = raw.trim();
+    } else if (
+      availableModels.some((m) => m.id === choice && m.reasoning === true)
+    ) {
+      const reasoningChoice = await ctx.ui.select(
+        `Select reasoning for ${choice}`,
+        ["default", "low", "medium", "high", "xhigh", "off"],
+      );
+      if (!reasoningChoice) return;
+      if (reasoningChoice !== "default") {
+        spec = `${choice}:${reasoningChoice}`;
+      }
     }
 
     const updated = setPersistedConfigKey(
@@ -179,7 +926,7 @@ async function editModelSlot(
   }
 }
 
-async function runConfigureWizard(
+async function runSelectFallbackWizard(
   ctx: ExtensionCommandContext,
   userConfigOpts?: UserConfigOptions,
 ): Promise<void> {
@@ -187,10 +934,10 @@ async function runConfigureWizard(
 
   while (true) {
     const cfg = loadGlobalConfig(userConfigOpts);
-    const labelToItem = new Map<string, (typeof MODEL_SLOT_ITEMS)[number]>();
+    const labelToItem = new Map<string, (typeof SELECT_FALLBACK_SLOTS)[number]>();
     const slotOptions: string[] = [];
 
-    for (const item of MODEL_SLOT_ITEMS) {
+    for (const item of SELECT_FALLBACK_SLOTS) {
       const label = `${item.label}: ${formatSlotMenuValue(cfg, item.key)}`;
       labelToItem.set(label, item);
       slotOptions.push(label);
@@ -206,7 +953,7 @@ async function runConfigureWizard(
 
     const item = labelToItem.get(choice);
     if (item) {
-      await editModelSlot(ctx, item, userConfigOpts);
+      await editModelSlotFallback(ctx, item, userConfigOpts);
       continue;
     }
 
@@ -244,12 +991,12 @@ export async function handleConfigureCommand(
     if (!ctx.hasUI) {
       const effective = loadEffectiveConfig(userConfigOpts);
       ctx.ui.notify(
-        `${formatEffectiveConfig(effective)}\n\nInteractive /troop configure wizard requires a TUI session. Use /troop configure show|set|unset|reset in non-interactive mode.`,
+        `${formatEffectiveConfig(effective)}\n\nInteractive /troop models overlay requires a TUI session.`,
         "info",
       );
       return;
     }
-    await runConfigureWizard(ctx, userConfigOpts);
+    await runModelsOverlay(ctx, userConfigOpts);
     return;
   }
 

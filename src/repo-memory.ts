@@ -14,6 +14,7 @@ export const MAX_SUMMARY_CHARS = 240;
 export const MAX_ENTRY_PATHS = 8;
 export const MAX_PATH_CHARS = 512;
 export const DEFAULT_SCOUT_MEMORY_MAX_CHARS = 3000;
+export const SLOW_PER_MERGE_COMMAND_MS = 30_000;
 
 export type RepoMemoryLessonKind =
   | "scope_violation"
@@ -39,6 +40,8 @@ export interface RepoMemoryVerifiedCommands {
   perMerge: string[];
   final: string[];
   worktreeSetup?: string;
+  commandDurationsMs?: Record<string, number>;
+  slowCommands?: string[];
 }
 
 export interface RepoMemory {
@@ -93,6 +96,10 @@ export interface RepoMemoryEventInput {
   action?: string;
   taskId?: string;
   details?: string;
+  phase?: string;
+  command?: string;
+  exitCode?: number;
+  durationMs?: number;
 }
 
 export interface UpdateRepoMemoryInput {
@@ -480,10 +487,34 @@ function sanitizeRepoMemoryObject(raw: unknown): RepoMemory | null {
     ? sanitizeCommandList(rawCmds.final)
     : [];
   const worktreeSetup = sanitizeCommand(rawCmds.worktreeSetup);
+  const commandDurationsMs: Record<string, number> = {};
+  if (isPlainObject(rawCmds.commandDurationsMs)) {
+    let entries = 0;
+    for (const [rawCmd, rawDur] of Object.entries(rawCmds.commandDurationsMs)) {
+      if (entries >= MAX_VERIFIED_COMMANDS * 2) break;
+      const cleanCmd = sanitizeCommand(rawCmd);
+      if (
+        cleanCmd &&
+        typeof rawDur === "number" &&
+        Number.isFinite(rawDur) &&
+        rawDur >= 0
+      ) {
+        commandDurationsMs[cleanCmd] = Math.round(rawDur);
+        entries += 1;
+      }
+    }
+  }
+  const slowCommands = Array.isArray(rawCmds.slowCommands)
+    ? sanitizeCommandList(rawCmds.slowCommands)
+    : [];
   const verifiedCommands: RepoMemoryVerifiedCommands = {
     perMerge,
     final: finalCmds,
     ...(worktreeSetup ? { worktreeSetup } : {}),
+    ...(Object.keys(commandDurationsMs).length > 0
+      ? { commandDurationsMs }
+      : {}),
+    ...(slowCommands.length > 0 ? { slowCommands } : {}),
   };
 
   if (raw.hotWiringFiles !== undefined && !Array.isArray(raw.hotWiringFiles)) {
@@ -731,25 +762,76 @@ export function updateRepoMemoryFromRun(
   const now = sanitizeTimestamp(input.nowIso) ?? new Date().toISOString();
   const runsRecorded = (existing?.runsRecorded ?? 0) + 1;
 
-  // 1. Verified commands: ONLY record from runs that completed with at least one integrated task.
+  // 1. Verified commands & duration-based auto-demotion (> 30s per-merge -> final-only).
+  const observedDurations: Record<string, number> = {
+    ...(existing?.verifiedCommands.commandDurationsMs ?? {}),
+  };
+  const slowSet = new Set<string>(existing?.verifiedCommands.slowCommands ?? []);
+
+  if (input.events) {
+    for (const ev of input.events) {
+      if (
+        ev.type === "verify_command_finished" &&
+        typeof ev.command === "string" &&
+        ev.exitCode === 0 &&
+        typeof ev.durationMs === "number" &&
+        Number.isFinite(ev.durationMs) &&
+        ev.durationMs >= 0
+      ) {
+        const cleanCmd = sanitizeCommand(ev.command);
+        if (cleanCmd) {
+          const rounded = Math.round(ev.durationMs);
+          observedDurations[cleanCmd] = rounded;
+          if (rounded > SLOW_PER_MERGE_COMMAND_MS) {
+            slowSet.add(cleanCmd);
+          } else {
+            slowSet.delete(cleanCmd);
+          }
+        }
+      }
+    }
+  }
+
   let verifiedCommands: RepoMemoryVerifiedCommands;
   const hasIntegratedTask = input.tasks.some((t) => t.status === "integrated");
   if (input.run.status === "completed" && hasIntegratedTask) {
-    const perMerge = sanitizeCommandList([
+    const rawPerMerge = sanitizeCommandList([
       ...input.run.config.perMergeVerifyCommands,
       ...(existing?.verifiedCommands.perMerge ?? []),
     ]);
+    const demotedToFinal: string[] = [];
+    const perMerge: string[] = [];
+    for (const cmd of rawPerMerge) {
+      if (slowSet.has(cmd)) {
+        demotedToFinal.push(cmd);
+      } else {
+        perMerge.push(cmd);
+      }
+    }
     const finalCmds = sanitizeCommandList([
       ...input.run.config.finalVerifyCommands,
+      ...demotedToFinal,
       ...(existing?.verifiedCommands.final ?? []),
     ]);
     const worktreeSetup =
       sanitizeCommand(input.run.config.worktreeSetupCommand) ??
       existing?.verifiedCommands.worktreeSetup;
+    const boundedDurations: Record<string, number> = {};
+    for (const [cmd, dur] of Object.entries(observedDurations).slice(
+      0,
+      MAX_VERIFIED_COMMANDS * 2,
+    )) {
+      boundedDurations[cmd] = dur;
+    }
+    const slowCommands = sanitizeCommandList([...slowSet]);
     verifiedCommands = {
       perMerge,
       final: finalCmds,
       ...(worktreeSetup ? { worktreeSetup } : {}),
+      ...(Object.keys(boundedDurations).length > 0
+        ? { commandDurationsMs: boundedDurations }
+        : {}),
+      ...(slowCommands.length > 0 ? { slowCommands } : {}),
     };
   } else {
     verifiedCommands = existing
@@ -758,6 +840,12 @@ export function updateRepoMemoryFromRun(
           final: [...existing.verifiedCommands.final],
           ...(existing.verifiedCommands.worktreeSetup
             ? { worktreeSetup: existing.verifiedCommands.worktreeSetup }
+            : {}),
+          ...(existing.verifiedCommands.commandDurationsMs
+            ? { commandDurationsMs: { ...existing.verifiedCommands.commandDurationsMs } }
+            : {}),
+          ...(existing.verifiedCommands.slowCommands
+            ? { slowCommands: [...existing.verifiedCommands.slowCommands] }
             : {}),
         }
       : { perMerge: [], final: [] };
