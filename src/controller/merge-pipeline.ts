@@ -15,7 +15,10 @@ import {
   evaluatePerTaskReviewGate,
   selectReviewLenses,
 } from "../review-policy.ts";
-import { resolveWorkerRoutingForAttempt } from "../routing-policy.ts";
+import {
+  computeUsedDowngradedTier,
+  resolveWorkerRoutingForAttempt,
+} from "../routing-policy.ts";
 import { isRunTerminal } from "../store.ts";
 import {
   formatFinalReviewSpawnLabel,
@@ -440,34 +443,84 @@ export async function runMergeLane(
     if (!task || task.status !== "verifying") return null;
     const allTasks = host.store.listTasks();
     const contractsMarkdown = verifyPinnedContractsLocked(host);
+    const attemptNum = nextAttemptNumber(task);
+    const events = host.store.readEvents({ resilient: true });
+    let spawnedEvent:
+      | Extract<import("../types.ts").TroopEvent, { type: "worker_spawned" }>
+      | undefined;
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i];
+      if (
+        ev?.type === "worker_spawned" &&
+        ev.taskId === task.id &&
+        ev.attempt === attemptNum &&
+        (!task.activeRunId || ev.runnerRunId === task.activeRunId)
+      ) {
+        spawnedEvent = ev;
+        break;
+      }
+    }
     return {
       run,
       task,
       allTasks,
       contractsMarkdown,
+      spawnedEvent,
       verifySignal: host.getVerifyAbortSignal(),
     };
   });
   if (!startSnap) return;
 
-  const { run, task, allTasks, contractsMarkdown: initialContractsMarkdown, verifySignal } = startSnap;
+  const {
+    run,
+    task,
+    allTasks,
+    contractsMarkdown: initialContractsMarkdown,
+    spawnedEvent,
+    verifySignal,
+  } = startSnap;
   const pinned = host.getPinned();
   const expectedIntegrationSha =
     pinned?.expectedIntegrationSha ?? run.expectedIntegrationSha;
   const protectedPaths = pinned?.protectedPaths ?? run.config.protectedPaths;
   const attemptNum = nextAttemptNumber(task);
   const attemptBaseSha = task.attemptBaseSha ?? expectedIntegrationSha;
-  const attemptRouting = resolveWorkerRoutingForAttempt({
-    config: run.config,
-    task,
-    allTasks,
-    contractsMarkdown: initialContractsMarkdown,
-    contractVersion: task.activeContractVersion ?? run.contractVersion,
-    repoMemory: readRepoMemory(host.repoRoot),
-    attempts: task.attempts,
-    retryResetAttempt: task.retryResetAttempt,
-    caseInsensitive: host.worktree.caseInsensitive,
-  });
+
+  // Prefer the actual routing persisted on `worker_spawned` so mid-flight
+  // steering/DAG mutations never skew recorded attempt telemetry or review gates.
+  const attemptRouting =
+    spawnedEvent?.difficulty !== undefined
+      ? {
+          difficulty: spawnedEvent.difficulty,
+          escalatedFrom: spawnedEvent.escalatedFrom,
+          model: spawnedEvent.model,
+          thinking: spawnedEvent.thinking,
+          usedDowngradedTier: computeUsedDowngradedTier(
+            run.config,
+            spawnedEvent.difficulty,
+            spawnedEvent.model !== undefined || spawnedEvent.thinking !== undefined
+              ? {
+                  ...(spawnedEvent.model !== undefined
+                    ? { model: spawnedEvent.model }
+                    : {}),
+                  ...(spawnedEvent.thinking !== undefined
+                    ? { thinking: spawnedEvent.thinking }
+                    : {}),
+                }
+              : undefined,
+          ),
+        }
+      : resolveWorkerRoutingForAttempt({
+          config: run.config,
+          task,
+          allTasks,
+          contractsMarkdown: initialContractsMarkdown,
+          contractVersion: task.activeContractVersion ?? run.contractVersion,
+          repoMemory: readRepoMemory(host.repoRoot),
+          attempts: task.attempts,
+          retryResetAttempt: task.retryResetAttempt,
+          caseInsensitive: host.worktree.caseInsensitive,
+        });
   const meta: ActiveWorkerMeta = {
     taskId: task.id,
     attempt: attemptNum,

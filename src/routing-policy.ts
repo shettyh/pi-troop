@@ -452,6 +452,20 @@ export function escalateDifficultyForAttempts(
   };
 }
 
+export function computeUsedDowngradedTier(
+  config: Pick<RunConfig, "roleModels" | "workerTierModels" | "complexityModels">,
+  effectiveTier: WorkerDifficulty | undefined,
+  resolved: RoleModelOverride | undefined,
+): boolean {
+  if (effectiveTier !== "easy") return false;
+  const hasExplicitEasyOverride =
+    config.workerTierModels?.easy?.model !== undefined ||
+    config.complexityModels?.low?.model !== undefined;
+  if (!hasExplicitEasyOverride) return false;
+  const verifierBaseline = config.roleModels?.["troop-verifier"];
+  return !specsEqual(resolved, verifierBaseline);
+}
+
 /**
  * Full routing decision for a worker attempt: classifies base difficulty,
  * applies failure-driven tier escalation with duplicate-spec skipping, resolves
@@ -470,18 +484,11 @@ export function resolveWorkerRoutingForAttempt(
   );
   const effectiveTier = escalation.tier;
   const resolved = resolveWorkerModelForTier(input.config, effectiveTier);
-
-  // A worker is on a "downgraded" tier when effective difficulty is `easy`,
-  // an explicit easy/low override is configured, and its resolved spec differs
-  // from the verifier (or session baseline when verifier is inherited).
-  const hasExplicitEasyOverride =
-    input.config.workerTierModels?.easy?.model !== undefined ||
-    input.config.complexityModels?.low?.model !== undefined;
-  const verifierBaseline = input.config.roleModels?.["troop-verifier"];
-  const usedDowngradedTier =
-    effectiveTier === "easy" &&
-    hasExplicitEasyOverride &&
-    !specsEqual(resolved, verifierBaseline);
+  const usedDowngradedTier = computeUsedDowngradedTier(
+    input.config,
+    effectiveTier,
+    resolved,
+  );
 
   return {
     difficulty: effectiveTier,
