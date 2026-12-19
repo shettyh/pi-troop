@@ -94,8 +94,10 @@ export class TroopTreeController {
   private mountedCtx: ExtensionContext | null = null;
   private tui: TuiWithFocusIntrospection | null = null;
   private savedEditor: Component | null = null;
+  private terminalInputCtx: ExtensionContext | null = null;
   private unsubscribeTerminalInput: (() => void) | null = null;
   private activeOverlayHandle: OverlayHandle | null = null;
+  private activeOverlayClose: (() => void) | null = null;
   private overlayOpen = false;
   private currentSnapshot: TroopStatusSnapshotLike | null = null;
   private currentLanding: TroopLandingState | null = null;
@@ -105,9 +107,19 @@ export class TroopTreeController {
     this.onSteerWorker = opts.onSteerWorker;
   }
 
+  private captureSavedEditorIfFocused(): void {
+    const focused = this.tui?.getFocusedComponent?.();
+    if (isMainEditorComponent(focused)) {
+      this.savedEditor = focused;
+    }
+  }
+
   private getOrCreateWidget(): TroopTreeWidget {
     if (!this.widget) {
       this.widget = new TroopTreeWidget({
+        onBeforeFocus: () => {
+          this.captureSavedEditorIfFocused();
+        },
         onSelectAgent: (agentNodeId) => {
           const ctx = this.mountedCtx;
           if (ctx) {
@@ -123,15 +135,26 @@ export class TroopTreeController {
   }
 
   private ensureTerminalInputHook(ctx: ExtensionContext): void {
-    if (this.unsubscribeTerminalInput) return;
     if (!ctx.hasUI || typeof ctx.ui.onTerminalInput !== "function") return;
+    if (this.unsubscribeTerminalInput && this.terminalInputCtx === ctx) return;
+    if (this.unsubscribeTerminalInput) {
+      try {
+        this.unsubscribeTerminalInput();
+      } catch {
+        // Ignore prior terminal input unsubscribe errors.
+      }
+      this.unsubscribeTerminalInput = null;
+      this.terminalInputCtx = null;
+    }
+    this.terminalInputCtx = ctx;
     this.unsubscribeTerminalInput = ctx.ui.onTerminalInput((data) => {
       const tui = this.tui;
       const widget = this.widget;
       const focused = tui?.getFocusedComponent?.();
+      const activeUiCtx = this.mountedCtx ?? ctx;
       const editorText =
-        typeof ctx.ui.getEditorText === "function"
-          ? ctx.ui.getEditorText()
+        typeof activeUiCtx.ui.getEditorText === "function"
+          ? activeUiCtx.ui.getEditorText()
           : "";
       const shouldEnter = shouldEnterTreeOnDownArrow({
         data,
@@ -309,11 +332,15 @@ export class TroopTreeController {
         onHandle: (handle) => {
           this.activeOverlayHandle = handle;
         },
+        onCloseReady: (closeFn) => {
+          this.activeOverlayClose = closeFn;
+        },
       });
       return opened;
     } finally {
       this.overlayOpen = false;
       this.activeOverlayHandle = null;
+      this.activeOverlayClose = null;
       this.restoreFocusToEditor();
     }
   }
@@ -371,6 +398,18 @@ export class TroopTreeController {
   }
 
   private closeActiveOverlay(): void {
+    const closeFn = this.activeOverlayClose;
+    this.activeOverlayClose = null;
+    if (closeFn) {
+      try {
+        closeFn();
+      } catch {
+        // Ignore overlay close errors.
+      }
+      this.activeOverlayHandle = null;
+      this.overlayOpen = false;
+      return;
+    }
     if (this.activeOverlayHandle) {
       try {
         this.activeOverlayHandle.hide();
@@ -392,6 +431,7 @@ export class TroopTreeController {
       }
       this.unsubscribeTerminalInput = null;
     }
+    this.terminalInputCtx = null;
     this.unmountWidget(ctx ?? this.mountedCtx);
     this.widget?.dispose();
     this.widget = null;

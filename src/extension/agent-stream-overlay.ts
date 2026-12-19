@@ -292,6 +292,10 @@ export class AgentStreamOverlayComponent implements Component, Focusable {
     }
   }
 
+  requestClose(): void {
+    this.close();
+  }
+
   private close(): void {
     if (this.closed) return;
     this.closed = true;
@@ -429,7 +433,7 @@ export class AgentStreamOverlayComponent implements Component, Focusable {
         this.cycleAgent(1);
         return;
       }
-      if (data === "f") {
+      if (data === "f" && !this.scrollView.isFollowingEnd) {
         this.scrollView.scrollToEnd();
         this.tui?.requestRender();
         return;
@@ -608,6 +612,7 @@ export interface OpenAgentStreamOverlayParams {
   getAgentIds: () => string[];
   onSteerWorker?: AgentStreamOverlayOptions["onSteerWorker"];
   onHandle?: (handle: OverlayHandle) => void;
+  onCloseReady?: (close: () => void) => void;
   onClosed?: () => void;
 }
 
@@ -620,8 +625,8 @@ export async function openAgentStreamOverlay(
   }
 
   await ctx.ui.custom<void>(
-    (tui, theme, _keybindings, done) =>
-      new AgentStreamOverlayComponent({
+    (tui, theme, _keybindings, done) => {
+      const comp = new AgentStreamOverlayComponent({
         store: params.store,
         initialAgentNodeId: params.initialAgentNodeId,
         getAgentIds: params.getAgentIds,
@@ -631,7 +636,10 @@ export async function openAgentStreamOverlay(
         onClose: () => {
           done(undefined);
         },
-      }),
+      });
+      params.onCloseReady?.(() => comp.requestClose());
+      return comp;
+    },
     {
       overlay: true,
       overlayOptions: {

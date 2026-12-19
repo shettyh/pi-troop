@@ -253,6 +253,7 @@ interface PendingQueryWaiter {
   topic: string;
   runId?: string;
   settled: boolean;
+  telemetryTerminalEmitted?: boolean;
   resolve: (outcome: TroopScoutQueryOutcome) => void;
   onProgress?: (action?: string) => void;
 }
@@ -404,6 +405,33 @@ export async function executeTroopScout(
     runningTopics.delete(waiter.queryId);
     if (outcome.ok) completedCount++;
     else failedCount++;
+    if (!waiter.telemetryTerminalEmitted) {
+      waiter.telemetryTerminalEmitted = true;
+      const isStopped =
+        !outcome.ok &&
+        (aborted ||
+          outcome.error === "Aborted" ||
+          outcome.error === "Scout query was stopped");
+      opts.onAgentTelemetry?.({
+        kind: "runner_event",
+        agentNodeId: `scout:${waiter.queryId}`,
+        role: "scout",
+        label: waiter.topic,
+        scoutId: waiter.queryId,
+        ...(scoutModelOverride?.model
+          ? { model: scoutModelOverride.model }
+          : {}),
+        event: {
+          type: outcome.ok ? "completed" : isStopped ? "stopped" : "failed",
+          runId: outcome.runId ?? waiter.runId ?? waiter.requestId,
+          requestId: waiter.requestId,
+          ...(outcome.findings !== undefined ? { output: outcome.findings } : {}),
+          ...(outcome.error !== undefined ? { error: outcome.error } : {}),
+          ...(outcome.usage !== undefined ? { usage: outcome.usage } : {}),
+        },
+        timestamp: new Date().toISOString(),
+      });
+    }
     accumulateUsage(usageDelta, outcome.usage);
     emitProgress(`${waiter.queryId}: ${outcome.ok ? "done" : "failed"}`);
     waiter.resolve(outcome);
@@ -439,6 +467,7 @@ export async function executeTroopScout(
     }
 
     if (event.type === "completed") {
+      waiter.telemetryTerminalEmitted = true;
       opts.onAgentTelemetry?.({
         kind: "runner_event",
         agentNodeId: `scout:${waiter.queryId}`,
@@ -460,6 +489,7 @@ export async function executeTroopScout(
         runId: waiter.runId ?? event.runId,
       });
     } else if (event.type === "failed" || event.type === "stopped") {
+      waiter.telemetryTerminalEmitted = true;
       opts.onAgentTelemetry?.({
         kind: "runner_event",
         agentNodeId: `scout:${waiter.queryId}`,
