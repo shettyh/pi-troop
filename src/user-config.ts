@@ -8,7 +8,12 @@ import {
   resolveRunConfig,
 } from "./config.ts";
 import { isPlainObject, writeFileAtomic } from "./io.ts";
-import type { RoleModelOverride, RunConfig, TroopRole } from "./types.ts";
+import type {
+  RoleModelOverride,
+  RunConfig,
+  TroopRole,
+  WorkerDifficulty,
+} from "./types.ts";
 
 export const VALID_THINKING_LEVELS = Object.freeze([
   "off", "minimal", "low", "medium", "high", "xhigh", "max",
@@ -20,17 +25,38 @@ export const MODEL_SLOTS = Object.freeze(["default", "scout", "worker", "verifie
 export type ModelSlot = (typeof MODEL_SLOTS)[number];
 const MODEL_SLOT_SET = new Set<string>(MODEL_SLOTS);
 
+export const WORKER_TIER_SLOTS = Object.freeze(["default", "easy", "medium", "hard"] as const);
+export type WorkerTierSlot = (typeof WORKER_TIER_SLOTS)[number];
+const WORKER_TIER_SLOT_SET = new Set<string>(WORKER_TIER_SLOTS);
+
 export const CONFIGURABLE_KEYS = Object.freeze([
-  "model", "scout.model", "worker.model", "verifier.model",
+  "model",
+  "scout.model",
+  "worker.model",
+  "worker.easy",
+  "worker.medium",
+  "worker.hard",
+  "verifier.model",
 ] as const);
 export type ConfigurableKey = (typeof CONFIGURABLE_KEYS)[number];
 
-const KEY_TO_SLOT: Readonly<Record<string, ModelSlot>> = Object.freeze({
-  model: "default",
-  "default.model": "default",
-  "scout.model": "scout",
-  "worker.model": "worker",
-  "verifier.model": "verifier",
+type SlotTarget =
+  | { kind: "role"; slot: Exclude<ModelSlot, "worker"> }
+  | { kind: "worker"; tier: WorkerTierSlot };
+
+const KEY_TO_TARGET: Readonly<Record<string, SlotTarget>> = Object.freeze({
+  model: { kind: "role", slot: "default" },
+  "default.model": { kind: "role", slot: "default" },
+  "scout.model": { kind: "role", slot: "scout" },
+  "worker.model": { kind: "worker", tier: "default" },
+  "worker.default": { kind: "worker", tier: "default" },
+  "worker.easy": { kind: "worker", tier: "easy" },
+  "worker.easy.model": { kind: "worker", tier: "easy" },
+  "worker.medium": { kind: "worker", tier: "medium" },
+  "worker.medium.model": { kind: "worker", tier: "medium" },
+  "worker.hard": { kind: "worker", tier: "hard" },
+  "worker.hard.model": { kind: "worker", tier: "hard" },
+  "verifier.model": { kind: "role", slot: "verifier" },
 });
 
 const ROLE_SLOTS: ReadonlyArray<readonly [Exclude<ModelSlot, "default">, TroopRole]> =
@@ -66,10 +92,21 @@ const RETIRED_THINKING_KEYS = new Set<string>([
   "scout.thinking", "worker.thinking", "verifier.thinking",
 ]);
 
+export interface PersistedWorkerTierModelsConfig {
+  default?: string;
+  easy?: string;
+  medium?: string;
+  hard?: string;
+}
+
+export type PersistedWorkerModelsConfig =
+  | string
+  | PersistedWorkerTierModelsConfig;
+
 export interface PersistedModelsConfig {
   default?: string;
   scout?: string;
-  worker?: string;
+  worker?: PersistedWorkerModelsConfig;
   verifier?: string;
 }
 
@@ -155,12 +192,16 @@ export function isConfigurableKey(key: string): key is ConfigurableKey {
 
 export function resolveConfigurableKey(key: string): ConfigurableKey | null {
   if (key === "default.model") return "model";
+  if (key === "worker.default") return "worker.model";
+  if (key === "worker.easy.model") return "worker.easy";
+  if (key === "worker.medium.model") return "worker.medium";
+  if (key === "worker.hard.model") return "worker.hard";
   return isConfigurableKey(key) ? key : null;
 }
 
-function assertSlotForKey(key: string): ModelSlot {
-  const slot = KEY_TO_SLOT[key];
-  if (slot) return slot;
+function assertTargetForKey(key: string): SlotTarget {
+  const target = KEY_TO_TARGET[key];
+  if (target) return target;
   if (RETIRED_PERSISTED_KEYS.has(key) || RETIRED_THINKING_KEYS.has(key)) {
     throw new Error(
       `Config key "${key}" was retired; troop.json now only configures models (provider/model[:thinking]). Supported keys: ${CONFIGURABLE_KEYS.join(", ")}`,
@@ -168,6 +209,69 @@ function assertSlotForKey(key: string): ModelSlot {
   }
   throw new Error(
     `Unknown config key "${key}". Supported keys: ${CONFIGURABLE_KEYS.join(", ")}`,
+  );
+}
+
+function normalizeWorkerModelsConfig(
+  raw: unknown,
+  prefix: string,
+): PersistedWorkerModelsConfig | undefined {
+  if (typeof raw === "string") {
+    return normalizeModelSpecString(raw, '"models.worker"', prefix);
+  }
+  if (!isPlainObject(raw)) {
+    throw new Error(
+      `${prefix}Invalid "models.worker": expected a model string or an object with optional keys ${WORKER_TIER_SLOTS.join(", ")}`,
+    );
+  }
+  const out: PersistedWorkerTierModelsConfig = {};
+  for (const [tierKey, tierVal] of Object.entries(raw)) {
+    if (!WORKER_TIER_SLOT_SET.has(tierKey)) {
+      throw new Error(
+        `${prefix}Unknown worker tier "${tierKey}" in "models.worker". Expected one of: ${WORKER_TIER_SLOTS.join(", ")}`,
+      );
+    }
+    if (tierVal === undefined) continue;
+    const normalized = normalizeModelSpecString(
+      tierVal,
+      `"models.worker.${tierKey}"`,
+      prefix,
+    );
+    if (normalized !== undefined) {
+      out[tierKey as WorkerTierSlot] = normalized;
+    }
+  }
+  const keys = Object.keys(out);
+  if (keys.length === 0) return undefined;
+  if (keys.length === 1 && out.default !== undefined) {
+    return out.default;
+  }
+  return out;
+}
+
+export function getWorkerDefaultModelSpec(
+  worker: PersistedWorkerModelsConfig | undefined,
+): string | undefined {
+  if (typeof worker === "string") return worker;
+  return worker?.default;
+}
+
+export function getWorkerTierModelSpec(
+  worker: PersistedWorkerModelsConfig | undefined,
+  tier: WorkerDifficulty,
+): string | undefined {
+  if (!worker || typeof worker === "string") return undefined;
+  return worker[tier];
+}
+
+export function hasTieredWorkerModels(
+  worker: PersistedWorkerModelsConfig | undefined,
+): boolean {
+  if (!worker || typeof worker === "string") return false;
+  return (
+    worker.easy !== undefined ||
+    worker.medium !== undefined ||
+    worker.hard !== undefined
   );
 }
 
@@ -232,9 +336,22 @@ function migrateLegacyRoleModels(
           }
         }
       }
-      if (specStr !== undefined && target[slot] === undefined) {
-        target[slot] = specStr;
-        migratedAny = true;
+      if (specStr !== undefined) {
+        if (slot === "worker") {
+          if (target.worker === undefined) {
+            target.worker = specStr;
+            migratedAny = true;
+          } else if (
+            typeof target.worker !== "string" &&
+            target.worker.default === undefined
+          ) {
+            target.worker = { ...target.worker, default: specStr };
+            migratedAny = true;
+          }
+        } else if (target[slot] === undefined) {
+          target[slot] = specStr;
+          migratedAny = true;
+        }
       }
     } else if (roleVal.thinking !== undefined) {
       if (typeof roleVal.thinking !== "string" || !isValidThinkingLevel(roleVal.thinking)) {
@@ -289,8 +406,15 @@ export function validatePersistedConfig(
         );
       }
       if (val === undefined) continue;
-      const normalized = normalizeModelSpecString(val, `"models.${slot}"`, prefix);
-      if (normalized !== undefined) models[slot as ModelSlot] = normalized;
+      if (slot === "worker") {
+        const normalizedWorker = normalizeWorkerModelsConfig(val, prefix);
+        if (normalizedWorker !== undefined) models.worker = normalizedWorker;
+      } else {
+        const normalized = normalizeModelSpecString(val, `"models.${slot}"`, prefix);
+        if (normalized !== undefined) {
+          models[slot as Exclude<ModelSlot, "worker">] = normalized;
+        }
+      }
     }
   }
   if (raw.roleModels !== undefined) {
@@ -349,7 +473,10 @@ export function resolveRoleModels(
   if (!models) return undefined;
   const out: Partial<Record<TroopRole, RoleModelOverride>> = {};
   for (const [slot, role] of ROLE_SLOTS) {
-    const rawSpec = models[slot] ?? models.default;
+    const rawSpec =
+      slot === "worker"
+        ? (getWorkerDefaultModelSpec(models.worker) ?? models.default)
+        : (models[slot] ?? models.default);
     if (!rawSpec) continue;
     const parsed = parseModelThinkingSpec(rawSpec);
     if (!parsed.clear && parsed.model) {
@@ -362,11 +489,40 @@ export function resolveRoleModels(
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+/**
+ * Expands explicit worker tier overrides (`models.worker.{easy,medium,hard}`)
+ * into `RunConfig["workerTierModels"]`. Unset tiers remain absent so routing
+ * gracefully inherits `worker.default -> models.default -> active session`.
+ */
+export function resolveWorkerTierModels(
+  models: PersistedModelsConfig | undefined,
+): Partial<Record<WorkerDifficulty, RoleModelOverride>> | undefined {
+  const worker = models?.worker;
+  if (!worker || typeof worker === "string") return undefined;
+  const out: Partial<Record<WorkerDifficulty, RoleModelOverride>> = {};
+  for (const tier of ["easy", "medium", "hard"] as const) {
+    const rawSpec = worker[tier];
+    if (!rawSpec) continue;
+    const parsed = parseModelThinkingSpec(rawSpec);
+    if (!parsed.clear && parsed.model) {
+      out[tier] = {
+        model: parsed.model,
+        ...(parsed.thinking !== undefined ? { thinking: parsed.thinking } : {}),
+      };
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 export function loadEffectiveConfig(opts?: UserConfigOptions): EffectiveConfigResult {
   const globalConfigPath = resolveGlobalConfigPath(opts);
   const loaded = readGlobalConfigFile(globalConfigPath);
   const roleModels = resolveRoleModels(loaded.config.models);
-  const overrides: Partial<RunConfig> = roleModels ? { roleModels } : {};
+  const workerTierModels = resolveWorkerTierModels(loaded.config.models);
+  const overrides: Partial<RunConfig> = {
+    ...(roleModels ? { roleModels } : {}),
+    ...(workerTierModels ? { workerTierModels } : {}),
+  };
   const config = resolveRunConfig(overrides);
   const models = loaded.config.models;
 
@@ -379,11 +535,38 @@ export function loadEffectiveConfig(opts?: UserConfigOptions): EffectiveConfigRe
     sources: {
       model: models?.default !== undefined ? "global" : "default",
       "scout.model": models?.scout !== undefined ? "global" : "default",
-      "worker.model": models?.worker !== undefined ? "global" : "default",
+      "worker.model":
+        getWorkerDefaultModelSpec(models?.worker) !== undefined ? "global" : "default",
+      "worker.easy":
+        getWorkerTierModelSpec(models?.worker, "easy") !== undefined ? "global" : "default",
+      "worker.medium":
+        getWorkerTierModelSpec(models?.worker, "medium") !== undefined ? "global" : "default",
+      "worker.hard":
+        getWorkerTierModelSpec(models?.worker, "hard") !== undefined ? "global" : "default",
       "verifier.model": models?.verifier !== undefined ? "global" : "default",
     },
     warnings: loaded.warnings,
   };
+}
+
+function updateWorkerSlot(
+  current: PersistedWorkerModelsConfig | undefined,
+  tier: WorkerTierSlot,
+  value: string | undefined,
+): PersistedWorkerModelsConfig | undefined {
+  const obj: PersistedWorkerTierModelsConfig =
+    typeof current === "string"
+      ? { default: current }
+      : current
+        ? { ...current }
+        : {};
+  if (value === undefined) delete obj[tier];
+  else obj[tier] = value;
+
+  const keys = Object.keys(obj);
+  if (keys.length === 0) return undefined;
+  if (keys.length === 1 && obj.default !== undefined) return obj.default;
+  return obj;
 }
 
 export function setPersistedConfigKey(
@@ -391,11 +574,18 @@ export function setPersistedConfigKey(
   key: string,
   rawValue: string,
 ): PersistedTroopConfig {
-  const slot = assertSlotForKey(key);
+  const target = assertTargetForKey(key);
   const normalized = normalizeModelSpecString(rawValue, `"${key}"`, "");
   const models: PersistedModelsConfig = { ...cfg.models };
-  if (normalized === undefined) delete models[slot];
-  else models[slot] = normalized;
+  if (target.kind === "worker") {
+    const nextWorker = updateWorkerSlot(models.worker, target.tier, normalized);
+    if (nextWorker === undefined) delete models.worker;
+    else models.worker = nextWorker;
+  } else if (normalized === undefined) {
+    delete models[target.slot];
+  } else {
+    models[target.slot] = normalized;
+  }
   return Object.keys(models).length > 0 ? { models } : {};
 }
 
@@ -403,9 +593,15 @@ export function unsetPersistedConfigKey(
   cfg: PersistedTroopConfig,
   key: string,
 ): PersistedTroopConfig {
-  const slot = assertSlotForKey(key);
+  const target = assertTargetForKey(key);
   const models: PersistedModelsConfig = { ...cfg.models };
-  delete models[slot];
+  if (target.kind === "worker") {
+    const nextWorker = updateWorkerSlot(models.worker, target.tier, undefined);
+    if (nextWorker === undefined) delete models.worker;
+    else models.worker = nextWorker;
+  } else {
+    delete models[target.slot];
+  }
   return Object.keys(models).length > 0 ? { models } : {};
 }
 
@@ -413,7 +609,13 @@ export function getPersistedConfigValue(
   cfg: PersistedTroopConfig,
   key: string,
 ): string | undefined {
-  return cfg.models?.[assertSlotForKey(key)];
+  const target = assertTargetForKey(key);
+  if (target.kind === "worker") {
+    return target.tier === "default"
+      ? getWorkerDefaultModelSpec(cfg.models?.worker)
+      : getWorkerTierModelSpec(cfg.models?.worker, target.tier);
+  }
+  return cfg.models?.[target.slot];
 }
 
 function readTextFileSafe(filePath: string): string | undefined {
@@ -424,12 +626,20 @@ function readTextFileSafe(filePath: string): string | undefined {
   }
 }
 
+export interface SuggestedVerifyCommands {
+  perMerge: string[];
+  final: string[];
+}
+
 /**
- * Suggests project `finalVerifyCommands` from repository manifests
- * (package.json scripts, Cargo.toml, go.mod, pyproject.toml, Makefile targets).
+ * Splits suggested repository verification commands into fast per-merge static
+ * checks (`typecheck`, `lint`) and full final verification commands (including tests).
  */
-export function detectSuggestedFinalVerifyCommands(repoRoot: string): string[] {
-  const out: string[] = [];
+export function detectSuggestedVerifyCommands(
+  repoRoot: string,
+): SuggestedVerifyCommands {
+  const perMerge: string[] = [];
+  const final: string[] = [];
   const exists = (name: string) => fs.existsSync(path.join(repoRoot, name));
 
   const pkgText = readTextFileSafe(path.join(repoRoot, "package.json"));
@@ -448,36 +658,51 @@ export function detectSuggestedFinalVerifyCommands(repoRoot: string): string[] {
           : "npm";
     const runScript = (name: string) => `${pm} run ${name}`;
     for (const name of ["typecheck", "lint"]) {
-      if (typeof scripts[name] === "string") out.push(runScript(name));
+      if (typeof scripts[name] === "string") {
+        const cmd = runScript(name);
+        perMerge.push(cmd);
+        final.push(cmd);
+      }
     }
     if (typeof scripts.test === "string" && !/no test specified/i.test(scripts.test)) {
-      out.push(`${pm} test`);
+      final.push(`${pm} test`);
     }
   }
 
-  if (exists("Cargo.toml")) out.push("cargo test");
-  if (exists("go.mod")) out.push("go test ./...");
+  if (exists("Cargo.toml")) final.push("cargo test");
+  if (exists("go.mod")) final.push("go test ./...");
 
   const pyproject = readTextFileSafe(path.join(repoRoot, "pyproject.toml"));
   if (pyproject !== undefined) {
-    out.push(
+    final.push(
       /pytest/i.test(pyproject) || exists("tests")
         ? "python -m pytest"
         : "python -m compileall -q .",
     );
   }
 
-  if (out.length === 0) {
+  if (final.length === 0) {
     const makefile =
       readTextFileSafe(path.join(repoRoot, "Makefile")) ??
       readTextFileSafe(path.join(repoRoot, "makefile"));
     if (makefile !== undefined) {
-      if (/^check\s*:/m.test(makefile)) out.push("make check");
-      else if (/^test\s*:/m.test(makefile)) out.push("make test");
+      if (/^check\s*:/m.test(makefile)) final.push("make check");
+      else if (/^test\s*:/m.test(makefile)) final.push("make test");
     }
   }
 
-  return Array.from(new Set(out));
+  return {
+    perMerge: Array.from(new Set(perMerge)),
+    final: Array.from(new Set(final)),
+  };
+}
+
+/**
+ * Suggests project `finalVerifyCommands` from repository manifests
+ * (package.json scripts, Cargo.toml, go.mod, pyproject.toml, Makefile targets).
+ */
+export function detectSuggestedFinalVerifyCommands(repoRoot: string): string[] {
+  return detectSuggestedVerifyCommands(repoRoot).final;
 }
 
 export { DEFAULT_RUN_CONFIG, DEFAULT_PROTECTED_PATHS };

@@ -156,6 +156,12 @@ export class RunnerSessionTracker {
       attempt: meta.attempt,
       startedAt: meta.startedAt,
       lastActivityAt: now,
+      ...(meta.difficulty !== undefined ? { difficulty: meta.difficulty } : {}),
+      ...(meta.escalatedFrom !== undefined
+        ? { escalatedFrom: meta.escalatedFrom }
+        : {}),
+      ...(meta.modelUsed !== undefined ? { model: meta.modelUsed } : {}),
+      ...(meta.thinkingUsed !== undefined ? { thinking: meta.thinkingUsed } : {}),
     });
     this.armStallWatchdog({
       requestId: meta.requestId,
@@ -231,6 +237,12 @@ export class RunnerSessionTracker {
           attempt: meta.attempt,
           startedAt: meta.startedAt,
           lastActivityAt: meta.startedAt,
+          ...(meta.difficulty !== undefined ? { difficulty: meta.difficulty } : {}),
+          ...(meta.escalatedFrom !== undefined
+            ? { escalatedFrom: meta.escalatedFrom }
+            : {}),
+          ...(meta.modelUsed !== undefined ? { model: meta.modelUsed } : {}),
+          ...(meta.thinkingUsed !== undefined ? { thinking: meta.thinkingUsed } : {}),
         };
       }
     }
@@ -574,6 +586,18 @@ export class RunnerSessionTracker {
             attempt: workerMeta.attempt,
             startedAt: workerMeta.startedAt,
             lastActivityAt: new Date().toISOString(),
+            ...(workerMeta.difficulty !== undefined
+              ? { difficulty: workerMeta.difficulty }
+              : {}),
+            ...(workerMeta.escalatedFrom !== undefined
+              ? { escalatedFrom: workerMeta.escalatedFrom }
+              : {}),
+            ...(workerMeta.modelUsed !== undefined
+              ? { model: workerMeta.modelUsed }
+              : {}),
+            ...(workerMeta.thinkingUsed !== undefined
+              ? { thinking: workerMeta.thinkingUsed }
+              : {}),
           };
           this.workerActivitiesByRequest.set(workerMeta.requestId, act);
         }

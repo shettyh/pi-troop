@@ -12,6 +12,7 @@ import type {
   SteerTaskResult,
   SwarmRun,
   TaskComplexity,
+  TaskDifficultyInput,
   TaskInspection,
   TaskNode,
   TaskRisk,
@@ -21,6 +22,7 @@ import type {
   TroopStatusSnapshot,
   TroopTriageContext,
   UndoApplyResult,
+  WorkerDifficulty,
 } from "../types.ts";
 export type {
   ActiveWorkerActivity,
@@ -55,6 +57,7 @@ export interface CreateFromPlanTaskInput {
   dependsOn?: string[];
   acceptanceCriteria: string[];
   complexity?: TaskComplexity;
+  difficulty?: TaskDifficultyInput;
   risk?: TaskRisk;
   skipPerMergeVerify?: boolean;
 }
@@ -87,6 +90,7 @@ export interface MutateDagUpdateTaskInput {
   acceptanceCriteria?: string[];
   appendAcceptanceCriteria?: string[];
   complexity?: TaskComplexity;
+  difficulty?: TaskDifficultyInput;
   risk?: TaskRisk;
 }
 
@@ -209,6 +213,11 @@ export interface ActiveWorkerMeta {
   baseIntegrationSha: string;
   attemptBaseSha: string;
   contractVersion: number;
+  difficulty?: WorkerDifficulty;
+  escalatedFrom?: WorkerDifficulty;
+  modelUsed?: string;
+  thinkingUsed?: string;
+  usedDowngradedTier?: boolean;
 }
 
 export interface EscalationContext {

@@ -10,6 +10,7 @@ import type {
   ToolBudget,
   TroopRole,
   VerifierPolicy,
+  WorkerDifficulty,
   WorkerExecutionMode,
 } from "./types.ts";
 
@@ -24,6 +25,12 @@ export const VALID_TASK_COMPLEXITIES = Object.freeze([
   "medium",
   "high",
 ] as const satisfies readonly TaskComplexity[]);
+
+export const VALID_WORKER_DIFFICULTIES = Object.freeze([
+  "easy",
+  "medium",
+  "hard",
+] as const satisfies readonly WorkerDifficulty[]);
 
 export const VALID_TASK_RISKS = Object.freeze([
   "low",
@@ -43,6 +50,42 @@ export function isValidTaskComplexity(value: unknown): value is TaskComplexity {
     typeof value === "string" &&
     (VALID_TASK_COMPLEXITIES as readonly string[]).includes(value)
   );
+}
+
+export function isValidWorkerDifficulty(
+  value: unknown,
+): value is WorkerDifficulty {
+  return (
+    typeof value === "string" &&
+    (VALID_WORKER_DIFFICULTIES as readonly string[]).includes(value)
+  );
+}
+
+export function normalizeWorkerDifficulty(
+  value: unknown,
+): WorkerDifficulty | undefined {
+  if (typeof value !== "string") return undefined;
+  const lower = value.trim().toLowerCase();
+  if (lower === "easy" || lower === "low") return "easy";
+  if (lower === "medium") return "medium";
+  if (lower === "hard" || lower === "high") return "hard";
+  return undefined;
+}
+
+export function difficultyToComplexity(
+  difficulty: WorkerDifficulty,
+): TaskComplexity {
+  if (difficulty === "easy") return "low";
+  if (difficulty === "hard") return "high";
+  return "medium";
+}
+
+export function complexityToDifficulty(
+  complexity: TaskComplexity,
+): WorkerDifficulty {
+  if (complexity === "low") return "easy";
+  if (complexity === "high") return "hard";
+  return "medium";
 }
 
 export function isValidTaskRisk(value: unknown): value is TaskRisk {
@@ -230,13 +273,86 @@ function validateAndCloneComplexityModels(
   return Object.keys(result).length > 0 ? result : undefined;
 }
 
+function validateAndCloneWorkerTierModels(
+  raw: unknown,
+): Partial<Record<WorkerDifficulty, RoleModelOverride>> | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isPlainObject(raw)) {
+    throw new Error(
+      'Invalid "workerTierModels": expected an object mapping easy|medium|hard to { model, thinking? }',
+    );
+  }
+  const result: Partial<Record<WorkerDifficulty, RoleModelOverride>> = {};
+  for (const [key, val] of Object.entries(raw)) {
+    if (val === undefined) continue;
+    const normalizedTier = normalizeWorkerDifficulty(key);
+    if (!normalizedTier) {
+      throw new Error(
+        `Invalid worker tier "${key}" in "workerTierModels": expected one of ${VALID_WORKER_DIFFICULTIES.join(", ")}`,
+      );
+    }
+    if (!isPlainObject(val)) {
+      throw new Error(
+        `Invalid "workerTierModels.${key}": expected an object with "model" and optional "thinking"`,
+      );
+    }
+    for (const field of Object.keys(val)) {
+      if (field !== "model" && field !== "thinking") {
+        throw new Error(
+          `Unknown field "${field}" in "workerTierModels.${key}" (expected "model" or "thinking")`,
+        );
+      }
+    }
+    const entry: RoleModelOverride = {};
+    if (val.model !== undefined) {
+      if (typeof val.model !== "string" || val.model.trim().length === 0) {
+        throw new Error(
+          `Invalid "workerTierModels.${key}.model": expected a non-empty string`,
+        );
+      }
+      entry.model = val.model.trim();
+    }
+    if (val.thinking !== undefined) {
+      if (typeof val.thinking !== "string" || val.thinking.trim().length === 0) {
+        throw new Error(
+          `Invalid "workerTierModels.${key}.thinking": expected a non-empty string`,
+        );
+      }
+      if (entry.model === undefined) {
+        throw new Error(
+          `Invalid "workerTierModels.${key}": thinking requires an explicit model override`,
+        );
+      }
+      entry.thinking = val.thinking.trim();
+    }
+    if (entry.model !== undefined) {
+      result[normalizedTier] = entry;
+    }
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
 export function resolveWorkerModelForTask(
-  config: Pick<RunConfig, "roleModels" | "complexityModels">,
-  task: Pick<TaskNode, "complexity">,
+  config: Pick<RunConfig, "roleModels" | "workerTierModels" | "complexityModels">,
+  task: Pick<TaskNode, "complexity" | "difficulty">,
 ): RoleModelOverride | undefined {
   const base = config.roleModels?.["troop-worker"];
-  const complexityOverride = task.complexity
-    ? config.complexityModels?.[task.complexity]
+  const effectiveDifficulty =
+    task.difficulty ??
+    (task.complexity ? complexityToDifficulty(task.complexity) : undefined);
+
+  if (effectiveDifficulty) {
+    const tierOverride = config.workerTierModels?.[effectiveDifficulty];
+    if (tierOverride?.model !== undefined) {
+      return { ...tierOverride };
+    }
+  }
+
+  const effectiveComplexity =
+    task.complexity ??
+    (task.difficulty ? difficultyToComplexity(task.difficulty) : undefined);
+  const complexityOverride = effectiveComplexity
+    ? config.complexityModels?.[effectiveComplexity]
     : undefined;
   if (
     !complexityOverride ||
@@ -450,6 +566,12 @@ export function resolveRunConfig(partial?: Partial<RunConfig>): RunConfig {
   const roleModels = cloneRoleModels(partial?.roleModels);
   if (roleModels !== undefined) {
     config.roleModels = roleModels;
+  }
+  const workerTierModels = validateAndCloneWorkerTierModels(
+    partial?.workerTierModels,
+  );
+  if (workerTierModels !== undefined) {
+    config.workerTierModels = workerTierModels;
   }
   const complexityModels = validateAndCloneComplexityModels(
     partial?.complexityModels,

@@ -1,11 +1,19 @@
 import type {
   ReviewLens,
   TaskComplexity,
+  TaskNode,
   TaskRisk,
   VerifierPolicy,
+  WorkerDifficulty,
 } from "./types.ts";
 
-export type { ReviewLens, TaskComplexity, TaskRisk, VerifierPolicy };
+export type {
+  ReviewLens,
+  TaskComplexity,
+  TaskRisk,
+  VerifierPolicy,
+  WorkerDifficulty,
+};
 
 export interface DiffReviewMetrics {
   changedFiles: string[];
@@ -22,6 +30,7 @@ export interface SelectReviewLensesInput {
   ownedPaths?: readonly string[];
   taskRisk?: TaskRisk;
   taskComplexity?: TaskComplexity;
+  taskDifficulty?: WorkerDifficulty;
   contractsMarkdown?: string;
   acceptanceCriteria?: readonly string[];
   hasProdChanges?: boolean;
@@ -35,6 +44,8 @@ export interface PerTaskReviewGateInput {
   taskSkipPerMergeVerify?: boolean;
   taskRisk?: TaskRisk;
   taskComplexity?: TaskComplexity;
+  taskDifficulty?: WorkerDifficulty;
+  usedDowngradedTier?: boolean;
   taskOwnedPaths: readonly string[];
   taskAcceptanceCriteria?: readonly string[];
   perMergeVerifyCommandsRan: number;
@@ -593,11 +604,18 @@ export function isSensitivePath(filePath: string): boolean {
   return SENSITIVE_PATH_RE.test(cleaned);
 }
 
+export function isContractPath(filePath: string): boolean {
+  const normalized = normalizePath(filePath);
+  if (!normalized || isDocsOnlyPath(normalized)) return false;
+  const cleaned = normalized.replace(/\/?\*\*?$/, "");
+  return CONTRACTS_PATH_RE.test(cleaned);
+}
+
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function isFileReferencedInContracts(
+export function isFileReferencedInContracts(
   filePath: string,
   contractsMarkdown: string | undefined,
 ): boolean {
@@ -772,10 +790,11 @@ function selectReviewLensesWithDetails(
     matched.add("test_gaps");
   }
 
-  // 5. Correctness lens (fallback if none fired, or high risk/complexity/final review)
+  // 5. Correctness lens (fallback if none fired, or high risk/complexity/difficulty/final review)
   if (
     matched.size === 0 ||
     input.taskComplexity === "high" ||
+    input.taskDifficulty === "hard" ||
     input.taskRisk === "high" ||
     input.isFinalReview === true
   ) {
@@ -871,6 +890,7 @@ export function evaluatePerTaskReviewGate(
     ownedPaths: input.taskOwnedPaths,
     taskRisk: input.taskRisk,
     taskComplexity: input.taskComplexity,
+    taskDifficulty: input.taskDifficulty,
     contractsMarkdown: input.contractsMarkdown,
     acceptanceCriteria: input.taskAcceptanceCriteria,
     hasProdChanges: metrics.hasProdChanges,
@@ -894,8 +914,17 @@ export function evaluatePerTaskReviewGate(
     reasons.push("high_risk_task");
   }
 
-  if (input.taskComplexity === "high") {
+  if (input.taskComplexity === "high" || input.taskDifficulty === "hard") {
     reasons.push("high_complexity_task");
+  }
+
+  if (
+    input.usedDowngradedTier === true &&
+    metrics.hasProdChanges &&
+    (input.perMergeVerifyCommandsRan === 0 ||
+      metrics.totalChangedLines > PROD_WITHOUT_TESTS_MIN_LINES)
+  ) {
+    reasons.push("downgraded_worker_tier");
   }
 
   const touchesSensitivePath =
@@ -968,4 +997,52 @@ export function evaluatePerTaskReviewGate(
     lenses: [],
     metrics,
   };
+}
+
+export interface FinalReviewSkipInput {
+  tasks: readonly Pick<TaskNode, "id" | "status" | "attempts">[];
+  contractVersion: number;
+  diffText: string;
+}
+
+export interface FinalReviewSkipDecision {
+  shouldSkip: boolean;
+  reason?: "docs_or_tests_only" | "single_task_already_reviewed";
+  metrics: DiffReviewMetrics;
+}
+
+/**
+ * Determines whether holistic `finalAdversarialReview` is redundant for a run:
+ * - Only docs or tests changed across the entire integrated diff, OR
+ * - A single integrated task already passed fresh per-task adversarial review
+ *   with no subsequent contract amendments (`contractVersion === 1`).
+ */
+export function evaluateFinalReviewSkip(
+  input: FinalReviewSkipInput,
+): FinalReviewSkipDecision {
+  const metrics = parseDiffReviewMetrics(input.diffText);
+  if (!metrics.hasProdChanges) {
+    return {
+      shouldSkip: true,
+      reason: "docs_or_tests_only",
+      metrics,
+    };
+  }
+
+  const integratedTasks = input.tasks.filter((t) => t.status === "integrated");
+  if (integratedTasks.length === 1 && input.contractVersion === 1) {
+    const solo = integratedTasks[0]!;
+    const integratedAttempt = [...solo.attempts]
+      .reverse()
+      .find((a) => a.outcome === "integrated");
+    if (integratedAttempt?.verdict?.pass === true) {
+      return {
+        shouldSkip: true,
+        reason: "single_task_already_reviewed",
+        metrics,
+      };
+    }
+  }
+
+  return { shouldSkip: false, metrics };
 }
