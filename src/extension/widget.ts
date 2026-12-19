@@ -658,6 +658,20 @@ interface ActiveAgentRow {
 }
 
 function hasConfiguredTierModels(snapshot: TroopStatusSnapshotLike): boolean {
+  const wt = snapshot.run.config.workerTierModels;
+  if (
+    wt &&
+    Boolean(
+      wt.easy?.model ||
+        wt.easy?.thinking ||
+        wt.medium?.model ||
+        wt.medium?.thinking ||
+        wt.hard?.model ||
+        wt.hard?.thinking,
+    )
+  ) {
+    return true;
+  }
   const cm = snapshot.run.config.complexityModels;
   if (!cm) return false;
   return Boolean(
@@ -684,8 +698,9 @@ function resolveWorkerTier(
   act: ActiveWorkerActivity | undefined,
   task: TaskNode | undefined,
 ): WorkerTier | undefined {
-  const explicit = act?.tier ?? act?.difficulty;
+  const explicit = act?.difficulty ?? act?.tier;
   if (explicit) return explicit;
+  if (task?.difficulty) return task.difficulty;
   if (task?.complexity === "low") return "easy";
   if (task?.complexity === "medium") return "medium";
   if (task?.complexity === "high") return "hard";

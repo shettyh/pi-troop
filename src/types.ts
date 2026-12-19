@@ -335,7 +335,9 @@ export type AgentTelemetryEvent =
       scoutId?: string;
       attempt?: number;
       model?: string;
+      thinking?: string;
       tier?: WorkerTier;
+      escalatedFrom?: WorkerTier;
       event: RunnerEvent;
       timestamp: string;
     }

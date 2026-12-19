@@ -1,6 +1,6 @@
 # pi-troop Command, Tool & Configuration Reference
 
-This reference covers how `pi-troop` orchestrates waves in Pi, `/troop` slash commands, model configuration, automated verification and smart landing, orchestrator tools, and local storage.
+This reference covers how `pi-troop` orchestrates swarms in Pi, the 3 `/troop` slash commands, interactive below-editor tree & live agent streams, tiered model configuration and routing, automated verification and smart landing, orchestrator tools, and local storage.
 
 ---
 
@@ -8,83 +8,115 @@ This reference covers how `pi-troop` orchestrates waves in Pi, `/troop` slash co
 
 **Your main Pi window is the orchestrator.** `pi-troop` adds parallel execution capabilities without changing how you normally work in Pi:
 
-1. **No tool locking & zero idle overhead:**
-   - Pi always keeps its normal editing and shell tools — before, during, and after a wave. Small or tightly coupled changes happen directly in Pi with no swarm overhead.
-   - When no wave is active, `pi-troop` adds no extra prompt overhead. While a wave is running, Pi stays aware of wave progress and routes wave-related adjustments through live wave updates so landing stays clean.
-2. **Parallel read-only research & optional chat planning:**
-   - Pi can explore multiple areas of a repository in parallel using read-only research agents without filling your main chat with raw file contents.
-   - By default, Pi dispatches directly once it has a solid plan. Ask Pi to propose a plan first — or run `/troop --plan "<goal>"` — whenever you want to review shared contracts, phases, tasks, and file ownership in chat before workers start.
-3. **Isolated parallel execution & live progress:**
-   - Before creating worktrees or spawning workers, `pi-troop` validates the task dependency graph and ensures concurrent tasks own disjoint file paths.
-   - Workers execute in isolated Git worktrees while compact milestone updates appear in scrollback alongside a live progress widget grouped by optional phase.
-4. **Atomic mid-wave updates:**
-   - While a wave is running or paused, keep talking in Pi to add follow-up tasks, edit queued tasks, amend shared contracts, steer/retry/skip workers, or approve/reject worker-proposed tasks in a single atomic update.
-   - Within a wave, tasks can be grouped into labeled phases with dependency edges; across waves, you can stack a follow-up wave onto an unapplied review branch.
-5. **Automatic recovery & human checkpoints:**
-   - Transient worker failures and stalls are retried automatically in the background.
-   - Persistent task failures, verification failures, or contract blockers wake Pi to inspect the issue and adjust the wave within built-in safety limits.
-   - Hard checkpoints — such as hitting a budget cap or a breaking contract change affecting already-merged work — pause the wave and wait for your direction.
+1. **No tool locking, zero idle overhead & automatic fast path:**
+   - Pi always keeps its normal editing and shell tools — before, during, and after a wave.
+   - Single-task or tightly sequential small changes (`<= 3` files) automatically stay on the single-agent fast path directly in Pi with no worktree or merge overhead.
+   - When a wave completes and you move on to unrelated chat, warm wave context clears automatically and the below-editor widget dismisses cleanly.
+2. **Parallel read-only research & adaptive plan approval:**
+   - Pi explores multiple areas of a repository concurrently using read-only `troop-scout` agents without filling your main chat with raw file contents.
+   - Clear, straightforward goals dispatch directly. For large, multi-phase, high-risk, or architecturally ambiguous goals, Pi presents the proposed contracts, tasks, and file ownership in chat for your confirmation before dispatching.
+3. **Isolated parallel execution & live interactive tree:**
+   - Before creating worktrees or spawning workers, `pi-troop` validates the task dependency graph and enforces disjoint concurrent file ownership.
+   - Workers run in isolated Git worktrees while compact zero-token milestone updates appear in scrollback and a live, selectable agent tree renders below Pi's editor.
+4. **Seamless mid-wave steering & atomic updates:**
+   - While a wave is running or paused, keep talking in Pi — or run `/troop <instruction>` — to steer running, queued, or verifying tasks, add/edit tasks, amend shared contracts, or retry/skip failed tasks atomically.
+   - Within a wave, tasks can be grouped into labeled phases with dependency edges; across waves, follow-up waves can stack onto an unapplied review branch.
+5. **Autonomous permissions, self-healing & minimal human checkpoints:**
+   - Permissions and worktree dependency setup (`CoW → symlink → offline lockfile → standard install`) are assumed and handled automatically.
+   - Transient worker failures, stalls, worker proposals, verifier errors, and recoverable contract reconciliations are triaged and retried autonomously (including automatic difficulty tier escalation) within stagnation guardrails.
+   - Pi pauses for human input only when genuinely needed (e.g. non-trivial plan approval, budget/spawn ceiling, stagnated unrecoverable failure, or external integration-branch divergence).
 6. **Headless (`pi -p`) operation:**
-   - In non-interactive `pi -p` runs, dispatching or resuming a wave waits until completion or a pause checkpoint, landing verified changes automatically on completion. If a recoverable failure occurs, Pi inspects and resumes automatically on the next turn until completion or a human checkpoint.
+   - In non-interactive `pi -p` runs, dispatching or resuming a wave waits until completion or a human checkpoint, landing verified changes automatically on completion.
 
 ---
 
 ## Slash Commands (`/troop`)
 
-Slash commands provide fast, deterministic utilities plus an interactive prompt shortcut:
+`pi-troop` exposes **3 commands and 0 flags**. All other operations (checking status, viewing diffs, steering, or undoing a landed wave) work naturally in chat:
 
 | Command | Description |
 | --- | --- |
-| `/troop [--plan] "<goal>"` | **Interactive shortcut:** sends `<goal>` into Pi's main window to orchestrate a wave (`--plan` asks Pi to present and confirm the plan in chat first). Bare `/troop` shows status when a wave is active, or help when idle. In headless `pi -p`, pass your goal prompt directly to Pi instead. |
-| `/troop configure [show\|set\|unset\|reset]` | Opens the interactive model picker, or shows/updates/resets global model settings in `~/.pi/agent/troop.json`. |
-| `/troop status [taskRef] [--logs [n]]` | Shows wave progress, phases, task states, budget, single-task details, or recent logs. |
-| `/troop diff [taskRef]` | Shows the wave's integrated diff or a single task's diff. |
-| `/troop undo` | Safely rolls back the last landed wave (refuses cleanly with a `git revert` command if the branch changed, `HEAD` moved, or the working tree is dirty). |
-| `/troop stop [--force]` | Immediately aborts any active wave (`--force` also removes temporary worktrees and branches). Alias: `/troop exit`. |
-| `/troop help` | Shows a compact command overview. |
+| `/troop <goal>` | Sends `<goal>` to Pi's main window to orchestrate a swarm wave — or steers/updates the active wave if one is already running. Any plain-English multi-word text (including leading verbs or embedded `--flags`) parses cleanly as a goal. Bare `/troop` shows active wave status or a 3-line usage hint when idle. |
+| `/troop models` | Opens the unified model selection overlay (`Scout`, `Verifier`, `Workers` default + `Easy`/`Medium`/`Hard` tiers) saved in `~/.pi/agent/troop.json`. |
+| `/troop stop` | Immediately aborts any active wave and cleans up temporary worktrees and branches (deterministic 0-LLM kill switch). |
 
 ---
 
-## Configuration
+## Interactive Swarm Tree & Live Agent Streams
 
-`pi-troop` ships with sensible defaults for concurrency, adaptive review, verification command detection, and smart landing. The only user configuration is **model selection**, stored globally in `~/.pi/agent/troop.json`.
+While scouts or a wave are active, `pi-troop` mounts a persistent, focusable tree widget below Pi's editor (without replacing Pi's editor or disturbing prompt history):
+
+### Tree Hierarchy
+
+- **Root:** `● Troop(<goal>)  ████░░░░ done/total · N active · M verifying · $cost   ↓ tree`
+- **Scouts:** Live `⌕ scout · <topic>` rows while scouting; automatically collapses to `▸ ✓ scouts (N/N)` once a wave dispatches (still expandable to inspect scout streams).
+- **Phase groups:** Collapsible `▾ Phase N (done/total)` headers shown only when tasks carry `phase`; otherwise tasks appear flat directly under the root.
+- **Worker tasks:** Status glyph (`●` running, `◆` verifying, `⧗` queued for merge, `✓` integrated, `○` pending, `⚠` stalled/blocked, `✗` failed), task ID & title, optional `[easy]`/`[med]`/`[hard]` badge (shown only when tiered worker models are configured or a task escalated), attempt `#N` (when `> 1`), live current action, and elapsed time.
+- **Child sub-nodes:** Live `◆ verifier` (showing live verifier actions) and `⇄ merge` nodes under active/merging tasks, plus `◆ final-verify` during final verification.
+
+### Navigation & Controls
+
+| Action | Keys / Mouse |
+| --- | --- |
+| Enter tree from main editor | `↓` when editor is empty, `Alt+T` anytime (even with draft text), or click any row |
+| Move selection in tree | `↑` / `↓` (or `j` / `k`) |
+| Fold / unfold scouts or phase groups | `←` / `→` (or `Enter` on group header) |
+| Open agent's full-pane live stream | `Enter` on an agent row, or left-click any agent row |
+| Return to main editor from tree | `↑` at row 0, `Esc`, or start typing any character (forwards keystroke directly into the editor) |
+| Scroll inside agent stream view | `↑` / `↓`, `PgUp` / `PgDn`, `Home` / `End`, or mouse wheel (`f` resumes tail follow when paused) |
+| Cycle between swarm agents in stream view | `←` / `→` (when command bar is empty) |
+| Steer a running worker from stream view | Type a message in the bottom bar and press `Enter` |
+| Return to main orchestrator from stream view | `Esc`, or type `/back` or `/main` in the bottom bar |
+
+---
+
+## Model Configuration & Tiered Worker Routing
+
+By default (`{}` or missing `~/.pi/agent/troop.json`), **all roles inherit your active Pi session model and reasoning level**.
 
 ### File Format (`~/.pi/agent/troop.json`)
 
 ```json
 {
   "models": {
-    "default": "anthropic/claude-sonnet-4:medium",
-    "scout": "anthropic/claude-haiku-4:low",
-    "worker": "anthropic/claude-sonnet-4:medium",
-    "verifier": "anthropic/claude-opus-4:high"
+    "scout": "anthropic/claude-haiku-4-5",
+    "verifier": "anthropic/claude-opus-4-6:high",
+    "worker": {
+      "easy": "anthropic/claude-haiku-4-5",
+      "hard": "anthropic/claude-opus-4-6:high"
+    }
   }
 }
 ```
 
-- All fields are optional.
-- `models.default` applies to every role unless a role-specific override (`scout`, `worker`, `verifier`) is set.
-- Each value uses `provider/model` or `provider/model:thinking`, where `:thinking` is one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`.
-- Omitting `:thinking` inherits Pi's active session thinking level; omitting a model inherits Pi's active session model.
+- All fields are optional. `models.worker` accepts either a single model string (for all workers) or an object `{ default?, easy?, medium?, hard? }`.
+- **Graceful inheritance chain (never silently downgrades a harder tier to a cheaper tier):**
+  - `scout` → `models.scout ?? models.default ?? <session>`
+  - `verifier` → `models.verifier ?? models.default ?? <session>`
+  - `worker(tier)` → `models.worker[tier] ?? models.worker.default ?? models.default ?? <session>`
+  - In the example above, `easy` tasks run on Haiku, `medium` tasks inherit the main session model, and `hard` tasks run on Opus with `high` reasoning.
+- **Reasoning / thinking overrides:** Values use `provider/model` or `provider/model:<level>` (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Reasoning is **only allowed when a model is explicitly overridden** — standalone `:thinking` without a model ID on an inherited slot is rejected.
 
-### Managing Models with `/troop configure`
+### Managing Models with `/troop models`
 
-- `/troop configure` — opens the interactive model picker for `default`, `scout`, `worker`, and `verifier`.
-- `/troop configure show` — displays active model assignments, where each value comes from, and any warnings.
-- `/troop configure set <key> <value>` — sets a model override. Valid keys:
-  - `model` *(alias: `default.model`)* — default model for all roles
-  - `scout.model` — model for parallel read-only research agents
-  - `worker.model` — model for task implementation workers
-  - `verifier.model` — model for fresh-context code review
-  - Pass `inherit` or `none` as `<value>` to clear an override.
-- `/troop configure unset <key>` — clears a single model override.
-- `/troop configure reset` — resets `~/.pi/agent/troop.json` back to defaults.
+Run `/troop models` to open the overlay picker:
+
+- Shows `Scout`, `Verifier`, `Workers (default)`, `Easy`, `Medium`, `Hard`, and `Reset all to inherit`.
+- Inherited slots display `inherit (<active session model>)` (or `inherit → Workers`) and never prompt for reasoning.
+- Selecting a reasoning-capable model override offers a 1-keypress reasoning picker; non-reasoning models save immediately.
+- Press `r` on an explicitly overridden reasoning-capable slot to adjust reasoning, `Backspace` to clear back to `inherit`, and `Esc` when done.
+
+### Deterministic Difficulty Classification & Auto-Escalation
+
+Inside the controller (`src/routing-policy.ts`), every task is routed deterministically with zero extra LLM calls:
+
+1. **Classification (`easy | medium | hard`):** Combines orchestrator `difficulty` hint (`complexity` accepted as alias, never downgrading explicit `hard`), `risk === "high"`, `skipPerMergeVerify`, path sensitivity (docs/isolated tests → `easy`; auth/security/migrations/locks/core contracts → `hard`), owned-path breadth (`> 4` → `medium`, `> 8` → `hard`), DAG fan-out/fan-in and post-amendment/steering signals, and cross-run repository memory lessons.
+2. **Automatic tier escalation on retries (`easy → medium → hard`):** Automatically promotes failed tasks on `verifier_rejected`, `rebase_conflict`, `verify_cmd_failed`, semantic `worker_error`, repeated `scope_violation`, and stall recycles. If the next tier resolves to the same `(model, thinking)` as the failed attempt, the controller skips straight to the next distinct stronger tier.
+3. **Adaptive review coupling:** Promoted `hard` tasks receive mandatory fresh-context verification with the `correctness` lens; downgraded `easy` workers making non-trivial or unverified production edits trigger per-task verification (`downgraded_worker_tier`).
 
 ### Upgrading from Older Versions
 
-Existing `~/.pi/agent/troop.json` files continue to load without breaking:
-- Legacy `roleModels` entries are migrated into `models` automatically when loaded (with a warning).
-- Retired settings from earlier versions are ignored with a non-fatal warning and cleaned up automatically the next time you save via `/troop configure`.
+Existing `~/.pi/agent/troop.json` files continue to load cleanly: legacy `roleModels` entries migrate automatically, and retired keys are ignored with a warning and cleaned up on next save via `/troop models`.
 
 ### Environment Variables
 
@@ -94,31 +126,31 @@ Existing `~/.pi/agent/troop.json` files continue to load without breaking:
 
 ---
 
-## Verification, Smart Landing & `/troop undo`
+## Verification, Smart Landing & Natural-Language Undo
 
 ### Automated Verification & Adaptive Review
 
-- **Auto-detected verification commands:** `pi-troop` automatically detects repository checks from `package.json` (`typecheck`, `lint`, `test` using npm/pnpm/yarn/bun), `Cargo.toml` (`cargo test`), `go.mod` (`go test ./...`), `pyproject.toml` (`pytest` or `compileall`), or `Makefile` (`check` / `test`). Model tool calls cannot disable or override verification commands.
-- **Adaptive fresh-context review:** `pi-troop` selectively runs fresh-context per-task reviews based on risk, diff size, contract changes, and prior failures, followed by a holistic final adversarial review across the full integrated diff (checking correctness, contract adherence, concurrency, security, and test coverage) before landing.
+- **Split fast per-merge vs. full final checks:** `pi-troop` automatically detects repository scripts from `package.json` (npm/pnpm/yarn/bun), `Cargo.toml`, `go.mod`, `pyproject.toml`, or `Makefile`, running fast `typecheck`/`lint` checks per merge and full test suites at final verification. Commands exceeding 30s are tracked in repository memory and automatically demoted from per-merge to final-only. Model tool calls cannot disable verification commands.
+- **Adaptive fresh-context review:** Selectively runs fresh-context per-task reviews based on risk, difficulty, downgraded worker tier, diff size, contract changes, and prior failures, followed by a holistic final adversarial review across the full integrated diff (automatically skipped when redundant for docs/tests-only changes or a single already-reviewed task).
 
 ### Smart Landing
 
 Verified waves land automatically onto your branch in three non-destructive tiers:
 
 1. **Fast-forward:** If your branch has not moved and has no conflicting tracked edits, fast-forwards directly to the verified commit.
-2. **Clean merge:** If your branch moved forward and your working tree is clean, performs a merge. If any conflict occurs, the merge is aborted immediately so your working tree stays untouched and landing falls through to Step 3.
-3. **Review branch fallback:** If tracked edits or a merge conflict block landing, `pi-troop` leaves your working files untouched and saves the verified result on a branch named `troop/result-<runId>`.
+2. **Clean merge:** If your branch moved forward and your working tree is clean, performs a merge. On conflict, aborts immediately without touching your working tree and falls through to Step 3.
+3. **Review branch fallback:** If tracked edits or a merge conflict block landing, saves the verified result on `troop/result-<runId>` while leaving your working files untouched.
 
-### Safe `/troop undo`
+### Safe Undo (Natural Language)
 
-`/troop undo` rolls back the last directly landed wave only when all four safety checks pass:
+Ask Pi in chat (e.g. *"undo the last troop wave"*) to safely roll back the last directly landed wave. Undo succeeds only when all four safety checks pass:
 
 1. The wave has not already been undone.
 2. You are still on the same branch where the wave landed (not detached `HEAD` or a different branch).
-3. No new commits have been added since the wave landed.
+3. No new commits have been stacked on top since landing.
 4. Your working tree is clean.
 
-If any check fails, `/troop undo` refuses safely and prints the exact `git revert` command to run manually.
+If any check fails, undo refuses safely and provides the exact `git revert` command to run manually.
 
 ---
 
@@ -128,7 +160,7 @@ If any check fails, `/troop undo` refuses safely and prints the exact `git rever
 
 ### 1. `troop_scout` (Read-Only Parallel Research)
 
-Runs one or more parallel read-only research queries across the repository and returns structured findings along with repository context (auto-detected verification commands, git cleanliness, and saved repository memory). Usable before planning or mid-wave.
+Runs one or more parallel read-only research queries across the repository and returns structured findings plus repository context (auto-detected verify commands, git cleanliness, and saved repository memory). Usable before planning or mid-wave.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -141,7 +173,7 @@ Runs one or more parallel read-only research queries across the repository and r
 
 ### 2. `troop_dispatch` (Start a Parallel Wave)
 
-Validates contracts, task dependencies, and disjoint file ownership up front, then starts parallel execution in isolated Git worktrees.
+Validates contracts, task dependencies, and disjoint file ownership up front (and checks swarm worthiness so tiny/sequential tasks stay on Pi's direct fast path), then starts parallel execution in isolated Git worktrees.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -155,9 +187,9 @@ Validates contracts, task dependencies, and disjoint file ownership up front, th
 | `tasks[].ownedPaths` | `string[]` | Yes | Non-empty repo-relative paths or globs this worker may modify. |
 | `tasks[].dependsOn` | `string[]` | No | Task IDs that must finish and integrate before this task starts (default `[]`). |
 | `tasks[].acceptanceCriteria` | `string[]` | Yes | Non-empty list of concrete, verifiable acceptance criteria. |
-| `tasks[].complexity` | `"low" \| "medium" \| "high"` | No | Optional task complexity hint. |
-| `tasks[].risk` | `"low" \| "medium" \| "high"` | No | Optional risk tier used by adaptive review. |
-| `tasks[].skipPerMergeVerify` | `boolean` | No | Allowed only on intermediate breaking-refactor tasks that have downstream dependents; final verification always runs. |
+| `tasks[].difficulty` | `"easy" \| "medium" \| "hard"` | No | Optional task difficulty hint for worker model tier routing (`complexity`: `"low" \| "medium" \| "high"` also accepted as alias). |
+| `tasks[].risk` | `"low" \| "medium" \| "high"` | No | Optional risk tier used by routing and adaptive review. |
+| `tasks[].skipPerMergeVerify` | `boolean` | No | Allowed only on intermediate breaking-refactor tasks with downstream dependents; final verification always runs. |
 | `baseRef` | `string` | No | Optional base Git ref (e.g. an unapplied `troop/result-<runId>` branch for follow-up waves). |
 | `autoApply` | `boolean` | No | Optional per-wave toggle for automatic smart landing (default `true`). |
 | `maxBudgetUsd` | `number` | No | Optional per-wave budget cap in USD. |
@@ -165,17 +197,17 @@ Validates contracts, task dependencies, and disjoint file ownership up front, th
 
 ### 3. `troop_update` (Atomic Mid-Wave Mutation)
 
-Applies one or more live updates to an active or paused wave atomically. If final verification is already running when new or modified work is added, final verification restarts cleanly once the new work integrates.
+Applies one or more live updates to an active or paused wave atomically. Supports steering running, queued, and verifying tasks seamlessly; restarts final verification cleanly if new work is added.
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `amendContracts` | `{ contracts: string; summary: string; allowBreaking?: boolean; whitelistedTaskIds?: string[] }` | Update shared contracts. Additive changes apply directly; breaking changes affecting already-merged tasks require `allowBreaking: true` and reset affected in-flight tasks not listed in `whitelistedTaskIds`. |
-| `addTasks` | `Array<DispatchTask & { beforeTaskIds?: string[] }>` | Insert new tasks (referencing existing or newly added tasks via `dependsOn`, or splicing ahead of queued tasks via `beforeTaskIds`). |
-| `updateTasks` | `Array<{ taskId: string; title?: string; phase?: string \| null; description?: string; appendDescription?: string; ownedPaths?: string[]; dependsOn?: string[]; addDependsOn?: string[]; acceptanceCriteria?: string[]; appendAcceptanceCriteria?: string[]; complexity?: "low" \| "medium" \| "high"; risk?: "low" \| "medium" \| "high" }>` | Edit queued, blocked, or failed tasks. Accepts exact ID, unique prefix, or unique title keyword. |
-| `steerTasks` | `Array<{ taskId: string; message: string }>` | Send plain-English guidance to running or queued workers. |
-| `retryTasks` | `Array<{ taskId: string; hint?: string; ownedPaths?: string[] }>` | Re-queue failed tasks (or tasks awaiting merge while the wave is paused) with an optional hint and optional expanded file ownership. |
+| `amendContracts` | `{ contracts: string; summary: string; allowBreaking?: boolean; whitelistedTaskIds?: string[] }` | Update shared contracts (autonomous within stagnation/amendment guardrails). |
+| `addTasks` | `Array<DispatchTask & { beforeTaskIds?: string[] }>` | Insert new tasks (referencing existing/new tasks via `dependsOn`, or splicing ahead of queued tasks via `beforeTaskIds`). |
+| `updateTasks` | `Array<{ taskId: string; title?: string; phase?: string \| null; description?: string; appendDescription?: string; ownedPaths?: string[]; dependsOn?: string[]; addDependsOn?: string[]; acceptanceCriteria?: string[]; appendAcceptanceCriteria?: string[]; difficulty?: "easy" \| "medium" \| "hard"; complexity?: "low" \| "medium" \| "high"; risk?: "low" \| "medium" \| "high" }>` | Edit queued, blocked, failed, or (for non-structural guidance) in-flight tasks. Accepts exact ID, unique prefix, or unique title keyword. |
+| `steerTasks` | `Array<{ taskId: string; message: string }>` | Send plain-English guidance to running, queued, or verifying workers. |
+| `retryTasks` | `Array<{ taskId: string; hint?: string; ownedPaths?: string[] }>` | Re-queue failed tasks with an optional hint and optional expanded file ownership. |
 | `skipTaskIds` | `Array<{ taskId: string; unblockDependents?: boolean }>` | Mark queued, blocked, or failed tasks as skipped, optionally unblocking downstream dependents. |
-| `approveProposals` | `Array<{ proposalId: string; dependsOn?: string[]; blocks?: string[]; ownedPaths?: string[] }>` | Admit pending worker-proposed tasks into the wave with optional dependency or path adjustments. |
+| `approveProposals` | `Array<{ proposalId: string; dependsOn?: string[]; blocks?: string[]; ownedPaths?: string[] }>` | Admit pending worker-proposed tasks into the wave. |
 | `rejectProposals` | `Array<{ proposalId: string; reason?: string }>` | Reject pending worker-proposed tasks with an optional reason. |
 | `resume` | `boolean` | Resume a paused wave after applying updates (defaults to `true` on recoverable pauses). |
 | `wait` | `boolean` | Default `false` in interactive Pi; default `true` in headless `pi -p` mode when resuming. |
@@ -206,12 +238,12 @@ Applies one or more live updates to an active or paused wave atomically. If fina
 ### Where Files Live
 
 - **Global model config:** `~/.pi/agent/troop.json` (overridable via `PI_TROOP_GLOBAL_CONFIG`).
-- **Run data & repo memory:** `<repoRoot>/.pi/troop/` stores per-run state and cross-run repository memory so future waves remember repository conventions and past findings. This directory is added to `.git/info/exclude` automatically.
-- **Temporary worktrees:** Isolated worker and verification worktrees live in your OS cache directory (`~/Library/Caches/pi-troop/worktrees` on macOS, `~/.cache/pi-troop/worktrees` on Linux) and are cleaned up after landing or `/troop stop --force`.
+- **Run data & repo memory:** `<repoRoot>/.pi/troop/` stores per-run SQLite state and cross-run repository memory (including learned verify command timings and task lessons). Added to `.git/info/exclude` automatically.
+- **Temporary worktrees:** Isolated worker and verification worktrees live in your OS cache directory (`~/Library/Caches/pi-troop/worktrees` on macOS, `~/.cache/pi-troop/worktrees` on Linux) and are cleaned up automatically after landing or `/troop stop`.
 
 ### Requirements & Caveats
 
 - Requires **Node.js `>= 24.0.0`**, **Git**, **Pi `>= 1.9.0`**, and **`pi-subagents >= 0.90.0`**.
 - Requires a Git repository. Waves branch from committed `HEAD` (or `baseRef`), and smart landing falls back safely to `troop/result-<runId>` if local tracked edits or conflicts would collide.
-- Never locks out Pi's built-in tools or registers global keybindings.
+- Never locks out Pi's built-in tools or replaces Pi's editor component (preserving prompt history and compatibility with custom editor extensions).
 - Active waves survive `/reload` automatically.

@@ -184,7 +184,9 @@ export class RunnerSessionTracker {
       taskId: meta.taskId,
       attempt: meta.attempt,
       ...(meta.modelUsed ? { model: meta.modelUsed } : {}),
+      ...(meta.thinkingUsed ? { thinking: meta.thinkingUsed } : {}),
       ...(meta.difficulty ? { tier: meta.difficulty } : {}),
+      ...(meta.escalatedFrom ? { escalatedFrom: meta.escalatedFrom } : {}),
       event: {
         type: "started",
         runId: meta.runnerRunId ?? meta.requestId,
@@ -732,7 +734,13 @@ export class RunnerSessionTracker {
           taskId: workerMeta.taskId,
           attempt: workerMeta.attempt,
           ...(workerMeta.modelUsed ? { model: workerMeta.modelUsed } : {}),
+          ...(workerMeta.thinkingUsed
+            ? { thinking: workerMeta.thinkingUsed }
+            : {}),
           ...(workerMeta.difficulty ? { tier: workerMeta.difficulty } : {}),
+          ...(workerMeta.escalatedFrom
+            ? { escalatedFrom: workerMeta.escalatedFrom }
+            : {}),
           event,
           timestamp: now,
         });
@@ -825,8 +833,14 @@ export class RunnerSessionTracker {
         ...(terminalWorkerMeta.modelUsed
           ? { model: terminalWorkerMeta.modelUsed }
           : {}),
+        ...(terminalWorkerMeta.thinkingUsed
+          ? { thinking: terminalWorkerMeta.thinkingUsed }
+          : {}),
         ...(terminalWorkerMeta.difficulty
           ? { tier: terminalWorkerMeta.difficulty }
+          : {}),
+        ...(terminalWorkerMeta.escalatedFrom
+          ? { escalatedFrom: terminalWorkerMeta.escalatedFrom }
           : {}),
         event,
         timestamp: new Date().toISOString(),

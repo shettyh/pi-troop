@@ -45,7 +45,9 @@ export interface AgentStreamMeta {
   scoutId?: string;
   attempt?: number;
   model?: string;
+  thinking?: string;
   tier?: AgentTier;
+  escalatedFrom?: AgentTier;
   status: AgentStreamStatus;
   startedAt: string;
   endedAt?: string;
@@ -293,7 +295,11 @@ export class AgentStreamStore {
           : {}),
       ...(hint?.attempt !== undefined ? { attempt: hint.attempt } : {}),
       ...(hint?.model ? { model: sanitizeSingleLineText(hint.model) } : {}),
+      ...(hint?.thinking
+        ? { thinking: sanitizeSingleLineText(hint.thinking) }
+        : {}),
       ...(hint?.tier ? { tier: hint.tier } : {}),
+      ...(hint?.escalatedFrom ? { escalatedFrom: hint.escalatedFrom } : {}),
       status: hint?.status ?? "running",
       startedAt: hint?.startedAt ?? now,
       ...(hint?.endedAt !== undefined ? { endedAt: hint.endedAt } : {}),
@@ -339,7 +345,14 @@ export class AgentStreamStore {
       const clean = sanitizeSingleLineText(patch.model);
       target.model = clean || undefined;
     }
+    if (patch.thinking !== undefined) {
+      const clean = sanitizeSingleLineText(patch.thinking);
+      target.thinking = clean || undefined;
+    }
     if (patch.tier !== undefined) target.tier = patch.tier;
+    if (patch.escalatedFrom !== undefined) {
+      target.escalatedFrom = patch.escalatedFrom;
+    }
     if (patch.status !== undefined) target.status = patch.status;
     if (patch.startedAt !== undefined) target.startedAt = patch.startedAt;
     if (patch.endedAt !== undefined) target.endedAt = patch.endedAt;
@@ -788,7 +801,9 @@ export class AgentStreamStore {
           ...(ev.scoutId ? { scoutId: ev.scoutId } : {}),
           ...(ev.attempt !== undefined ? { attempt: ev.attempt } : {}),
           ...(ev.model ? { model: ev.model } : {}),
+          ...(ev.thinking ? { thinking: ev.thinking } : {}),
           ...(ev.tier ? { tier: ev.tier } : {}),
+          ...(ev.escalatedFrom ? { escalatedFrom: ev.escalatedFrom } : {}),
         };
         if (ev.event.type === "started") {
           this.upsertAgent(
