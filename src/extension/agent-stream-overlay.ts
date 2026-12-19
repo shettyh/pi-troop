@@ -105,17 +105,17 @@ function formatRoleBadge(meta: AgentStreamMeta | undefined): string {
     meta.role === "final_verifier"
       ? "final-verifier"
       : meta.role;
-  const tierPart =
-    meta.tier === "easy"
-      ? "easy"
-      : meta.tier === "medium"
-        ? "med"
-        : meta.tier === "hard"
-          ? "hard"
-          : undefined;
-  if (tierPart && meta.model) return `${base} [${tierPart}: ${meta.model}]`;
-  if (tierPart) return `${base} [${tierPart}]`;
-  if (meta.model) return `${base} [${meta.model}]`;
+  const shortTier = (t: AgentStreamMeta["tier"]) =>
+    t === "easy" ? "easy" : t === "medium" ? "med" : t === "hard" ? "hard" : undefined;
+  const tierPart = shortTier(meta.tier);
+  const escPart = meta.escalatedFrom ? shortTier(meta.escalatedFrom) : undefined;
+  const tierLabel =
+    tierPart && escPart ? `${tierPart} ↑${escPart}` : tierPart;
+  const modelLabel =
+    meta.model && meta.thinking ? `${meta.model}:${meta.thinking}` : meta.model;
+  if (tierLabel && modelLabel) return `${base} [${tierLabel}: ${modelLabel}]`;
+  if (tierLabel) return `${base} [${tierLabel}]`;
+  if (modelLabel) return `${base} [${modelLabel}]`;
   return base;
 }
 

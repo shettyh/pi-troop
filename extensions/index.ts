@@ -818,7 +818,7 @@ export function createPiTroopExtension(
           }
         }
         lifecycle.clearWarmState();
-        refreshWidget(ctx, null);
+        treeController.clearAll(ctx);
       },
       refreshWidget: (ctx, snapshot) => refreshWidget(ctx, snapshot),
       syncAndRefresh: (ctx, snapshot) => {

@@ -370,7 +370,11 @@ export class TroopTreeController {
           status,
           ...(act?.attempt !== undefined ? { attempt: act.attempt } : {}),
           ...(act?.model ? { model: act.model } : {}),
-          ...(act?.tier ? { tier: act.tier } : {}),
+          ...(act?.thinking ? { thinking: act.thinking } : {}),
+          ...(act?.difficulty || act?.tier
+            ? { tier: act.difficulty ?? act.tier }
+            : {}),
+          ...(act?.escalatedFrom ? { escalatedFrom: act.escalatedFrom } : {}),
           ...(act?.startedAt ? { startedAt: act.startedAt } : {}),
         });
       }
