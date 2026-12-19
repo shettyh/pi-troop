@@ -14,8 +14,6 @@ import {
   type PiTroopExtensionDeps,
 } from "../extensions/index.ts";
 import {
-  REMOVED_SUBCOMMAND_HINTS,
-  RETIRED_FLAG_HINTS,
   TROOP_SUBCOMMAND_SPECS,
   formatAuditLogs,
   formatBlackboardEntries,
@@ -156,318 +154,101 @@ describe("tokenizeArgs & parseTroopCommand", () => {
     assert.equal(bad.ok, false);
   });
 
-  it("parses all minimal RFC-0004 slash commands accurately", () => {
-    assert.deepEqual(parseTroopCommand(""), { kind: "help" });
-    assert.deepEqual(parseTroopCommand("help"), { kind: "help" });
-    assert.deepEqual(parseTroopCommand("--help"), { kind: "help" });
-    assert.deepEqual(parseTroopCommand("-h"), { kind: "help" });
-    assert.equal(parseTroopCommand("help --all").kind, "error");
-
-    assert.deepEqual(parseTroopCommand("status"), { kind: "status" });
-    assert.deepEqual(parseTroopCommand("status t1"), {
-      kind: "status",
-      taskId: "t1",
-    });
-    assert.deepEqual(parseTroopCommand("status t0-rust-ffi"), {
-      kind: "status",
-      taskId: "t0-rust-ffi",
-    });
-    assert.equal(parseTroopCommand("status t1 t2").kind, "error");
-    assert.equal(parseTroopCommand("status --flag").kind, "error");
-    assert.deepEqual(parseTroopCommand("status --logs"), {
-      kind: "status",
-      logs: true,
-    });
-    assert.deepEqual(parseTroopCommand("status --logs 50"), {
-      kind: "status",
-      logs: true,
-      limit: 50,
-    });
-    assert.deepEqual(parseTroopCommand("status --logs=999"), {
-      kind: "status",
-      logs: true,
-      limit: 200,
-    });
-    assert.equal(parseTroopCommand("status --logs=0").kind, "error");
-    assert.equal(parseTroopCommand("status --logs=-5").kind, "error");
-    assert.equal(parseTroopCommand("status --logs=abc").kind, "error");
-    assert.equal(parseTroopCommand("status --logs 10 20").kind, "error");
-    assert.equal(parseTroopCommand("status t1 --logs").kind, "error");
-
-    assert.deepEqual(parseTroopCommand("diff"), { kind: "diff" });
-    assert.deepEqual(parseTroopCommand("diff t1"), {
-      kind: "diff",
-      taskId: "t1",
-    });
-    assert.equal(parseTroopCommand("diff t1 t2").kind, "error");
-
-    assert.deepEqual(parseTroopCommand("undo"), { kind: "undo" });
-    assert.equal(parseTroopCommand("undo extra").kind, "error");
-
-    assert.deepEqual(parseTroopCommand("stop"), { kind: "stop", force: false });
-    assert.deepEqual(parseTroopCommand("exit"), { kind: "stop", force: false });
-    assert.deepEqual(parseTroopCommand("stop --force"), {
-      kind: "stop",
-      force: true,
-    });
-    assert.deepEqual(parseTroopCommand("exit -f"), {
-      kind: "stop",
-      force: true,
-    });
-    assert.equal(parseTroopCommand("stop extra").kind, "error");
+  it("parses the minimal 3-command, 0-flag surface accurately", () => {
+    assert.deepEqual(parseTroopCommand(""), { kind: "empty" });
+    assert.deepEqual(parseTroopCommand("   "), { kind: "empty" });
+    assert.deepEqual(parseTroopCommand('""'), { kind: "empty" });
+    assert.deepEqual(parseTroopCommand("models"), { kind: "models" });
+    assert.deepEqual(parseTroopCommand("  models  "), { kind: "models" });
+    assert.deepEqual(parseTroopCommand("stop"), { kind: "stop" });
+    assert.deepEqual(parseTroopCommand("  stop  "), { kind: "stop" });
   });
 
-  it("parses /troop [--plan] goal shortcut and single-word typo guard", () => {
+  it("parses plain-English goals unconditionally (single words, leading verbs, contractions, embedded flags)", () => {
+    // Quoted whole goals unwrap outer matching quotes cleanly
     assert.deepEqual(parseTroopCommand('"Add OAuth login"'), {
       kind: "goal",
       goal: "Add OAuth login",
-      plan: false,
     });
-    assert.deepEqual(parseTroopCommand('--plan "Add OAuth login"'), {
+    assert.deepEqual(parseTroopCommand("'Add OAuth login'"), {
       kind: "goal",
       goal: "Add OAuth login",
-      plan: true,
     });
-    assert.deepEqual(parseTroopCommand('"Add OAuth login" --plan'), {
+    // Explicitly quoted subcommand names parse as goals
+    assert.deepEqual(parseTroopCommand('"models"'), {
       kind: "goal",
-      goal: "Add OAuth login",
-      plan: true,
+      goal: "models",
     });
-    assert.deepEqual(parseTroopCommand("Add OAuth login"), {
+    assert.deepEqual(parseTroopCommand('"stop"'), {
       kind: "goal",
-      goal: "Add OAuth login",
-      plan: false,
+      goal: "stop",
     });
-    assert.deepEqual(parseTroopCommand("--plan Add OAuth login"), {
-      kind: "goal",
-      goal: "Add OAuth login",
-      plan: true,
-    });
-    assert.equal(parseTroopCommand("--plan").kind, "error");
 
-    const typo = parseTroopCommand("stauts");
-    assert.equal(typo.kind, "error");
-    if (typo.kind === "error") {
-      assert.match(typo.message, /Unknown \/troop subcommand "stauts"/);
+    // Unquoted single-word goals work (including former subcommands & prototype names)
+    for (const word of [
+      "refactor",
+      "clean",
+      "plan",
+      "status",
+      "diff",
+      "undo",
+      "help",
+      "exit",
+      "configure",
+      "review",
+      "constructor",
+      "toString",
+      "valueOf",
+      "__proto__",
+    ]) {
+      assert.deepEqual(parseTroopCommand(word), { kind: "goal", goal: word });
     }
 
-    // Prototype-chain goal words do not crash or mis-dispatch
-    for (const word of ["constructor", "toString", "valueOf", "__proto__"]) {
-      const quoted = parseTroopCommand(`"${word}"`);
-      assert.deepEqual(quoted, { kind: "goal", goal: word, plan: false });
-      const unquoted = parseTroopCommand(word);
-      assert.equal(unquoted.kind, "error");
+    // Multi-word plain English starting with any verb (including "stop" or "models") ALWAYS parses as a goal
+    for (const goal of [
+      "Add OAuth login",
+      "clean up auth tests",
+      "review race conditions",
+      "stop infinite retries",
+      "models migration for sqlite",
+      "plan the storage refactor",
+      "run database migrations",
+      "inspect memory leaks in worker pool",
+      "support --json output",
+      "add --plan flag to CLI",
+      "don't break user's apostrophes",
+      'fix "quoted" string parsing',
+      "stop --force",
+      "models show",
+    ]) {
+      assert.deepEqual(parseTroopCommand(goal), { kind: "goal", goal });
     }
   });
 
-  it("rejects every removed/legacy subcommand and retired flag with actionable hints", () => {
-    for (const sub of Object.keys(REMOVED_SUBCOMMAND_HINTS)) {
-      const res = parseTroopCommand(sub);
-      assert.equal(res.kind, "error", sub);
-      if (res.kind === "error") {
-        assert.match(res.message, new RegExp(`/troop ${sub} was removed`));
-      }
-    }
-
-    const removedExpectations: Record<string, RegExp> = {
-      plan: /\/troop plan was removed\. Use \/troop --plan/,
-      run: /\/troop run was removed\. Use \/troop "<goal>"/,
-      approve: /\/troop approve was removed.*troop_dispatch/,
-      apply: /\/troop apply was removed.*troop_control/,
-      pause: /\/troop pause was removed.*troop_control/,
-      resume: /\/troop resume was removed.*troop_control/,
-      abort: /\/troop abort was removed\. Use \/troop stop/,
-      clean: /\/troop clean was removed\. Use \/troop stop --force/,
-      "add-task --title x --paths a": /\/troop add-task was removed.*troop_update/,
-      fail: /\/troop fail was removed\. Use \/troop stop/,
-      review: /\/troop review was removed.*troop_dispatch/,
-      "inspect t1": /\/troop inspect was removed\. Use \/troop status/,
-      "logs 50": /\/troop logs was removed\. Use \/troop status --logs/,
-      "retry t1": /\/troop retry was removed.*troop_update/,
-      "skip t1 --unblock-dependents": /\/troop skip was removed.*troop_update/,
-      "proposals approve p1": /\/troop proposals was removed.*troop_update/,
-      "amend --manual": /\/troop amend was removed.*troop_update/,
-      diagnose: /\/troop diagnose was removed.*troop_inspect \+ troop_update/,
-      "steer t1 use the new API": /\/troop steer was removed.*troop_update/,
-    };
-    for (const [input, re] of Object.entries(removedExpectations)) {
-      const res = parseTroopCommand(input);
-      assert.equal(res.kind, "error", input);
-      if (res.kind === "error") assert.match(res.message, re, input);
-    }
-    assert.deepEqual(
-      Object.keys(REMOVED_SUBCOMMAND_HINTS).sort(),
-      [
-        "abort",
-        "add-task",
-        "amend",
-        "apply",
-        "approve",
-        "clean",
-        "diagnose",
-        "fail",
-        "inspect",
-        "logs",
-        "pause",
-        "plan",
-        "proposals",
-        "resume",
-        "retry",
-        "review",
-        "run",
-        "skip",
-        "steer",
-      ],
-    );
-    // A quoted goal that happens to be a removed verb still parses as a goal shortcut.
-    assert.deepEqual(parseTroopCommand('"review"'), {
-      kind: "goal",
-      goal: "review",
-      plan: false,
-    });
-
-    for (const flag of Object.keys(RETIRED_FLAG_HINTS)) {
-      const res = parseTroopCommand(`"Refactor auth" ${flag}`);
-      assert.equal(res.kind, "error", flag);
-      if (res.kind === "error") {
-        assert.match(res.message, /was retired/);
-      }
-    }
-
-    for (const [flag, hint] of [
-      ["--worker-mode rpc_detached", /--worker-mode was retired: worker execution mode is auto-selected/],
-      ["--scout-thinking high", /--scout-thinking was retired/],
-      ["--worker-thinking=low", /--worker-thinking was retired/],
-      ["--verifier-thinking max", /--verifier-thinking was retired/],
-      ["--max-spawns 40", /--max-spawns was retired: spawns are unlimited by default/],
-      ["--force-swarm", /--force-swarm was retired/],
-      ["--no-apply", /--no-apply was retired/],
-      ["--profile fast", /--profile was retired/],
-      ["--max-budget 5", /--max-budget was retired/],
-    ] as const) {
-      const res = parseTroopCommand(`"Refactor auth" ${flag}`);
-      assert.equal(res.kind, "error", flag);
-      if (res.kind === "error") assert.match(res.message, hint);
-    }
-  });
-
-  it("documents the minimal slash commands and 5 orchestrator tools in compact help", () => {
+  it("documents only the 3-command surface in compact help and completions", () => {
     const help = formatHelpText();
     const allNames = TROOP_SUBCOMMAND_SPECS.map((s) => s.name);
-    for (const name of ["status", "diff", "undo", "stop", "configure", "help"]) {
-      assert.ok(allNames.includes(name));
-    }
-    assert.ok(!allNames.includes("inspect"));
-    assert.ok(!allNames.includes("logs"));
-    for (const tool of [
-      "troop_scout",
-      "troop_dispatch",
-      "troop_update",
-      "troop_inspect",
-      "troop_control",
-    ]) {
-      assert.match(help, new RegExp(tool));
-    }
-    assert.match(help, /\/troop \[--plan\] "<goal>"/);
-    assert.match(help, /\/troop status \[taskRef\] \[--logs \[limit\]\]/);
-    assert.doesNotMatch(help, /\/troop approve|\/troop resume|\/troop apply/);
-  });
-
-  it("parses /troop configure subcommands accurately", () => {
-    assert.deepEqual(parseTroopCommand("configure"), {
-      kind: "configure",
-      action: "wizard",
-    });
-    assert.deepEqual(parseTroopCommand("configure show"), {
-      kind: "configure",
-      action: "show",
-    });
-    assert.deepEqual(
-      parseTroopCommand(
-        "configure set worker.model anthropic/claude-sonnet-4:high",
-      ),
-      {
-        kind: "configure",
-        action: "set",
-        key: "worker.model",
-        value: "anthropic/claude-sonnet-4:high",
-      },
+    assert.deepEqual(allNames, ["models", "stop"]);
+    assert.match(help, /\/troop <goal>/);
+    assert.match(help, /\/troop models/);
+    assert.match(help, /\/troop stop/);
+    assert.doesNotMatch(
+      help,
+      /\/troop status|\/troop diff|\/troop undo|\/troop configure|\/troop help|--plan|--force/,
     );
-    assert.deepEqual(
-      parseTroopCommand("configure set model openai/gpt-5:medium"),
-      {
-        kind: "configure",
-        action: "set",
-        key: "model",
-        value: "openai/gpt-5:medium",
-      },
-    );
-    assert.deepEqual(parseTroopCommand("configure unset verifier.model"), {
-      kind: "configure",
-      action: "unset",
-      key: "verifier.model",
-    });
-    assert.deepEqual(parseTroopCommand("configure reset"), {
-      kind: "configure",
-      action: "reset",
-    });
-    assert.deepEqual(parseTroopCommand("configure --global"), {
-      kind: "configure",
-      action: "wizard",
-    });
-    assert.deepEqual(parseTroopCommand("configure show --global"), {
-      kind: "configure",
-      action: "show",
-    });
-    assert.deepEqual(
-      parseTroopCommand("configure set model openai/gpt-5 --global"),
-      {
-        kind: "configure",
-        action: "set",
-        key: "model",
-        value: "openai/gpt-5",
-      },
-    );
-    // --project is rejected with a clear global-only hint
-    for (const input of [
-      "configure set model openai/gpt-5 --project",
-      "configure unset model --project",
-      "configure reset --project",
-      "configure show --project",
-      "configure --project",
-    ]) {
-      const res = parseTroopCommand(input);
-      assert.equal(res.kind, "error", input);
-      if (res.kind === "error") {
-        assert.match(res.message, /global-only/i);
-      }
-    }
-    // Reject unknown flags at any position and extra trailing tokens on set
-    for (const bad of [
-      "configure set model openai/gpt-5 --bogus",
-      "configure set --bogus model openai/gpt-5",
-      "configure set model openai/gpt-5 high",
-      "configure show --bogus",
-      "configure bogus",
-    ]) {
-      assert.equal(parseTroopCommand(bad).kind, "error", bad);
-    }
   });
 });
 
 describe("Status, config, inspection, audit & blackboard formatters", () => {
-  it("formats status report with pause hints, tasks, and budget", () => {
+  it("formats status report with plain-English pause hints, tasks, and budget (no internal jargon)", () => {
     const running = formatStatusReport(makeSnapshot());
     assert.match(running, /pi-troop run 20261210-150000-abc123/);
     assert.match(running, /Status: running \| Contract: v1/);
-    assert.match(running, /Policy: auto_admit \| Workers: delegation/);
+    assert.doesNotMatch(running, /Policy:|Workers:/);
     assert.match(running, /Budget: \$0\.42 \/ \$5\.00/);
     assert.match(running, /t1 \[running\] Worker A/);
-    assert.match(running, /Next: \/troop diff  \|  \/troop stop/);
-    assert.doesNotMatch(running, /pending proposal/);
-    assert.doesNotMatch(running, /contract blocker/);
-    assert.doesNotMatch(running, /\/troop steer/);
-    assert.doesNotMatch(running, /Attention:/);
+    assert.match(running, /Next: Chat with Pi to steer or add work  \|  \/troop stop/);
+    assert.doesNotMatch(running, /pending proposal|contract blocker|\/troop steer|\/troop diff|\/troop status|troop_update|troop_control|Attention:/);
 
     const pausedBudget = formatStatusReport(
       makeSnapshot({
@@ -475,7 +256,8 @@ describe("Status, config, inspection, audit & blackboard formatters", () => {
       }),
     );
     assert.match(pausedBudget, /paused \(budget_exceeded\)/);
-    assert.match(pausedBudget, /maxBudgetUsd/);
+    assert.match(pausedBudget, /raise the budget/i);
+    assert.doesNotMatch(pausedBudget, /troop_control/);
 
     const completedApplied = formatStatusReport(
       makeSnapshot({
@@ -485,7 +267,8 @@ describe("Status, config, inspection, audit & blackboard formatters", () => {
         }),
       }),
     );
-    assert.match(completedApplied, /Next: \/troop diff  \|  \/troop undo/);
+    assert.match(completedApplied, /Next: Ask Pi to inspect the diff or undo/);
+    assert.doesNotMatch(completedApplied, /\/troop diff|\/troop undo/);
 
     // Unreported cost with non-zero tokens renders Budget: n/a
     const unreportedCost = formatStatusReport(
@@ -520,14 +303,13 @@ describe("Status, config, inspection, audit & blackboard formatters", () => {
         pendingContractBlockersCount: 1,
       }),
     );
-    assert.match(attentionStatus, /Policy: auto_admit \| Workers: rpc_detached/);
+    assert.doesNotMatch(attentionStatus, /Policy:|Workers:|troop_update|troop_control/);
     assert.match(attentionStatus, /2 pending proposals/);
     assert.match(attentionStatus, /1 contract blocker/);
     assert.match(
       attentionStatus,
-      /Attention: 2 pending proposals \(troop_update\) \| 1 contract blocker \(troop_update\)/,
+      /Attention: 2 pending proposals \| 1 contract blocker/,
     );
-    assert.match(attentionStatus, /troop_update \(review pending items\)/);
     assert.doesNotMatch(attentionStatus, /\/troop steer/);
 
     const propPausedSnap = makeSnapshot({
@@ -543,8 +325,8 @@ describe("Status, config, inspection, audit & blackboard formatters", () => {
     const propStatus = formatStatusReport(propPausedSnap);
     assert.match(propStatus, /paused \(proposal_review\)/);
     assert.match(propStatus, /Pause:.*proposal_review.*2 pending proposals.*1 failed task/);
-    assert.match(propStatus, /Attention: 2 pending proposals \(troop_update\) \| 1 failed task/);
-    assert.match(propStatus, /troop_update \(remediate\/resume\)/);
+    assert.match(propStatus, /Attention: 2 pending proposals \| 1 failed task/);
+    assert.doesNotMatch(propStatus, /troop_update/);
 
     const amendPausedSnap = makeSnapshot({
       run: makeRun({ status: "paused", pauseReason: "contract_amendment" }),
@@ -554,31 +336,50 @@ describe("Status, config, inspection, audit & blackboard formatters", () => {
     });
     const amendStatus = formatStatusReport(amendPausedSnap);
     assert.match(amendStatus, /paused \(contract_amendment\)/);
-    assert.match(amendStatus, /Pause:.*contract_amendment.*1 contract blocker.*troop_update/);
-    assert.match(amendStatus, /troop_update \(remediate\/resume\)/);
+    assert.match(amendStatus, /Pause:.*contract_amendment.*1 contract blocker/);
+    assert.doesNotMatch(amendStatus, /troop_update|troop_inspect/);
 
-    // Direct formatPauseReasonMessage coverage including integrity_error & setup_required
+    // Direct formatPauseReasonMessage coverage (all plain English, zero tool jargon)
     assert.match(
       formatPauseReasonMessage("proposal_review"),
-      /paused \(proposal_review\).*troop_update/,
+      /paused \(proposal_review\)/,
     );
     assert.match(
       formatPauseReasonMessage("contract_amendment"),
-      /paused \(contract_amendment\).*troop_update/,
+      /paused \(contract_amendment\)/,
     );
     assert.match(
       formatPauseReasonMessage("spawn_ceiling"),
-      /paused \(spawn_ceiling\).*unlimited by default/,
+      /paused \(spawn_ceiling\)/,
     );
     assert.match(
       formatPauseReasonMessage("integrity_error"),
-      /paused \(integrity_error\).*CAS mismatch.*\/troop diff.*\/troop status --logs.*\/troop stop/,
+      /paused \(integrity_error\).*CAS mismatch.*\/troop stop/,
     );
     assert.match(
       formatPauseReasonMessage("setup_required"),
-      /paused \(setup_required\).*dependency setup failed.*troop_control\(action="resume"\)/,
+      /paused \(setup_required\).*dependency setup failed/,
     );
     assert.match(formatPauseReasonMessage(undefined), /paused \(user\)/);
+    for (const reason of [
+      "proposal_review",
+      "contract_amendment",
+      "budget_exceeded",
+      "spawn_ceiling",
+      "final_verify_failed",
+      "verifier_escalation",
+      "task_failed",
+      "verifier_error",
+      "recovered",
+      "integrity_error",
+      "setup_required",
+    ] as const) {
+      assert.doesNotMatch(
+        formatPauseReasonMessage(reason),
+        /troop_update|troop_control|troop_inspect|\/troop status|\/troop diff/,
+        `Pause reason "${reason}" must not leak internal tool or retired command jargon`,
+      );
+    }
 
     const integrityStatus = formatStatusReport(
       makeSnapshot({
@@ -588,7 +389,7 @@ describe("Status, config, inspection, audit & blackboard formatters", () => {
     );
     assert.match(
       integrityStatus,
-      /Next: \/troop diff  \|  \/troop status --logs  \|  \/troop stop/,
+      /Next: Ask Pi to inspect the diff  \|  \/troop stop/,
     );
     assert.doesNotMatch(integrityStatus, /Next:.*resume/);
 
@@ -643,8 +444,7 @@ describe("Status, config, inspection, audit & blackboard formatters", () => {
     assert.doesNotMatch(liveStatus, /src\/e\.ts/);
     assert.match(liveStatus, /rust\/ffi\/a\.rs, rust\/ffi\/b\.rs \(\+1 more\)/);
     assert.match(liveStatus, /active 2m14s: bash: cargo build --release/);
-    assert.match(liveStatus, /\/troop status <taskId>/);
-    assert.match(liveStatus, /\/troop status --logs/);
+    assert.doesNotMatch(liveStatus, /\/troop status/);
 
     const longSetupDiag =
       'Dependency isolation trap: task "t1" owns manifest "sync-server/package-lock.json" while existing repo node_modules requires isolated setup; configure worktreeSetupCommand via /troop configure set worktreeSetupCommand "npm --prefix sync-server ci" --project.';
@@ -1389,7 +1189,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     assert.ok(fakeCtx.widgets.length >= 1);
 
     const cmd = fakePi.commands.get("troop")!;
-    // Bare /troop shows status when active (no modal select!)
+    // Bare /troop shows concise active wave status when active (no modal select!)
     await cmd.handler("", fakeCtx.ctx);
     assert.equal(fakeCtx.selectCalls.length, 0);
     assert.ok(
@@ -1398,30 +1198,31 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       ),
     );
 
-    // /troop status <taskId> and --logs
-    await cmd.handler("status t1", fakeCtx.ctx);
-    assert.ok(fakeCtrl.calls.some((c) => c.method === "inspectTask"));
-    await cmd.handler("status --logs 10", fakeCtx.ctx);
-    assert.ok(fakeCtrl.calls.some((c) => c.method === "getRecentAuditEvents"));
+    // /troop <goal> while a wave is active steers the active wave via troop_update instead of failing!
+    await cmd.handler("also add rate limiting", fakeCtx.ctx);
+    assert.equal(fakePi.sentUserMessages.length, 1);
+    assert.match(fakePi.sentUserMessages[0]!.content, /Update or steer the active pi-troop wave/);
+    assert.match(fakePi.sentUserMessages[0]!.content, /also add rate limiting/);
+    assert.match(fakePi.sentUserMessages[0]!.content, /troop_update/);
+    assert.deepEqual(fakePi.sentUserMessages[0]!.options, {
+      deliverAs: "steer",
+    });
 
-    // /troop diff
-    await cmd.handler("diff t1", fakeCtx.ctx);
-    assert.ok(fakeCtrl.calls.some((c) => c.method === "diff"));
-
-    // /troop undo
-    await cmd.handler("undo", fakeCtx.ctx);
-    assert.ok(fakeCtrl.calls.some((c) => c.method === "undo"));
-
-    // /troop stop --force
-    await cmd.handler("stop --force", fakeCtx.ctx);
+    // /troop stop aborts AND always cleans temporary worktrees (no --force needed)
+    await cmd.handler("stop", fakeCtx.ctx);
     assert.ok(fakeCtrl.calls.some((c) => c.method === "abort"));
     assert.ok(fakeCtrl.calls.some((c) => c.method === "clean"));
 
-    // Bare /troop when idle shows help
+    // Bare /troop when idle shows crisp 3-command usage hint
     const idleCtx = makeFakeCtx();
     await cmd.handler("", idleCtx.ctx);
     assert.ok(
-      idleCtx.notifications.some((n) => /troop_dispatch/.test(n.message)),
+      idleCtx.notifications.some(
+        (n) =>
+          /\/troop <goal>/.test(n.message) &&
+          /\/troop models/.test(n.message) &&
+          /\/troop stop/.test(n.message),
+      ),
     );
 
     // session_shutdown tears down services cleanly
@@ -1430,32 +1231,35 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     assert.equal(disposedRunner, true);
   });
 
-  it("handles /troop [--plan] '<goal>' via pi.sendUserMessage in UI and fails cleanly in headless", async () => {
+  it("handles /troop <goal> via pi.sendUserMessage in UI (idle start vs active steer) and fails cleanly in headless", async () => {
     const fakePi = makeFakePi();
     const ext = createPiTroopExtension(makeBaseDeps());
     ext(fakePi.pi);
     const cmd = fakePi.commands.get("troop")!;
 
     const uiCtx = makeFakeCtx({ hasUI: true });
-    await cmd.handler('"Build auth service"', uiCtx.ctx);
+    await cmd.handler("Build auth service", uiCtx.ctx);
     assert.equal(fakePi.sentUserMessages.length, 1);
     assert.match(fakePi.sentUserMessages[0]!.content, /Build auth service/);
     assert.match(fakePi.sentUserMessages[0]!.content, /troop_scout/);
     assert.match(fakePi.sentUserMessages[0]!.content, /troop_dispatch/);
+    assert.match(fakePi.sentUserMessages[0]!.content, /Fast path:/);
+    assert.match(fakePi.sentUserMessages[0]!.content, /Plan approval:/);
     assert.deepEqual(fakePi.sentUserMessages[0]!.options, {
       deliverAs: "followUp",
     });
 
-    await cmd.handler('--plan "Build billing module"', uiCtx.ctx);
+    // Leading-verb plain English goals pass through untouched
+    await cmd.handler("clean up auth tests and support --json output", uiCtx.ctx);
     assert.equal(fakePi.sentUserMessages.length, 2);
     assert.match(
       fakePi.sentUserMessages[1]!.content,
-      /wait for my confirmation before calling `troop_dispatch`/,
+      /clean up auth tests and support --json output/,
     );
 
     // Headless refusal
     const headlessCtx = makeFakeCtx({ hasUI: false });
-    await cmd.handler('"Build auth service"', headlessCtx.ctx);
+    await cmd.handler("Build auth service", headlessCtx.ctx);
     assert.equal(fakePi.sentUserMessages.length, 2);
     assert.ok(
       headlessCtx.notifications.some(
@@ -1464,12 +1268,12 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     );
   });
 
-  it("handles /troop status cleanly when no active run exists", async () => {
+  it("handles /troop stop cleanly when no active run exists", async () => {
     const fakePi = makeFakePi();
     const ext = createPiTroopExtension(makeBaseDeps());
     ext(fakePi.pi);
     const fakeCtx = makeFakeCtx();
-    await fakePi.commands.get("troop")!.handler("status", fakeCtx.ctx);
+    await fakePi.commands.get("troop")!.handler("stop", fakeCtx.ctx);
     assert.ok(
       fakeCtx.notifications.some(
         (n) =>
@@ -1545,12 +1349,14 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     assert.ok(fakeCtx.widgets.length >= 1);
   });
 
-  it("supports direct /troop configure commands and interactive global-only model picker wizard", async () => {
+  it("supports /troop models interactive model picker and headless fallback", async () => {
     const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-troop-cfg-repo-"));
     try {
       const userConfigOpts = {
         env: { PI_TROOP_GLOBAL_CONFIG: process.env.PI_TROOP_GLOBAL_CONFIG },
       };
+      saveGlobalConfig({ models: { default: "openai/gpt-5:medium" } }, userConfigOpts);
+
       const fakePi = makeFakePi();
       const ext = createPiTroopExtension(
         makeBaseDeps({
@@ -1561,58 +1367,16 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       ext(fakePi.pi);
       const cmd = fakePi.commands.get("troop")!;
 
-      const cliCtx = makeFakeCtx({ cwd: repoRoot });
-      await cmd.handler("configure set model openai/gpt-5:medium", cliCtx.ctx);
-      assert.equal(loadGlobalConfig(userConfigOpts).models?.default, "openai/gpt-5:medium");
-
-      await cmd.handler(
-        "configure set verifier.model anthropic/claude-opus-4:high",
-        cliCtx.ctx,
-      );
-      assert.equal(
-        loadGlobalConfig(userConfigOpts).models?.verifier,
-        "anthropic/claude-opus-4:high",
-      );
-
-      // Retired keys fail cleanly
-      await cmd.handler("configure set maxConcurrency 6", cliCtx.ctx);
-      assert.ok(
-        cliCtx.notifications.some(
-          (n) => n.type === "error" && /was retired/.test(n.message),
-        ),
-      );
-
-      await cmd.handler("configure show", cliCtx.ctx);
-      assert.ok(
-        cliCtx.notifications.some((n) => /openai\/gpt-5:medium/.test(n.message)),
-      );
-
-      await cmd.handler("configure unset verifier.model", cliCtx.ctx);
-      assert.equal(loadGlobalConfig(userConfigOpts).models?.verifier, undefined);
-
-      // Mixed-case thinking is normalized and "inherit" reports Cleared
-      await cmd.handler("configure set scout.model openai/gpt-5:HIGH", cliCtx.ctx);
-      assert.ok(
-        cliCtx.notifications.some((n) =>
-          /scout\.model = openai\/gpt-5:high/.test(n.message),
-        ),
-      );
-      await cmd.handler("configure set scout.model inherit", cliCtx.ctx);
-      assert.equal(loadGlobalConfig(userConfigOpts).models?.scout, undefined);
-      assert.ok(
-        cliCtx.notifications.some((n) => /Cleared scout\.model/.test(n.message)),
-      );
-
-      // Non-interactive (!hasUI) /troop configure falls back to show + hint
+      // Non-interactive (!hasUI) /troop models falls back to showing effective config
       const headlessCfgCtx = makeFakeCtx({ hasUI: false, cwd: repoRoot });
-      await cmd.handler("configure", headlessCfgCtx.ctx);
+      await cmd.handler("models", headlessCfgCtx.ctx);
       assert.ok(
         headlessCfgCtx.notifications.some((n) =>
           /requires a TUI session/i.test(n.message),
         ),
       );
 
-      // Interactive wizard: pick model from modelRegistry, test cancel, invalid custom input, inherit clear, show, reset
+      // Interactive /troop models picker: pick model from modelRegistry, test cancel, invalid custom input, inherit clear, show, reset
       const wizardCtx = makeFakeCtx({
         cwd: repoRoot,
         availableModels: [{ provider: "anthropic", id: "claude-sonnet-4" }],
@@ -1632,7 +1396,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
         inputs: ["inherit:high"],
         confirms: [true],
       });
-      await cmd.handler("configure", wizardCtx.ctx);
+      await cmd.handler("models", wizardCtx.ctx);
       assert.deepEqual(loadGlobalConfig(userConfigOpts), {});
       assert.ok(
         wizardCtx.notifications.some((n) =>

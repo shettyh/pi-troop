@@ -99,7 +99,6 @@ const HUMAN_CHECKPOINT_PAUSE_REASONS: ReadonlySet<PauseReason> = new Set([
   "budget_exceeded",
   "spawn_ceiling",
   "setup_required",
-  "proposal_review",
   "integrity_error",
 ]);
 
@@ -983,7 +982,7 @@ export class TroopController {
       }
       if (run.pauseReason === "integrity_error") {
         throw new Error(
-          `Cannot resume run "${this.runId}": integration branch diverged externally (integrity_error). Inspect with /troop diff or /troop status --logs, then stop with /troop stop.`,
+          `Cannot resume run "${this.runId}": integration branch diverged externally (integrity_error). Inspect the integration branch, then run /troop stop.`,
         );
       }
 
@@ -1030,7 +1029,7 @@ export class TroopController {
           opts.maxBudgetUsd <= 0
         ) {
           throw new Error(
-            "--max-budget must be a positive number or none/unlimited",
+            "maxBudgetUsd must be a positive number or null (unlimited)",
           );
         }
         nextConfig.maxBudgetUsd = opts.maxBudgetUsd;
@@ -1044,7 +1043,7 @@ export class TroopController {
           opts.maxTotalSpawns < 1
         ) {
           throw new Error(
-            "--max-spawns must be a positive integer or none/unlimited",
+            "maxTotalSpawns must be a positive integer or null (unlimited)",
           );
         }
         nextConfig.maxTotalSpawns = opts.maxTotalSpawns;
@@ -1052,7 +1051,7 @@ export class TroopController {
       if (opts?.worktreeSetupCommand !== undefined) {
         const trimmedSetup = opts.worktreeSetupCommand.trim();
         if (!trimmedSetup) {
-          throw new Error("--worktree-setup must be a non-empty command");
+          throw new Error("worktreeSetupCommand must be a non-empty command");
         }
         nextConfig.worktreeSetupCommand = trimmedSetup;
       }
@@ -1063,7 +1062,7 @@ export class TroopController {
         run.budget.estimatedCostUsd >= nextConfig.maxBudgetUsd
       ) {
         throw new Error(
-          `Budget ceiling still reached ($${run.budget.estimatedCostUsd.toFixed(4)} >= $${nextConfig.maxBudgetUsd}). Pass --max-budget <usd|none> greater than current spend (or none/unlimited) to resume.`,
+          `Budget ceiling still reached ($${run.budget.estimatedCostUsd.toFixed(4)} >= $${nextConfig.maxBudgetUsd}). Raise or clear maxBudgetUsd above current spend to resume.`,
         );
       }
       if (run.pauseReason === "spawn_ceiling") {
@@ -1073,7 +1072,7 @@ export class TroopController {
           run.budget.spawnsUsed >= effectiveMaxSpawns
         ) {
           throw new Error(
-            `Spawn ceiling still reached (${run.budget.spawnsUsed} >= ${effectiveMaxSpawns}). Pass --max-spawns <n|none> greater than ${run.budget.spawnsUsed} (or none/unlimited) to resume.`,
+            `Spawn ceiling still reached (${run.budget.spawnsUsed} >= ${effectiveMaxSpawns}). Raise or clear maxTotalSpawns above ${run.budget.spawnsUsed} to resume.`,
           );
         }
       }
@@ -1374,6 +1373,69 @@ export class TroopController {
         task.status === "ready" ||
         task.status === "blocked"
       ) {
+        this.store.appendTaskSteeringNote(task.id, trimmed);
+        this.appendAudit({
+          type: "worker_steered",
+          taskId,
+          message: trimmed,
+          mode: "queued_note",
+        });
+        this.emitStateChange();
+        return {
+          kind: "done",
+          result: { mode: "queued_note", taskId, message: trimmed },
+        };
+      }
+
+      if (task.status === "queued_for_merge") {
+        const integrationSha =
+          this.pinned?.expectedIntegrationSha ?? run.expectedIntegrationSha;
+        const targetSha = task.attemptBaseSha ?? integrationSha;
+        const nextAttemptNum = nextAttemptNumber(task);
+        await this.worktree.rollbackWorkerWorktree(this.runId, task.id, targetSha);
+        this.store.transaction(() => {
+          this.store.appendTaskSteeringNote(task.id, trimmed);
+          this.store.discardAttemptBlackboard(task.id, nextAttemptNum, false);
+          this.store.discardAttemptProposals(
+            task.id,
+            nextAttemptNum,
+            "Steered while queued_for_merge",
+          );
+          this.store.updateTask(task.id, {
+            status: "ready",
+            attemptBaseSha: targetSha,
+            activeRunId: null,
+            pendingSpawnRequestId: null,
+            candidateCommitSha: null,
+            leaseHeld: false,
+          });
+          this.applyRecomputedStates();
+        });
+        this.appendAudit({
+          type: "worker_steered",
+          taskId,
+          message: trimmed,
+          mode: "retry_with_note",
+        });
+        this.appendAudit({
+          type: "task_status_changed",
+          taskId,
+          from: "queued_for_merge",
+          to: "ready",
+          reason: "Steered while queued for merge; re-queued with steering note",
+        });
+        this.emitStateChange();
+        shouldKickLoop = run.status === "running";
+        return {
+          kind: "done",
+          result: { mode: "retry_with_note", taskId, message: trimmed },
+        };
+      }
+
+      if (task.status === "verifying") {
+        // Queue the steering note while the merge lane finishes its active step;
+        // Step 5 checks steeringNotes length and re-queues cleanly without
+        // merging stale code or racing on the active worktree.
         this.store.appendTaskSteeringNote(task.id, trimmed);
         this.appendAudit({
           type: "worker_steered",
@@ -2005,13 +2067,13 @@ export class TroopController {
   ): TroopTriageContext {
     const pauseReason: PauseReason = run.pauseReason ?? "user";
     const remediationsUsed = run.autoRemediationsUsed ?? 0;
-    const maxAutoRemediations = run.config.maxAutoRemediations ?? 2;
+    const maxAutoRemediations = run.config.maxAutoRemediations ?? 5;
     const remediationsRemaining = Math.max(
       0,
       maxAutoRemediations - remediationsUsed,
     );
     const amendmentsUsed = run.autoAmendmentsUsed ?? 0;
-    const maxAutoAmendments = run.config.maxAutoAmendments ?? 1;
+    const maxAutoAmendments = run.config.maxAutoAmendments ?? 3;
     const amendmentsRemaining = Math.max(
       0,
       maxAutoAmendments - amendmentsUsed,
@@ -2092,6 +2154,27 @@ export class TroopController {
           diagnostic,
         );
       }
+    } else if (pauseReason === "proposal_review") {
+      const pendingProps = this.store.listProposals({ status: "pending" });
+      if (pendingProps.length > 0) {
+        const target = pendingProps.map((p) => p.id).sort().join(",");
+        const errText = pendingProps
+          .map((p) => `${p.id}:${p.title}`)
+          .sort()
+          .join("\n");
+        failureSignature = computeFailureSignature(
+          "proposal_review",
+          target,
+          errText,
+        );
+      }
+    } else if (pauseReason === "verifier_error") {
+      const errText = diagnostic ?? "verifier_error";
+      failureSignature = computeFailureSignature(
+        "verifier_error",
+        "verifier",
+        errText,
+      );
     }
 
     const stagnated = Boolean(

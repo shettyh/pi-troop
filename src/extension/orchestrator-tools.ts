@@ -24,7 +24,11 @@ import type {
   MutateDagInput,
   MutateDagResult,
 } from "../controller.ts";
-import { findConcurrentOwnedPathConflicts, validateDag } from "../dag.ts";
+import {
+  evaluateSwarmWorthiness,
+  findConcurrentOwnedPathConflicts,
+  validateDag,
+} from "../dag.ts";
 import { formatUsd, shortSha } from "../format-utils.ts";
 import { writeFileAtomic } from "../io.ts";
 import { resolveTaskByRef } from "../task-lookup.ts";
@@ -98,7 +102,9 @@ export interface TroopOrchestratorHost {
     messageType: string | undefined,
     ctx: ExtensionContext,
   ): void;
+  resetTurnOrigin?(): void;
   isAutonomousTurn(ctx: ExtensionContext): boolean;
+  clearWarmState?(ctx: ExtensionContext): void;
   refreshWidget(
     ctx: ExtensionContext,
     snapshot: TroopStatusSnapshotLike | null,
@@ -123,9 +129,47 @@ const HUMAN_CHECKPOINT_PAUSE_REASONS: ReadonlySet<string> = new Set([
   "budget_exceeded",
   "spawn_ceiling",
   "setup_required",
-  "proposal_review",
   "integrity_error",
 ]);
+
+const RECENT_WAVE_FOLLOWUP_REGEX =
+  /\b(troop|wave|swarm|undo|revert|rollback|apply|land|merge|diff|review\s+branch|follow[- ]?up|stack|next\s+phase|wave\s*2)\b/i;
+
+/**
+ * Determines whether a new user prompt is plausibly following up on a recently
+ * completed/failed warm wave (e.g. "undo that", "apply the branch", "show diff",
+ * referencing the run ID or branch name). Unrelated prompts return `false` so
+ * sticky warm wave state clears immediately instead of lingering forever.
+ */
+export function isPromptRelatedToRecentWave(
+  prompt: string | undefined,
+  snapshot: TroopStatusSnapshotLike,
+  landing: TroopLandingState | null,
+): boolean {
+  if (typeof prompt !== "string" || prompt.trim().length === 0) {
+    return true;
+  }
+  if (RECENT_WAVE_FOLLOWUP_REGEX.test(prompt)) {
+    return true;
+  }
+  const lower = prompt.toLowerCase();
+  if (snapshot.run.id && lower.includes(snapshot.run.id.toLowerCase())) {
+    return true;
+  }
+  if (
+    snapshot.run.integrationBranch &&
+    lower.includes(snapshot.run.integrationBranch.toLowerCase())
+  ) {
+    return true;
+  }
+  if (
+    landing?.branchName &&
+    lower.includes(landing.branchName.toLowerCase())
+  ) {
+    return true;
+  }
+  return false;
+}
 
 export function resolveEffectiveLandingState(
   snapshot: TroopStatusSnapshotLike | null,
@@ -222,7 +266,7 @@ export function buildTroopOrchestratorContext(
     if (run.status === "completed") {
       if (effectiveLanding?.status === "applied") {
         lines.push(
-          `Landed on ${effectiveLanding.targetBranch ?? "current branch"} via ${effectiveLanding.strategyUsed ?? "ff"} (${shortSha(effectiveLanding.preApplyHeadSha ?? run.baseCommit)}..${shortSha(effectiveLanding.appliedHeadSha)}). Undo with troop_control(action="undo") or /troop undo.`,
+          `Landed on ${effectiveLanding.targetBranch ?? "current branch"} via ${effectiveLanding.strategyUsed ?? "ff"} (${shortSha(effectiveLanding.preApplyHeadSha ?? run.baseCommit)}..${shortSha(effectiveLanding.appliedHeadSha)}). Undo via troop_control(action="undo") if asked.`,
         );
       } else if (effectiveLanding?.status === "undone") {
         lines.push(
@@ -501,7 +545,7 @@ async function awaitSettledAndFormat(
     if (landing) {
       if (landing.status === "applied") {
         lines.push(
-          `Landed on ${landing.targetBranch ?? "current branch"} via ${landing.strategyUsed ?? "ff"} (${shortSha(landing.preApplyHeadSha ?? finalSnap.run.baseCommit)}..${shortSha(landing.appliedHeadSha)}). Use /troop undo to revert.`,
+          `Landed on ${landing.targetBranch ?? "current branch"} via ${landing.strategyUsed ?? "ff"} (${shortSha(landing.preApplyHeadSha ?? finalSnap.run.baseCommit)}..${shortSha(landing.appliedHeadSha)}). Ask Pi to undo to revert.`,
         );
       } else if (landing.status === "fallback_branch") {
         lines.push(
@@ -692,6 +736,7 @@ export function registerTroopOrchestratorHooksAndTools(
     pi.on("before_agent_start", (event, ctx) => {
       const rawEv = event as {
         messageType?: string;
+        prompt?: string;
         message?: { customType?: string };
       };
       if (rawEv.messageType === "user") {
@@ -702,12 +747,28 @@ export function registerTroopOrchestratorHooksAndTools(
           rawEv.message.customType === TROOP_WAKEUP_MESSAGE_TYPE)
       ) {
         host.recordTurnOrigin("custom", ctx);
+      } else if (rawEv.messageType === "custom") {
+        host.recordTurnOrigin("user", ctx);
       }
 
-      const block = buildTroopOrchestratorContext(
-        host.getActiveOrWarmSnapshot(),
-        host.getLandingState(),
-      );
+      const snap = host.getActiveOrWarmSnapshot();
+      const landing = host.getLandingState();
+
+      // Clear sticky warm wave state once the user starts unrelated chat so
+      // the completed widget and recent-wave context never linger forever.
+      if (
+        snap &&
+        !isTroopActiveStatus(snap.run.status) &&
+        rawEv.messageType === "user" &&
+        typeof rawEv.prompt === "string" &&
+        rawEv.prompt.trim().length > 0 &&
+        !isPromptRelatedToRecentWave(rawEv.prompt, snap, landing)
+      ) {
+        host.clearWarmState?.(ctx);
+        return undefined;
+      }
+
+      const block = buildTroopOrchestratorContext(snap, landing);
       if (!block) return undefined;
       return {
         systemPrompt: `${event.systemPrompt}\n\n${block}`,
@@ -729,6 +790,12 @@ export function registerTroopOrchestratorHooksAndTools(
       ) {
         host.recordTurnOrigin("custom", ctx);
       }
+    });
+
+    // Clear per-turn origin when an agent loop ends so a finished autonomous
+    // wakeup turn can never bleed into a subsequent user interaction.
+    pi.on("agent_end", () => {
+      host.resetTurnOrigin?.();
     });
   }
 
@@ -860,9 +927,9 @@ export function registerTroopOrchestratorHooksAndTools(
     name: "troop_dispatch",
     label: "Troop Dispatch",
     description:
-      "Validate a main-window-authored wave plan (frozen contracts.md + acyclic task DAG with disjoint ownedPaths), initialize isolated Git worktrees + SQLite state, and launch parallel troop-worker execution with deterministic merge verification and fresh-context adversarial review. Edit directly for small/coupled 1–2 file changes; use troop_dispatch for multi-file parallelizable work.",
+      "Validate a main-window-authored wave plan (frozen contracts.md + acyclic task DAG with disjoint ownedPaths), initialize isolated Git worktrees + SQLite state, and launch parallel troop-worker execution with deterministic merge verification and fresh-context adversarial review. Anti-swarm fast path: edit directly with normal Pi tools for single-task or strictly sequential tiny changes (<= 3 files). Plan approval: dispatch clear, well-scoped goals directly; pause conversationally for plan approval ONLY when a goal is large/multi-phase, high-risk, or architecturally ambiguous.",
     promptSnippet:
-      "Validate and launch a parallel pi-troop wave with frozen contracts and disjoint ownedPaths (async in UI; auto-waits in headless).",
+      "Validate and launch a parallel pi-troop wave (edit directly for single-task/tiny sequential work; pause for plan approval only on large, risky, or ambiguous goals).",
     parameters: Type.Object({
       goal: Type.String({
         minLength: 1,
@@ -996,6 +1063,28 @@ export function registerTroopOrchestratorHooksAndTools(
             taskCount: normalizedTasks.length,
           },
         );
+      }
+
+      // Anti-swarm fast path: avoid spawning worktrees for single-task or
+      // strictly sequential tiny plans (unless explicitly stacking onto baseRef).
+      if (!params.baseRef?.trim()) {
+        const worthiness = evaluateSwarmWorthiness(
+          params.tasks.map((t) => ({
+            id: t.id,
+            dependsOn: t.dependsOn ?? [],
+            ownedPaths: t.ownedPaths,
+          })),
+        );
+        if (!worthiness.worthy) {
+          return textResult(
+            `Fast path recommended (skipped swarm dispatch): ${worthiness.reason}`,
+            {
+              ok: false,
+              fastPathRecommended: true,
+              swarmWorthiness: worthiness,
+            },
+          );
+        }
       }
 
       const effective = loadEffectiveConfigWithWarnings(ctx, userConfigOpts);
@@ -1229,6 +1318,9 @@ export function registerTroopOrchestratorHooksAndTools(
       ),
     }),
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      // Capture turn origin synchronously before any await so an async wakeup
+      // arriving mid-call cannot misclassify an operator-directed mutation.
+      const isAutonomous = host.isAutonomousTurn(ctx);
       const ctrl = await host.getController(ctx, { allowTerminal: false });
       if (!ctrl) {
         return textResult("No active or paused pi-troop wave to update.", {
@@ -1304,7 +1396,7 @@ export function registerTroopOrchestratorHooksAndTools(
           ? { rejectProposals: params.rejectProposals }
           : {}),
         resume: effectiveResume,
-        isAutonomousTurn: host.isAutonomousTurn(ctx),
+        isAutonomousTurn: isAutonomous,
       };
 
       const preSuppressWait = params.wait ?? (!ctx.hasUI && effectiveResume);
@@ -1326,7 +1418,7 @@ export function registerTroopOrchestratorHooksAndTools(
               ? `\n\nContracts diff:\n\`\`\`diff\n${res.contractsUnifiedDiff.slice(0, 4000)}\n\`\`\``
               : "";
             return textResult(
-              `Breaking contract amendment requires user confirmation (already-integrated tasks: ${affected}). Confirm with the user, then re-call troop_update with allowBreaking: true and any reconciliation addTasks.${diffBlock}`,
+              `Breaking contract amendment affects already-integrated tasks (${affected}). Re-call troop_update with allowBreaking: true and any reconciliation addTasks (confirm with the user first if user-facing requirements changed).${diffBlock}`,
               {
                 ...res,
               },
@@ -1583,6 +1675,8 @@ export function registerTroopOrchestratorHooksAndTools(
       ),
     }),
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      // Capture turn origin synchronously before any await to prevent races.
+      const isAutonomous = host.isAutonomousTurn(ctx);
       const allowTerminal =
         params.action === "apply" ||
         params.action === "undo" ||
@@ -1618,7 +1712,6 @@ export function registerTroopOrchestratorHooksAndTools(
 
         case "resume": {
           const beforeSnap = ctrl.getSnapshot();
-          const isAutonomous = host.isAutonomousTurn(ctx);
           const pauseReason = beforeSnap.run.pauseReason;
 
           if (isAutonomous) {
@@ -1804,7 +1897,7 @@ export function registerTroopOrchestratorHooksAndTools(
             });
             host.refreshWidget(ctx, postSnap);
             return textResult(
-              `Applied wave changes via ${strategy} (${shortSha(preSha)}..${shortSha(headSha)}). Use /troop undo to revert.`,
+              `Applied wave changes via ${strategy} (${shortSha(preSha)}..${shortSha(headSha)}). Ask Pi to undo to revert.`,
               { ok: true, action: "apply", strategy, result: res },
             );
           }

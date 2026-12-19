@@ -6,11 +6,9 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import {
   TROOP_SUBCOMMAND_SPECS,
-  formatAuditLogs,
   formatHelpText,
   formatPauseReasonMessage,
   formatStatusReport,
-  formatTaskInspection,
   parseTroopCommand,
   type TroopStatusSnapshotLike,
 } from "../src/cli-format.ts";
@@ -27,7 +25,10 @@ import { TroopLifecycleCoordinator } from "../src/extension/completion.ts";
 import { handleConfigureCommand } from "../src/extension/configure-ui.ts";
 import { registerTroopOrchestratorHooksAndTools } from "../src/extension/orchestrator-tools.ts";
 import { mergeBudgetState } from "../src/extension/scout-tool.ts";
-import { registerTroopScrollbackRenderers } from "../src/extension/scrollback.ts";
+import {
+  registerTroopScrollbackRenderers,
+  TROOP_WAKEUP_MESSAGE_TYPE,
+} from "../src/extension/scrollback.ts";
 import {
   formatError,
   type PiTroopExtensionDeps,
@@ -44,9 +45,7 @@ import {
   type RuntimeRolesRegistrationResult,
 } from "../src/runner/pi-subagents.ts";
 import { listRuns } from "../src/store.ts";
-import { resolveTaskByRef } from "../src/task-lookup.ts";
 import type { BudgetState, RunConfig, RunnerAdapter } from "../src/types.ts";
-import type { DiffStatAndPatchResult } from "../src/worktree.ts";
 
 export type { PiTroopExtensionDeps, TroopControllerLike };
 
@@ -110,14 +109,6 @@ function createDefaultDeps(): PiTroopExtensionDeps {
   };
 }
 
-function formatDiffResult(res: DiffStatAndPatchResult): string {
-  const parts: string[] = [];
-  if (res.stat.trim()) parts.push(res.stat.trim());
-  if (res.patch.trim()) parts.push(res.patch.trim());
-  if (res.truncated) parts.push("... [diff truncated]");
-  return parts.join("\n\n") || "(no diff)";
-}
-
 /**
  * Auto-selects the worker execution mode from runner capability:
  * `rpc_detached` when pi-subagents advertises `suppressNotify`, otherwise the
@@ -143,19 +134,64 @@ function withAutoWorkerExecutionMode(
     : config;
 }
 
-function buildGoalShortcutPrompt(goal: string, plan: boolean): string {
-  if (plan) {
-    return [
-      `Use pi-troop to plan and orchestrate the following goal: ${goal}`,
-      "",
-      "Use `troop_scout` as needed for parallel read-only codebase research, then present the proposed contracts summary, phases, task DAG, and disjoint `ownedPaths` in chat and wait for my confirmation before calling `troop_dispatch`.",
-    ].join("\n");
-  }
+function buildGoalShortcutPrompt(goal: string): string {
   return [
-    `Use pi-troop to orchestrate the following goal: ${goal}`,
+    `Use pi-troop to handle the following goal: ${goal}`,
     "",
-    "Use `troop_scout` as needed for parallel read-only codebase research, then design the contracts and disjoint-ownership task DAG and call `troop_dispatch` (or edit directly if the change is small/coupled).",
+    "- Fast path: if this is a small, single-task, or strictly sequential change (<= 3 files), edit directly with normal Pi tools without spawning scouts or worktrees.",
+    "- Swarm path: use `troop_scout` as needed for parallel read-only codebase research, then design frozen contracts and a disjoint-ownership parallel task DAG.",
+    "- Plan approval: dispatch directly via `troop_dispatch` for clear, well-scoped goals; pause to present a brief plan in chat and wait for confirmation ONLY if the goal is large/multi-phase, high-risk, or architecturally ambiguous (unless the user asked to proceed directly).",
   ].join("\n");
+}
+
+function buildActiveWaveSteerPrompt(
+  goal: string,
+  snapshot: TroopStatusSnapshotLike,
+): string {
+  const statusLabel =
+    snapshot.run.status === "paused" && snapshot.run.pauseReason
+      ? `paused (${snapshot.run.pauseReason})`
+      : snapshot.run.status;
+  return [
+    `Update or steer the active pi-troop wave (${snapshot.run.id}, status: ${statusLabel}, goal: "${snapshot.run.goal}") with this new request:`,
+    "",
+    goal,
+    "",
+    "Apply this directly to the active wave using `troop_update` (add/update/steer/retry/skip tasks or amend contracts) or `troop_control` rather than calling `troop_dispatch`.",
+  ].join("\n");
+}
+
+function inferTurnOriginFromSessionBranch(
+  ctx: ExtensionContext,
+): "user" | "autonomous" | undefined {
+  try {
+    const branch = (
+      ctx.sessionManager as unknown as {
+        getBranch?: () => ReadonlyArray<{
+          type?: string;
+          customType?: string;
+          message?: { role?: string };
+        }>;
+      }
+    )?.getBranch?.();
+    if (!Array.isArray(branch)) return undefined;
+    for (let i = branch.length - 1; i >= 0; i--) {
+      const entry = branch[i];
+      if (!entry) continue;
+      if (
+        entry.type === "custom_message" &&
+        entry.customType === TROOP_WAKEUP_MESSAGE_TYPE
+      ) {
+        return "autonomous";
+      }
+      if (entry.type === "message" && entry.message?.role === "user") {
+        return "user";
+      }
+    }
+  } catch {
+    // Ignore sessionManager inspection errors in lightweight test mocks.
+  }
+  return undefined;
 }
 
 export function createPiTroopExtension(
@@ -191,7 +227,7 @@ export function createPiTroopExtension(
     } | null = null;
     const runAutoApplyOverrides = new Map<string, boolean>();
     let preDispatchScoutBudget: BudgetState | null = null;
-    let lastAgentTurnMessageType: string | undefined;
+    let activeTurnOrigin: "user" | "autonomous" | undefined;
 
     function getRunIdSafe(
       ctrl: TroopControllerLike | null,
@@ -377,7 +413,7 @@ export function createPiTroopExtension(
       }
       runAutoApplyOverrides.clear();
       preDispatchScoutBudget = null;
-      lastAgentTurnMessageType = undefined;
+      activeTurnOrigin = undefined;
       lifecycle.reset();
       activeCtx = null;
     }
@@ -420,8 +456,8 @@ export function createPiTroopExtension(
         if (!opts?.silent) {
           ctx.ui.notify(
             opts?.allowTerminal
-              ? 'No pi-troop waves found in this repository. Ask Pi to dispatch a wave or run /troop "<goal>".'
-              : 'No active pi-troop wave. Ask Pi to dispatch a wave or run /troop "<goal>".',
+              ? "No pi-troop waves found in this repository. Start one with /troop <goal>."
+              : "No active pi-troop wave. Start one with /troop <goal>.",
             "warning",
           );
         }
@@ -506,7 +542,7 @@ export function createPiTroopExtension(
             snap.run.pauseReason === "recovered"
           ) {
             ctx.ui.notify(
-              `Recovered pi-troop wave ${snap.run.id} (paused). Run /troop status or ask Pi to resume.`,
+              `Recovered pi-troop wave ${snap.run.id} (paused). Ask Pi to resume or run /troop stop.`,
               "info",
             );
           } else if (
@@ -650,44 +686,9 @@ export function createPiTroopExtension(
       return startedCtrl;
     }
 
-    async function executeUndo(
-      ctx: ExtensionContext,
-      ctrl: TroopControllerLike,
-    ): Promise<void> {
-      const snap = ctrl.getSnapshot();
-      if (typeof ctrl.undo !== "function") {
-        ctx.ui.notify(
-          "Undo is not supported by this controller instance.",
-          "error",
-        );
-        return;
-      }
-      const res = await ctrl.undo();
-      if (!res.ok) {
-        const manual = res.manualCommand
-          ? `\nManual command: ${res.manualCommand}`
-          : "";
-        ctx.ui.notify(
-          `Could not undo wave ${snap.run.id}: ${res.error ?? "preconditions not met"}.${manual}`,
-          "warning",
-        );
-        return;
-      }
-      const freshSnap = ctrl.getSnapshot();
-      lifecycle.emitUndoMilestone(freshSnap.run.id, res);
-      refreshWidget(ctx, freshSnap);
-      const fromShort = res.revertedFromSha?.slice(0, 8) ?? "unknown";
-      const toShort = res.restoredHeadSha?.slice(0, 8) ?? "unknown";
-      ctx.ui.notify(
-        `Reverted swarm wave ${freshSnap.run.id}${res.branchName ? ` on ${res.branchName}` : ""} (${fromShort} -> ${toShort}).`,
-        "info",
-      );
-    }
-
     async function executeStop(
       ctx: ExtensionContext,
       ctrl: TroopControllerLike,
-      force: boolean,
     ): Promise<void> {
       const snap = ctrl.getSnapshot();
       const isTerminal =
@@ -697,16 +698,14 @@ export function createPiTroopExtension(
       if (!isTerminal) {
         await ctrl.abort();
       }
-      if (force) {
-        try {
-          await ctrl.clean({ deleteBranches: true });
-        } catch {
-          // Best-effort forced cleanup.
-        }
+      try {
+        await ctrl.clean({ deleteBranches: true });
+      } catch {
+        // Best-effort worktree & branch cleanup on stop.
       }
       await shutdownAndClearController(ctx, ctrl);
       ctx.ui.notify(
-        `Stopped pi-troop wave ${snap.run.id}${force ? " (cleaned worktrees & branches)" : ""}.`,
+        `Stopped pi-troop wave ${snap.run.id} and cleaned up temporary worktrees.`,
         "warning",
       );
     }
@@ -770,11 +769,32 @@ export function createPiTroopExtension(
       emitPlanUpdatedMilestone: (runId, title, detail, counts) =>
         lifecycle.emitPlanUpdatedMilestone(runId, title, detail, counts),
       recordTurnOrigin: (messageType) => {
-        lastAgentTurnMessageType = messageType;
+        if (messageType === "user") {
+          activeTurnOrigin = "user";
+        } else if (messageType === "custom") {
+          activeTurnOrigin = "autonomous";
+        }
+      },
+      resetTurnOrigin: () => {
+        activeTurnOrigin = undefined;
       },
       isAutonomousTurn: (ctx) => {
         if (!ctx.hasUI) return true;
-        return lastAgentTurnMessageType === "custom";
+        if (activeTurnOrigin !== undefined) {
+          return activeTurnOrigin === "autonomous";
+        }
+        return inferTurnOriginFromSessionBranch(ctx) === "autonomous";
+      },
+      clearWarmState: (ctx) => {
+        if (controller) {
+          const st = controller.getSnapshot().run.status;
+          if (st === "completed" || st === "failed" || st === "aborted") {
+            clearControllerRef(ctx);
+            return;
+          }
+        }
+        lifecycle.clearWarmState();
+        refreshWidget(ctx, null);
       },
       refreshWidget: (ctx, snapshot) => refreshWidget(ctx, snapshot),
       syncAndRefresh: (ctx, snapshot) => {
@@ -820,7 +840,7 @@ export function createPiTroopExtension(
     });
 
     pi.registerCommand("troop", {
-      description: "Inspect or control pi-troop waves (or prompt Pi to orchestrate a goal)",
+      description: "Start or steer a pi-troop swarm wave (/troop <goal>, /troop models, /troop stop)",
       getArgumentCompletions(argumentPrefix: string) {
         if (/\s/.test(argumentPrefix.trimStart())) {
           return null;
@@ -836,10 +856,10 @@ export function createPiTroopExtension(
       },
       async handler(args: string, ctx: ExtensionCommandContext) {
         activeCtx = ctx;
-        const trimmedArgs = args.trim();
+        const cmd = parseTroopCommand(args);
 
-        // Bare /troop: show active wave status when active, or help when idle (no modal hub).
-        if (trimmedArgs.length === 0) {
+        // Bare /troop: concise active wave summary if running, or crisp usage hint when idle.
+        if (cmd.kind === "empty") {
           try {
             const ctrl = await ensureController(ctx, {
               allowTerminal: false,
@@ -858,24 +878,16 @@ export function createPiTroopExtension(
           return;
         }
 
-        const cmd = parseTroopCommand(trimmedArgs);
-
-        if (cmd.kind === "error") {
-          ctx.ui.notify(cmd.message, "error");
-          return;
-        }
-
-        if (cmd.kind === "help") {
-          ctx.ui.notify(formatHelpText(), "info");
-          return;
-        }
-
-        if (cmd.kind === "configure") {
+        if (cmd.kind === "models") {
           try {
-            await handleConfigureCommand(ctx, cmd, deps.userConfigOpts);
+            await handleConfigureCommand(
+              ctx,
+              { kind: "configure", action: "wizard" },
+              deps.userConfigOpts,
+            );
           } catch (err) {
             ctx.ui.notify(
-              `pi-troop configure error: ${formatError(err)}`,
+              `pi-troop models error: ${formatError(err)}`,
               "error",
             );
           }
@@ -885,14 +897,31 @@ export function createPiTroopExtension(
         if (cmd.kind === "goal") {
           if (!ctx.hasUI) {
             ctx.ui.notify(
-              'In headless mode, pass your goal directly as the `pi -p` prompt instead of `/troop "<goal>"`. Pi will invoke `troop_scout` and `troop_dispatch` directly.',
+              "In headless mode, pass your goal directly as the `pi -p` prompt instead of `/troop <goal>`.",
               "error",
             );
             return;
           }
-          const prompt = buildGoalShortcutPrompt(cmd.goal, cmd.plan);
+          let activeSnap: TroopStatusSnapshotLike | null = null;
+          try {
+            const activeCtrl = await ensureController(ctx, {
+              allowTerminal: false,
+              silent: true,
+            });
+            if (activeCtrl) {
+              activeSnap = activeCtrl.getSnapshot();
+            }
+          } catch {
+            // Fall through to normal goal prompt if repo check fails.
+          }
+
+          const prompt = activeSnap
+            ? buildActiveWaveSteerPrompt(cmd.goal, activeSnap)
+            : buildGoalShortcutPrompt(cmd.goal);
           if (typeof pi.sendUserMessage === "function") {
-            pi.sendUserMessage(prompt, { deliverAs: "followUp" });
+            pi.sendUserMessage(prompt, {
+              deliverAs: activeSnap ? "steer" : "followUp",
+            });
           } else {
             ctx.ui.notify(
               "pi.sendUserMessage is unavailable in this Pi runtime; send your goal directly in chat.",
@@ -902,83 +931,21 @@ export function createPiTroopExtension(
           return;
         }
 
+        // cmd.kind === "stop"
         ensureSessionServices(ctx);
-
         try {
-          const allowTerminal =
-            cmd.kind === "status" ||
-            cmd.kind === "diff" ||
-            cmd.kind === "undo" ||
-            cmd.kind === "stop";
           const ctrl = await ensureController(ctx, {
-            allowTerminal,
-            ...(cmd.kind === "stop" && lifecycle.getWarmSnapshot()
-              ? { silent: true }
-              : {}),
+            allowTerminal: true,
+            ...(lifecycle.getWarmSnapshot() ? { silent: true } : {}),
           });
           if (!ctrl) {
-            if (cmd.kind === "stop" && lifecycle.getWarmSnapshot()) {
+            if (lifecycle.getWarmSnapshot()) {
               clearControllerRef(ctx);
-              ctx.ui.notify("Cleared warm pi-troop wave state.", "info");
+              ctx.ui.notify("Cleared recent pi-troop wave state.", "info");
             }
             return;
           }
-
-          switch (cmd.kind) {
-            case "status": {
-              const snap = ctrl.getSnapshot();
-              if (snap.run.status !== "aborted" && snap.run.status !== "failed") {
-                refreshWidget(ctx, snap);
-              }
-              if (cmd.logs) {
-                const limit = cmd.limit ?? 20;
-                const events = ctrl.getRecentAuditEvents(limit);
-                ctx.ui.notify(
-                  formatAuditLogs(events, { runId: snap.run.id, limit }),
-                  "info",
-                );
-                break;
-              }
-              if (cmd.taskId) {
-                const lookup = resolveTaskByRef(snap.tasks, cmd.taskId);
-                if (!lookup.ok) {
-                  ctx.ui.notify(lookup.error, "error");
-                  break;
-                }
-                const inspection = ctrl.inspectTask(lookup.task.id);
-                ctx.ui.notify(formatTaskInspection(inspection), "info");
-                break;
-              }
-              ctx.ui.notify(formatStatusReport(snap), "info");
-              break;
-            }
-
-            case "diff": {
-              const snap = ctrl.getSnapshot();
-              let taskId: string | undefined;
-              if (cmd.taskId) {
-                const lookup = resolveTaskByRef(snap.tasks, cmd.taskId);
-                if (!lookup.ok) {
-                  ctx.ui.notify(lookup.error, "error");
-                  break;
-                }
-                taskId = lookup.task.id;
-              }
-              const diffOut = await ctrl.diff(taskId);
-              ctx.ui.notify(formatDiffResult(diffOut), "info");
-              break;
-            }
-
-            case "undo": {
-              await executeUndo(ctx, ctrl);
-              break;
-            }
-
-            case "stop": {
-              await executeStop(ctx, ctrl, cmd.force);
-              break;
-            }
-          }
+          await executeStop(ctx, ctrl);
         } catch (err) {
           ctx.ui.notify(`pi-troop error: ${formatError(err)}`, "error");
         }

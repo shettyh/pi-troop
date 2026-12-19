@@ -544,3 +544,92 @@ export function selectNextMergeTask(
   }
   return undefined;
 }
+
+export interface SwarmWorthinessResult {
+  worthy: boolean;
+  reason?: string;
+  taskCount: number;
+  criticalPathLength: number;
+  parallelismRatio: number;
+  estimatedOwnedFileCount: number;
+}
+
+const GLOB_META_REGEX = /[*?[\]{}]/;
+
+/**
+ * Anti-swarm fast-path check: returns `worthy: false` for single-task plans or
+ * strictly sequential tiny plans (parallelism <= 1 touching <= 3 concrete files)
+ * that should be handled directly in the main orchestrator without spawning
+ * worktrees.
+ */
+export function evaluateSwarmWorthiness(
+  tasks: readonly Pick<TaskNode, "id" | "dependsOn" | "ownedPaths">[],
+): SwarmWorthinessResult {
+  const taskCount = tasks.length;
+  if (taskCount === 0) {
+    return {
+      worthy: false,
+      reason: "Plan has no tasks.",
+      taskCount: 0,
+      criticalPathLength: 0,
+      parallelismRatio: 0,
+      estimatedOwnedFileCount: 0,
+    };
+  }
+
+  const { depths } = computeTopologicalDepths(tasks);
+  let maxDepth = 0;
+  for (const depth of depths.values()) {
+    if (depth > maxDepth) maxDepth = depth;
+  }
+  const criticalPathLength = maxDepth + 1;
+  const parallelismRatio =
+    criticalPathLength > 0 ? taskCount / criticalPathLength : 1;
+
+  const uniquePaths = new Set<string>();
+  let hasBroadGlob = false;
+  for (const task of tasks) {
+    for (const pattern of task.ownedPaths) {
+      const trimmed = pattern.trim();
+      if (!trimmed) continue;
+      if (GLOB_META_REGEX.test(trimmed)) {
+        hasBroadGlob = true;
+      }
+      uniquePaths.add(trimmed);
+    }
+  }
+  const estimatedOwnedFileCount = hasBroadGlob
+    ? Math.max(uniquePaths.size, 4)
+    : uniquePaths.size;
+
+  if (taskCount <= 1) {
+    return {
+      worthy: false,
+      reason:
+        "Single-task plan has no parallelism; handle directly in the main window with normal Pi tools without spawning worktrees.",
+      taskCount,
+      criticalPathLength,
+      parallelismRatio,
+      estimatedOwnedFileCount,
+    };
+  }
+
+  if (parallelismRatio <= 1 && estimatedOwnedFileCount <= 3) {
+    return {
+      worthy: false,
+      reason: `Strictly sequential plan (${taskCount} tasks, critical path ${criticalPathLength}) touching ${estimatedOwnedFileCount} file(s); handle directly in the main window without swarm overhead.`,
+      taskCount,
+      criticalPathLength,
+      parallelismRatio,
+      estimatedOwnedFileCount,
+    };
+  }
+
+  return {
+    worthy: true,
+    taskCount,
+    criticalPathLength,
+    parallelismRatio,
+    estimatedOwnedFileCount,
+  };
+}

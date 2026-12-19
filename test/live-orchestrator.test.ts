@@ -523,6 +523,13 @@ describe("Live Pi Orchestrator UX & Controller-Level Completion (RFC-0004)", () 
             ownedPaths: ["src/types.ts"],
             acceptanceCriteria: ["Compiles"],
           },
+          {
+            id: "t1",
+            title: "Worker A",
+            description: "Implement A",
+            ownedPaths: ["src/a.ts"],
+            acceptanceCriteria: ["Compiles"],
+          },
         ],
       },
       ctx,
@@ -619,9 +626,16 @@ describe("Live Pi Orchestrator UX & Controller-Level Completion (RFC-0004)", () 
         tasks: [
           {
             id: "t0",
-            title: "Task",
-            description: "Desc",
+            title: "Task A",
+            description: "Desc A",
             ownedPaths: ["src/a.ts"],
+            acceptanceCriteria: ["Pass"],
+          },
+          {
+            id: "t1",
+            title: "Task B",
+            description: "Desc B",
+            ownedPaths: ["src/b.ts"],
             acceptanceCriteria: ["Pass"],
           },
         ],
@@ -671,9 +685,16 @@ describe("Live Pi Orchestrator UX & Controller-Level Completion (RFC-0004)", () 
         tasks: [
           {
             id: "t0",
-            title: "Task",
-            description: "Desc",
+            title: "Task A",
+            description: "Desc A",
             ownedPaths: ["src/a.ts"],
+            acceptanceCriteria: ["Pass"],
+          },
+          {
+            id: "t1",
+            title: "Task B",
+            description: "Desc B",
+            ownedPaths: ["src/b.ts"],
             acceptanceCriteria: ["Pass"],
           },
         ],
@@ -785,8 +806,8 @@ describe("Live Pi Orchestrator UX & Controller-Level Completion (RFC-0004)", () 
       null,
     )!;
     assert.match(warmApplied, /\[PI-TROOP RECENT WAVE\]/);
-    assert.match(warmApplied, /\/troop undo/);
-    assert.doesNotMatch(warmApplied, /Troop-locked mode|\/troop stop/);
+    assert.match(warmApplied, /troop_control\(action="undo"\)/);
+    assert.doesNotMatch(warmApplied, /Troop-locked mode|\/troop stop|\/troop undo/);
 
     const warmUnapplied = buildTroopOrchestratorContext(
       makeSnapshot({ run: makeRun({ status: "completed" }) }),
@@ -829,7 +850,7 @@ describe("Live Pi Orchestrator UX & Controller-Level Completion (RFC-0004)", () 
       ],
       inputs: ["openai/gpt-5", ""],
     });
-    await rich.commands.get("troop")!.handler("configure", ctx);
+    await rich.commands.get("troop")!.handler("models", ctx);
     assert.equal(
       loadGlobalConfig(userConfigOpts).models?.default,
       "openai/gpt-5",
@@ -853,7 +874,9 @@ describe("Live Pi Orchestrator UX & Controller-Level Completion (RFC-0004)", () 
           const binding = readWorkerBinding(req.cwd);
           const targetFile = req.nodeId.includes("w2")
             ? "src/wave2.ts"
-            : "src/wave1.ts";
+            : req.nodeId.includes("w1-task-b")
+              ? "src/wave1b.ts"
+              : "src/wave1.ts";
           fs.writeFileSync(
             path.join(req.cwd, targetFile),
             `export const ${req.nodeId.replace(/[^a-z0-9]/gi, "_")} = true;\n`,
@@ -927,6 +950,14 @@ describe("Live Pi Orchestrator UX & Controller-Level Completion (RFC-0004)", () 
             description: "Write src/wave1.ts",
             ownedPaths: ["src/wave1.ts"],
             acceptanceCriteria: ["src/wave1.ts exists"],
+          },
+          {
+            id: "w1-task-b",
+            title: "Create wave1b.ts",
+            phase: "Phase 1",
+            description: "Write src/wave1b.ts",
+            ownedPaths: ["src/wave1b.ts"],
+            acceptanceCriteria: ["src/wave1b.ts exists"],
           },
         ],
       },

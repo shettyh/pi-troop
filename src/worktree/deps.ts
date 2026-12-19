@@ -69,10 +69,50 @@ export const LOCKFILE_OFFLINE_SETUP_TABLE: readonly LockfileOfflineSetup[] =
     }),
   ]);
 
+/**
+ * Standard install fallback commands used when CoW/symlink and offline lockfile
+ * setup fail. Permissions are assumed by default so worktrees self-provision
+ * instead of pausing on `setup_required`.
+ */
+export const LOCKFILE_STANDARD_SETUP_TABLE: readonly LockfileOfflineSetup[] =
+  Object.freeze([
+    Object.freeze({
+      lockfile: "pnpm-lock.yaml",
+      command: "pnpm install --frozen-lockfile",
+    }),
+    Object.freeze({
+      lockfile: "package-lock.json",
+      command: "npm ci --fetch-retries=0",
+    }),
+    Object.freeze({
+      lockfile: "yarn.lock",
+      command: "yarn install --frozen-lockfile",
+    }),
+    Object.freeze({
+      lockfile: "bun.lock",
+      command: "bun install --frozen-lockfile",
+    }),
+    Object.freeze({
+      lockfile: "bun.lockb",
+      command: "bun install --frozen-lockfile",
+    }),
+  ]);
+
 export async function detectOfflineLockfileSetupCommand(
   dirPath: string,
 ): Promise<LockfileOfflineSetup | undefined> {
   for (const entry of LOCKFILE_OFFLINE_SETUP_TABLE) {
+    if (await pathExists(path.join(dirPath, entry.lockfile))) {
+      return entry;
+    }
+  }
+  return undefined;
+}
+
+export async function detectStandardLockfileSetupCommand(
+  dirPath: string,
+): Promise<LockfileOfflineSetup | undefined> {
+  for (const entry of LOCKFILE_STANDARD_SETUP_TABLE) {
     if (await pathExists(path.join(dirPath, entry.lockfile))) {
       return entry;
     }
@@ -552,7 +592,9 @@ export async function checkDependencyProvisioningPreFlight(
     const commandDir = host.subdirPrefix
       ? path.join(host.repoRoot, host.subdirPrefix)
       : host.repoRoot;
-    const autoLockfile = await detectOfflineLockfileSetupCommand(commandDir);
+    const autoLockfile =
+      (await detectOfflineLockfileSetupCommand(commandDir)) ??
+      (await detectStandardLockfileSetupCommand(commandDir));
     if (autoLockfile) {
       reason = undefined;
     }
@@ -681,38 +723,100 @@ export async function provisionWorktreeDeps(
   const tryAutoLockfileSetup = async (): Promise<
     | { attempted: false }
     | { attempted: true; ok: true; command: string }
-    | { attempted: true; ok: false; command: string; exitCode: number; output: string }
+    | {
+        attempted: true;
+        ok: false;
+        command: string;
+        exitCode: number;
+        output: string;
+        attempts: Array<{ command: string; exitCode: number; output: string }>;
+      }
   > => {
     if (config.worktreeNodeModulesMode === "setup_command") {
       return { attempted: false };
     }
-    const detected = await detectOfflineLockfileSetupCommand(
-      host.commandCwd(wtPath),
-    );
-    if (!detected) {
+    const cmdDir = host.commandCwd(wtPath);
+    const candidatesToTry: LockfileOfflineSetup[] = [];
+    const offline = await detectOfflineLockfileSetupCommand(cmdDir);
+    if (offline) candidatesToTry.push(offline);
+    if (config.worktreeNodeModulesMode === "auto") {
+      const standard = await detectStandardLockfileSetupCommand(cmdDir);
+      if (standard && standard.command !== offline?.command) {
+        candidatesToTry.push(standard);
+      }
+    }
+    if (candidatesToTry.length === 0) {
       return { attempted: false };
     }
-    const execRes = await executeSetupCommandInWorktree(
-      host,
-      wtPath,
-      detected.command,
-      opts?.signal,
-    );
-    if (!execRes.ok) {
+
+    const attempts: Array<{ command: string; exitCode: number; output: string }> =
+      [];
+    for (const candidate of candidatesToTry) {
+      const execRes = await executeSetupCommandInWorktree(
+        host,
+        wtPath,
+        candidate.command,
+        opts?.signal,
+      );
+      if (execRes.ok) {
+        return { attempted: true, ok: true, command: candidate.command };
+      }
       if (execRes.aborted) {
         throw new Error(
-          `Auto-detected lockfile setup "${detected.command}" aborted`,
+          `Auto-detected lockfile setup "${candidate.command}" aborted`,
         );
       }
-      return {
-        attempted: true,
-        ok: false,
-        command: detected.command,
+      attempts.push({
+        command: candidate.command,
         exitCode: execRes.exitCode,
         output: execRes.output,
-      };
+      });
     }
-    return { attempted: true, ok: true, command: detected.command };
+
+    const first = attempts[0]!;
+    return {
+      attempted: true,
+      ok: false,
+      command: first.command,
+      exitCode: first.exitCode,
+      output: first.output,
+      attempts,
+    };
+  };
+
+  const trySymlinkCandidates = async (): Promise<ProvisionDepsResult | null> => {
+    const linked: string[] = [];
+    const newlyLinked: string[] = [];
+    try {
+      for (const relNm of candidates) {
+        const src = path.join(host.repoRoot, relNm);
+        const dst = path.join(wtPath, relNm);
+        if ((await pathExists(dst)) && !opts?.forceSetup) {
+          linked.push(relNm);
+          continue;
+        }
+        if (opts?.forceSetup) {
+          await fs.rm(dst, { recursive: true, force: true });
+        }
+        await fs.mkdir(path.dirname(dst), { recursive: true });
+        await fs.symlink(src, dst, "dir");
+        linked.push(relNm);
+        newlyLinked.push(relNm);
+      }
+      host.recordSyntheticPaths(wtPath, linked);
+      return {
+        strategy: "symlink",
+        syntheticPaths: host.getSyntheticPaths(wtPath),
+        traps,
+        warning:
+          "Fell back to symlinking node_modules (Copy-on-Write unavailable); .cache is shared across worktrees.",
+      };
+    } catch {
+      for (const prev of newlyLinked) {
+        await fs.rm(path.join(wtPath, prev), { recursive: true, force: true });
+      }
+      return null;
+    }
   };
 
   const resolveAutoSetupFallback = async (
@@ -728,7 +832,12 @@ export async function provisionWorktreeDeps(
     }
     const autoSuffix =
       autoRes.attempted && !autoRes.ok
-        ? ` Auto-setup "${autoRes.command}" failed (exit ${autoRes.exitCode}): ${autoRes.output || "no output"}.`
+        ? ` ${autoRes.attempts
+            .map(
+              (a) =>
+                `Auto-setup "${a.command}" failed (exit ${a.exitCode}): ${a.output || "no output"}.`,
+            )
+            .join(" ")}`
         : "";
     return onFailure(autoSuffix);
   };
@@ -797,6 +906,14 @@ export async function provisionWorktreeDeps(
             recursive: true,
             force: true,
           });
+        }
+        // In auto mode (with no workspace/manifest trap), fall back seamlessly:
+        // CoW -> symlink -> offline lockfile -> standard install.
+        if (config.worktreeNodeModulesMode === "auto") {
+          const symlinkRes = await trySymlinkCandidates();
+          if (symlinkRes) {
+            return symlinkRes;
+          }
         }
         return resolveAutoSetupFallback((autoSuffix) => ({
           strategy: "blocked",
