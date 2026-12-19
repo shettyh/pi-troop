@@ -880,4 +880,82 @@ describe("unified /troop models SettingsList overlay UI", () => {
     await runModelsOverlay(fakeCtx, opts);
     assert.equal(usedOverlay, true);
   });
+
+  it("adjusts mouse y offsets for headers, ignores out-of-bounds clicks, and cancels fallback reasoning without saving", async () => {
+    const fakeHome = makeTempDir("models-mouse-");
+    const opts: UserConfigOptions = { homeDir: fakeHome, env: {} };
+
+    const overlay = new TroopModelsOverlayComponent({
+      availableModels: [
+        { id: "anthropic/claude-haiku-4", reasoning: false },
+        { id: "anthropic/claude-opus-4", reasoning: true },
+      ],
+      sessionModel: "anthropic/claude-sonnet-4",
+      userConfigOpts: opts,
+      onClose: () => {},
+    });
+
+    // Clicking header (y=0, y=1) or footer (y=12) must NOT handle or open picker
+    assert.equal(
+      overlay.handleMouse({ type: "click", button: "left", x: 5, y: 0 } as never),
+      undefined,
+    );
+    assert.equal(
+      overlay.handleMouse({ type: "click", button: "left", x: 5, y: 1 } as never),
+      undefined,
+    );
+    assert.equal(
+      overlay.handleMouse({ type: "click", button: "left", x: 5, y: 12 } as never),
+      undefined,
+    );
+    assert.doesNotMatch(overlay.render(100).join("\n"), /Select model for/);
+
+    // Clicking y=2 (first row after 2-line header) selects Scout (index 0) and opens model picker
+    overlay.handleMouse({ type: "press", button: "left", x: 5, y: 2 } as never);
+    const clickRes = overlay.handleMouse({
+      type: "click",
+      button: "left",
+      x: 5,
+      y: 2,
+    } as never);
+    assert.equal(clickRes?.handled, true);
+    assert.equal(overlay.getSelectedSlot().id, "scout.model");
+    assert.match(overlay.render(100).join("\n"), /Select model for Scout/);
+
+    // Inside model_picker (3 header rows), y=2 is out of bounds and y=5 (3+2) selects haiku
+    assert.equal(
+      overlay.handleMouse({ type: "click", button: "left", x: 5, y: 2 } as never),
+      undefined,
+    );
+    overlay.handleMouse({ type: "press", button: "left", x: 5, y: 5 } as never);
+    overlay.handleMouse({ type: "click", button: "left", x: 5, y: 5 } as never);
+    assert.equal(loadGlobalConfig(opts).models?.scout, "anthropic/claude-haiku-4");
+
+    // Fallback select wizard: cancelling reasoning select (undefined) must NOT save the model
+    const fallbackSelects: Array<string | undefined> = [
+      "Verifier model: inherit session",
+      "anthropic/claude-opus-4",
+      undefined, // Esc/cancel on reasoning prompt
+      "Done",
+    ];
+    let selIdx = 0;
+    const fallbackCtx = {
+      mode: "rpc",
+      hasUI: true,
+      modelRegistry: {
+        getAvailable: () => [
+          { provider: "anthropic", id: "claude-opus-4", reasoning: true },
+        ],
+      },
+      ui: {
+        select: async () => fallbackSelects[selIdx++],
+        input: async () => undefined,
+        confirm: async () => false,
+        notify: () => {},
+      },
+    } as never;
+
+    await runModelsOverlay(fallbackCtx, opts);
+    assert.equal(loadGlobalConfig(opts).models?.verifier, undefined);
+  });
 });

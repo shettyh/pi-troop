@@ -234,6 +234,37 @@ export function resolveUnappliedCompletedBranch(
   return undefined;
 }
 
+export function resolveAutoVerifyCommandsForRepo(repoRoot: string): {
+  perMerge: string[];
+  final: string[];
+} {
+  const detected = detectSuggestedVerifyCommands(repoRoot);
+  const repoMemory = readRepoMemory(repoRoot);
+  const slowSet = new Set(repoMemory?.verifiedCommands.slowCommands ?? []);
+  const durations = repoMemory?.verifiedCommands.commandDurationsMs ?? {};
+  const isSlow = (cmd: string): boolean =>
+    slowSet.has(cmd) ||
+    (typeof durations[cmd] === "number" &&
+      durations[cmd] > SLOW_PER_MERGE_COMMAND_MS);
+
+  const allPerMergeCandidates = Array.from(
+    new Set([
+      ...detected.perMerge,
+      ...(repoMemory?.verifiedCommands.perMerge ?? []),
+    ]),
+  );
+  const perMerge = allPerMergeCandidates.filter((cmd) => !isSlow(cmd));
+  const demotedFromPerMerge = allPerMergeCandidates.filter(isSlow);
+  const final = Array.from(
+    new Set([
+      ...detected.final,
+      ...demotedFromPerMerge,
+      ...(repoMemory?.verifiedCommands.final ?? []),
+    ]),
+  );
+  return { perMerge, final };
+}
+
 export function isTroopActiveStatus(status: string | undefined): boolean {
   return typeof status === "string" && ACTIVE_RUN_STATUSES.has(status);
 }
@@ -1122,33 +1153,12 @@ export function registerTroopOrchestratorHooksAndTools(
 
       // Auto-detect fast per-merge checks (typecheck/lint + fast repo-memory commands)
       // separately from full final verification commands, demoting slow (>30s) commands.
-      const detected = detectSuggestedVerifyCommands(repoRoot);
-      const repoMemory = readRepoMemory(repoRoot);
-      const slowSet = new Set(repoMemory?.verifiedCommands.slowCommands ?? []);
-      const durations = repoMemory?.verifiedCommands.commandDurationsMs ?? {};
-      const isSlow = (cmd: string): boolean =>
-        slowSet.has(cmd) ||
-        (typeof durations[cmd] === "number" &&
-          durations[cmd] > SLOW_PER_MERGE_COMMAND_MS);
-
-      const perMergeDetected = Array.from(
-        new Set([
-          ...detected.perMerge,
-          ...(repoMemory?.verifiedCommands.perMerge ?? []),
-        ]),
-      ).filter((cmd) => !isSlow(cmd));
-      const finalDetected = Array.from(
-        new Set([
-          ...detected.final,
-          ...detected.perMerge.filter(isSlow),
-        ]),
-      );
-
-      if (perMergeDetected.length > 0) {
-        mergedConfig.perMergeVerifyCommands = perMergeDetected;
+      const autoVerify = resolveAutoVerifyCommandsForRepo(repoRoot);
+      if (autoVerify.perMerge.length > 0) {
+        mergedConfig.perMergeVerifyCommands = autoVerify.perMerge;
       }
-      if (finalDetected.length > 0) {
-        mergedConfig.finalVerifyCommands = finalDetected;
+      if (autoVerify.final.length > 0) {
+        mergedConfig.finalVerifyCommands = autoVerify.final;
       }
 
       const shouldWait = params.wait ?? !ctx.hasUI;

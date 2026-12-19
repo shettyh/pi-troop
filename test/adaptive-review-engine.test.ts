@@ -1251,5 +1251,113 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
     const docsSettled = await docsCtrl.waitUntilSettled();
     assert.equal(docsSettled.status, "completed");
     assert.equal(docsVerifierSpawns.length, 0);
+
+    // 7c. Merge lane records the actual spawned attempt tier/model even if steering notes
+    //     or DAG fan-out mutate mid-flight (before the worker finishes)!
+    const midRepo = initTempGitRepo();
+    const midWm = await WorktreeManager.create(midRepo.repoRoot, {
+      cacheRoot: midRepo.cacheRoot,
+    });
+    let releaseWorker!: () => void;
+    const workerStarted = new Promise<void>((resolve) => {
+      releaseWorker = resolve;
+    });
+    let finishWorker!: () => void;
+    const waitFinish = new Promise<void>((resolve) => {
+      finishWorker = resolve;
+    });
+    const midRunner = new FakeRunnerAdapter({
+      onSpawn: async (req, handle) => {
+        if (req.agent === "troop-verifier") {
+          handle.complete({ structuredOutput: passVerdict() });
+          return;
+        }
+        const taskId = req.nodeId.split(":")[0];
+        if (taskId === "leaf") {
+          releaseWorker();
+          await waitFinish;
+          writeRelFile(req.cwd, "src/leaf.ts", "export const leaf = 1;\n");
+          handle.complete({ output: "Done leaf" });
+          return;
+        }
+        writeRelFile(req.cwd, `src/${taskId}.ts`, `export const ${taskId.replace(/-/g, "_")} = 1;\n`);
+        handle.complete({ output: `Done ${taskId}` });
+      },
+    });
+
+    const midCtrl = await TroopController.createFromPlan(
+      {
+        goal: "Preserve spawned routing across mid-flight mutations",
+        contractsMarkdown: "# Contracts\nExport leaf.\n",
+        tasks: [
+          {
+            id: "leaf",
+            title: "Leaf helper",
+            description: "Add leaf helper",
+            dependsOn: [],
+            ownedPaths: ["src/leaf.ts"],
+            acceptanceCriteria: ["Exports leaf"],
+            difficulty: "easy",
+            risk: "low",
+          },
+        ],
+      },
+      {
+        repoRoot: midRepo.repoRoot,
+        worktreeManager: midWm,
+        runner: midRunner,
+        config: {
+          verifierPolicy: "adaptive",
+          finalAdversarialReview: false,
+          workerTierModels: {
+            easy: { model: "fast/haiku" },
+            medium: { model: "mid/sonnet" },
+            hard: { model: "deep/opus", thinking: "high" },
+          },
+        },
+      },
+    );
+    controllersToClose.push(midCtrl);
+
+    await workerStarted;
+    // Mutate DAG mid-flight (add 3 downstream tasks depending on "leaf" -> fan-out >= 3
+    // would classify "leaf" as medium/hard if recomputed in merge lane!)
+    const mutRes = await midCtrl.mutateDag({
+      addTasks: [
+        {
+          id: "dep-1",
+          title: "Dep 1",
+          description: "Dep 1",
+          dependsOn: ["leaf"],
+          ownedPaths: ["src/dep-1.ts"],
+          acceptanceCriteria: ["ok"],
+        },
+        {
+          id: "dep-2",
+          title: "Dep 2",
+          description: "Dep 2",
+          dependsOn: ["leaf"],
+          ownedPaths: ["src/dep-2.ts"],
+          acceptanceCriteria: ["ok"],
+        },
+        {
+          id: "dep-3",
+          title: "Dep 3",
+          description: "Dep 3",
+          dependsOn: ["leaf"],
+          ownedPaths: ["src/dep-3.ts"],
+          acceptanceCriteria: ["ok"],
+        },
+      ],
+    });
+    assert.equal(mutRes.ok, true);
+    finishWorker();
+
+    const midSettled = await midCtrl.waitUntilSettled();
+    assert.equal(midSettled.status, "completed");
+    const leafTask = midCtrl.store.getTask("leaf")!;
+    assert.equal(leafTask.attempts.length, 1);
+    assert.equal(leafTask.attempts[0]!.difficulty, "easy");
+    assert.equal(leafTask.attempts[0]!.modelUsed, "fast/haiku");
   });
 });

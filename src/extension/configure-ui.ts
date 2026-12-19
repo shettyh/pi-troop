@@ -664,23 +664,36 @@ export class TroopModelsOverlayComponent implements Component {
   }
 
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-    if (this.subView.kind === "model_picker" || this.subView.kind === "reasoning_picker") {
-      const res = this.subView.list.handleMouse(event);
-      this.onRequestRender?.();
+    // Adjust y for header lines rendered above the active child component:
+    //   main settingsList: 2 (header + divider)
+    //   model_picker / reasoning_picker: 3 (header + divider + picker title)
+    //   custom_input: 4 (header + divider + title + hint)
+    if (
+      this.subView.kind === "model_picker" ||
+      this.subView.kind === "reasoning_picker"
+    ) {
+      const y = event.y - 3;
+      if (y < 0) return undefined;
+      const res = this.subView.list.handleMouse({ ...event, y });
+      if (res) this.onRequestRender?.();
       return res;
     }
     if (this.subView.kind === "custom_input") {
-      const res = this.subView.input.handleMouse(event);
-      this.onRequestRender?.();
+      const y = event.y - 4;
+      if (y < 0) return undefined;
+      const res = this.subView.input.handleMouse({ ...event, y });
+      if (res) this.onRequestRender?.();
       return res;
     }
-    const res = this.settingsList.handleMouse(event);
+    const y = event.y - 2;
+    if (y < 0) return undefined;
+    const res = this.settingsList.handleMouse({ ...event, y });
     this.syncSelectedIndexFromSettingsList();
-    if (event.button === "left" && event.type === "click") {
+    if (res?.handled && event.button === "left" && event.type === "click") {
       this.openModelPicker(this.getSelectedSlot());
       return { handled: true };
     }
-    this.onRequestRender?.();
+    if (res) this.onRequestRender?.();
     return res;
   }
 
@@ -889,7 +902,8 @@ async function editModelSlotFallback(
         `Select reasoning for ${choice}`,
         ["default", "low", "medium", "high", "xhigh", "off"],
       );
-      if (reasoningChoice && reasoningChoice !== "default") {
+      if (!reasoningChoice) return;
+      if (reasoningChoice !== "default") {
         spec = `${choice}:${reasoningChoice}`;
       }
     }
