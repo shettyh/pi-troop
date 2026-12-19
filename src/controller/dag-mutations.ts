@@ -2,9 +2,12 @@ import {
   DEFAULT_PROTECTED_PATHS,
   VALID_TASK_COMPLEXITIES,
   VALID_TASK_RISKS,
+  VALID_WORKER_DIFFICULTIES,
   assertValidId,
   isValidTaskComplexity,
   isValidTaskRisk,
+  isValidWorkerDifficulty,
+  normalizeWorkerDifficulty,
 } from "../config.ts";
 import {
   computeTopologicalDepths,
@@ -33,6 +36,7 @@ import type {
   TaskNode,
   TaskRisk,
   TaskStatus,
+  WorkerDifficulty,
 } from "../types.ts";
 import { taskBranch } from "../worktree.ts";
 import {
@@ -91,6 +95,7 @@ export interface NormalizedPlanTask {
   dependsOn: string[];
   acceptanceCriteria: string[];
   complexity?: TaskComplexity;
+  difficulty?: WorkerDifficulty;
   risk?: TaskRisk;
   skipPerMergeVerify?: boolean;
   beforeTaskIds?: string[];
@@ -205,6 +210,16 @@ export function validatePlanTaskInput(
       `Task "${id}": invalid complexity "${String(raw.complexity)}" (expected one of ${VALID_TASK_COMPLEXITIES.join(", ")})`,
     );
   }
+  let normalizedDifficulty: WorkerDifficulty | undefined;
+  if (raw.difficulty !== undefined) {
+    const parsed = normalizeWorkerDifficulty(raw.difficulty);
+    if (!parsed) {
+      throw new Error(
+        `Task "${id}": invalid difficulty "${String(raw.difficulty)}" (expected one of ${VALID_WORKER_DIFFICULTIES.join(", ")})`,
+      );
+    }
+    normalizedDifficulty = parsed;
+  }
   if (raw.risk !== undefined && !isValidTaskRisk(raw.risk)) {
     throw new Error(
       `Task "${id}": invalid risk "${String(raw.risk)}" (expected one of ${VALID_TASK_RISKS.join(", ")})`,
@@ -245,6 +260,9 @@ export function validatePlanTaskInput(
     dependsOn,
     acceptanceCriteria,
     ...(raw.complexity !== undefined ? { complexity: raw.complexity } : {}),
+    ...(normalizedDifficulty !== undefined
+      ? { difficulty: normalizedDifficulty }
+      : {}),
     ...(raw.risk !== undefined ? { risk: raw.risk } : {}),
     ...(raw.skipPerMergeVerify ? { skipPerMergeVerify: true } : {}),
     ...(beforeTaskIds && beforeTaskIds.length > 0 ? { beforeTaskIds } : {}),
@@ -359,6 +377,7 @@ interface SimulatedTask {
   ownedPaths: string[];
   acceptanceCriteria: string[];
   complexity?: TaskComplexity;
+  difficulty?: WorkerDifficulty;
   risk?: TaskRisk;
   skipPerMergeVerify?: boolean;
   status: TaskStatus;
@@ -693,6 +712,7 @@ export async function mutateDagImpl(
         ownedPaths: [...t.ownedPaths],
         acceptanceCriteria: [...t.acceptanceCriteria],
         complexity: t.complexity,
+        difficulty: t.difficulty,
         risk: t.risk,
         skipPerMergeVerify: t.skipPerMergeVerify,
         status: t.status,
@@ -862,6 +882,7 @@ export async function mutateDagImpl(
         ownedPaths: [...norm.ownedPaths],
         acceptanceCriteria: [...norm.acceptanceCriteria],
         complexity: norm.complexity,
+        difficulty: norm.difficulty,
         risk: norm.risk,
         skipPerMergeVerify: norm.skipPerMergeVerify,
         status: "pending",
@@ -1135,6 +1156,20 @@ export async function mutateDagImpl(
         }
         patch.complexity = item.complexity;
         sim.complexity = item.complexity;
+        hasField = true;
+      }
+
+      if (item.difficulty !== undefined) {
+        const parsedDiff = isValidWorkerDifficulty(item.difficulty)
+          ? item.difficulty
+          : normalizeWorkerDifficulty(item.difficulty);
+        if (!parsedDiff) {
+          throw new Error(
+            `updateTasks "${task.id}": invalid difficulty "${String(item.difficulty)}"`,
+          );
+        }
+        patch.difficulty = parsedDiff;
+        sim.difficulty = parsedDiff;
         hasField = true;
       }
 
@@ -1560,6 +1595,7 @@ export async function mutateDagImpl(
               skipPerMergeVerify: t.skipPerMergeVerify,
               skipVerifier: false,
               complexity: t.complexity,
+              difficulty: t.difficulty,
               risk: t.risk,
               proposalDepth: 0,
               leaseHeld: false,

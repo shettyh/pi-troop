@@ -9,10 +9,13 @@ import {
   validateVerifierVerdict,
 } from "../prompts.ts";
 import { arbitrateAttemptProposalsOnIntegrate } from "../proposals.ts";
+import { readRepoMemory } from "../repo-memory.ts";
 import {
+  evaluateFinalReviewSkip,
   evaluatePerTaskReviewGate,
   selectReviewLenses,
 } from "../review-policy.ts";
+import { resolveWorkerRoutingForAttempt } from "../routing-policy.ts";
 import { isRunTerminal } from "../store.ts";
 import {
   formatFinalReviewSpawnLabel,
@@ -28,6 +31,7 @@ import type {
   VerifierEscalation,
   VerifierPolicy,
   VerifierVerdict,
+  WorkerDifficulty,
 } from "../types.ts";
 import type { RunVerifyCommandsResult } from "../worktree.ts";
 import {
@@ -67,6 +71,25 @@ function highestTier<T extends "low" | "medium" | "high">(
   }
   if (rank === 2) return "medium" as T;
   if (rank === 1) return "low" as T;
+  return undefined;
+}
+
+function highestDifficulty(
+  tasks: readonly TaskNode[],
+): WorkerDifficulty | undefined {
+  let rank = 0;
+  for (const t of tasks) {
+    const lastAttemptDiff =
+      t.attempts.length > 0
+        ? t.attempts[t.attempts.length - 1]?.difficulty
+        : undefined;
+    const val = lastAttemptDiff ?? t.difficulty;
+    if (val === "hard") return "hard";
+    if (val === "medium") rank = Math.max(rank, 2);
+    else if (val === "easy") rank = Math.max(rank, 1);
+  }
+  if (rank === 2) return "medium";
+  if (rank === 1) return "easy";
   return undefined;
 }
 
@@ -187,6 +210,9 @@ export async function commitIntegratedTask(
     workerHeadSha: string | undefined;
     summary: string;
     verdict?: VerifierVerdict;
+    difficulty?: WorkerDifficulty;
+    modelUsed?: string;
+    thinkingUsed?: string;
     startedAt: string;
     mode: "live" | "recovery";
   },
@@ -212,6 +238,13 @@ export async function commitIntegratedTask(
         outcome: "integrated",
         summary: args.summary,
         verdict: args.verdict,
+        ...(args.difficulty !== undefined
+          ? { difficulty: args.difficulty }
+          : {}),
+        ...(args.modelUsed !== undefined ? { modelUsed: args.modelUsed } : {}),
+        ...(args.thinkingUsed !== undefined
+          ? { thinkingUsed: args.thinkingUsed }
+          : {}),
         startedAt: args.startedAt,
         endedAt: now,
       });
@@ -405,17 +438,36 @@ export async function runMergeLane(
     const run = host.requireRun();
     const task = host.store.getTask(taskId);
     if (!task || task.status !== "verifying") return null;
-    return { run, task, verifySignal: host.getVerifyAbortSignal() };
+    const allTasks = host.store.listTasks();
+    const contractsMarkdown = verifyPinnedContractsLocked(host);
+    return {
+      run,
+      task,
+      allTasks,
+      contractsMarkdown,
+      verifySignal: host.getVerifyAbortSignal(),
+    };
   });
   if (!startSnap) return;
 
-  const { run, task, verifySignal } = startSnap;
+  const { run, task, allTasks, contractsMarkdown: initialContractsMarkdown, verifySignal } = startSnap;
   const pinned = host.getPinned();
   const expectedIntegrationSha =
     pinned?.expectedIntegrationSha ?? run.expectedIntegrationSha;
   const protectedPaths = pinned?.protectedPaths ?? run.config.protectedPaths;
   const attemptNum = nextAttemptNumber(task);
   const attemptBaseSha = task.attemptBaseSha ?? expectedIntegrationSha;
+  const attemptRouting = resolveWorkerRoutingForAttempt({
+    config: run.config,
+    task,
+    allTasks,
+    contractsMarkdown: initialContractsMarkdown,
+    contractVersion: task.activeContractVersion ?? run.contractVersion,
+    repoMemory: readRepoMemory(host.repoRoot),
+    attempts: task.attempts,
+    retryResetAttempt: task.retryResetAttempt,
+    caseInsensitive: host.worktree.caseInsensitive,
+  });
   const meta: ActiveWorkerMeta = {
     taskId: task.id,
     attempt: attemptNum,
@@ -425,6 +477,17 @@ export async function runMergeLane(
     baseIntegrationSha: expectedIntegrationSha,
     attemptBaseSha,
     contractVersion: task.activeContractVersion ?? run.contractVersion,
+    difficulty: attemptRouting.difficulty,
+    ...(attemptRouting.escalatedFrom !== undefined
+      ? { escalatedFrom: attemptRouting.escalatedFrom }
+      : {}),
+    ...(attemptRouting.model !== undefined
+      ? { modelUsed: attemptRouting.model }
+      : {}),
+    ...(attemptRouting.thinking !== undefined
+      ? { thinkingUsed: attemptRouting.thinking }
+      : {}),
+    usedDowngradedTier: attemptRouting.usedDowngradedTier,
   };
 
   const verifyResetConfig = getVerifyResetConfig(run, pinned);
@@ -752,6 +815,8 @@ export async function runMergeLane(
     taskSkipPerMergeVerify: skipPerMerge,
     taskRisk: gateSnap.liveTask.risk,
     taskComplexity: gateSnap.liveTask.complexity,
+    taskDifficulty: attemptRouting.difficulty,
+    usedDowngradedTier: attemptRouting.usedDowngradedTier,
     taskOwnedPaths: gateSnap.liveTask.ownedPaths,
     taskAcceptanceCriteria: gateSnap.liveTask.acceptanceCriteria,
     perMergeVerifyCommandsRan: allStep3Cmds.length,
@@ -1009,6 +1074,9 @@ export async function runMergeLane(
     workerHeadSha: snap.workerHeadSha,
     summary: "Integrated cleanly onto integration branch",
     verdict: finalVerdict,
+    difficulty: meta.difficulty,
+    modelUsed: meta.modelUsed,
+    thinkingUsed: meta.thinkingUsed,
     startedAt: meta.startedAt,
     mode: "live",
   });
@@ -1619,80 +1687,96 @@ export async function runFinalVerification(
 
     if (combinedDiff.patch.trim().length > 0) {
       const lensContext = await host.withLock(async () => {
+        const liveRun = host.requireRun();
         const contractsMarkdown = verifyPinnedContractsLocked(host);
         const allTasks = host.store.listTasks();
-        return { contractsMarkdown, allTasks };
+        return { liveRun, contractsMarkdown, allTasks };
       });
 
-      const lenses = selectReviewLenses({
-        changedFiles: [],
+      const skipFinal = evaluateFinalReviewSkip({
+        tasks: lensContext.allTasks,
+        contractVersion: lensContext.liveRun.contractVersion,
         diffText: combinedDiff.patch,
-        ownedPaths: lensContext.allTasks.flatMap((t) => t.ownedPaths),
-        taskRisk: highestTier(lensContext.allTasks, (t) => t.risk),
-        taskComplexity: highestTier(lensContext.allTasks, (t) => t.complexity),
-        contractsMarkdown: lensContext.contractsMarkdown,
-        acceptanceCriteria: lensContext.allTasks.flatMap(
-          (t) => t.acceptanceCriteria,
-        ),
-        isFinalReview: true,
       });
 
-      const finalOutcome = await runFinalVerifierStep(host, {
-        verifyWt,
-        diffText: combinedDiff.patch,
-        lenses,
-        stepAbortSignal: verifySignal,
-      });
-
-      if (finalOutcome.kind === "aborted") {
-        await pauseFinalVerificationOnAbort();
-        return;
-      }
-
-      if (
-        finalOutcome.kind === "ceiling_blocked" ||
-        finalOutcome.kind === "verifier_error" ||
-        finalOutcome.kind === "contract_gap_escalation"
-      ) {
-        const pauseReason: PauseReason =
-          finalOutcome.kind === "ceiling_blocked"
-            ? finalOutcome.pauseReason
-            : finalOutcome.kind === "verifier_error"
-              ? "verifier_error"
-              : "contract_amendment";
-        await resetVerifyClean();
-        await host.withLock(async () => {
-          if (
-            host.isClosed() ||
-            verifySignal.aborted ||
-            host.requireRun().status !== "verifying_final"
-          ) {
-            return;
-          }
-          host.setLastDiagnostic(finalOutcome.diagnostic);
-          host.emitAlert(finalOutcome.diagnostic, "warning");
-          host.transitionToPausedLocked(pauseReason);
+      if (skipFinal.shouldSkip) {
+        host.appendAudit({
+          type: "recovery_action",
+          action: "final_verifier_skipped",
+          details: skipFinal.reason ?? "redundant_final_review",
         });
-        return;
-      }
+      } else {
+        const lenses = selectReviewLenses({
+          changedFiles: [],
+          diffText: combinedDiff.patch,
+          ownedPaths: lensContext.allTasks.flatMap((t) => t.ownedPaths),
+          taskRisk: highestTier(lensContext.allTasks, (t) => t.risk),
+          taskComplexity: highestTier(lensContext.allTasks, (t) => t.complexity),
+          taskDifficulty: highestDifficulty(lensContext.allTasks),
+          contractsMarkdown: lensContext.contractsMarkdown,
+          acceptanceCriteria: lensContext.allTasks.flatMap(
+            (t) => t.acceptanceCriteria,
+          ),
+          isFinalReview: true,
+        });
 
-      if (finalOutcome.kind === "rejected") {
-        const diagnostic = formatFinalReviewFailureDiagnostic(
-          finalOutcome.verdict,
+        const finalOutcome = await runFinalVerifierStep(host, {
+          verifyWt,
+          diffText: combinedDiff.patch,
           lenses,
-        );
-        await resetVerifyClean();
-        await host.withLock(async () => {
-          if (
-            host.isClosed() ||
-            verifySignal.aborted ||
-            host.requireRun().status !== "verifying_final"
-          ) {
-            return;
-          }
-          host.handleFinalVerifyFailedLocked(diagnostic);
+          stepAbortSignal: verifySignal,
         });
-        return;
+
+        if (finalOutcome.kind === "aborted") {
+          await pauseFinalVerificationOnAbort();
+          return;
+        }
+
+        if (
+          finalOutcome.kind === "ceiling_blocked" ||
+          finalOutcome.kind === "verifier_error" ||
+          finalOutcome.kind === "contract_gap_escalation"
+        ) {
+          const pauseReason: PauseReason =
+            finalOutcome.kind === "ceiling_blocked"
+              ? finalOutcome.pauseReason
+              : finalOutcome.kind === "verifier_error"
+                ? "verifier_error"
+                : "contract_amendment";
+          await resetVerifyClean();
+          await host.withLock(async () => {
+            if (
+              host.isClosed() ||
+              verifySignal.aborted ||
+              host.requireRun().status !== "verifying_final"
+            ) {
+              return;
+            }
+            host.setLastDiagnostic(finalOutcome.diagnostic);
+            host.emitAlert(finalOutcome.diagnostic, "warning");
+            host.transitionToPausedLocked(pauseReason);
+          });
+          return;
+        }
+
+        if (finalOutcome.kind === "rejected") {
+          const diagnostic = formatFinalReviewFailureDiagnostic(
+            finalOutcome.verdict,
+            lenses,
+          );
+          await resetVerifyClean();
+          await host.withLock(async () => {
+            if (
+              host.isClosed() ||
+              verifySignal.aborted ||
+              host.requireRun().status !== "verifying_final"
+            ) {
+              return;
+            }
+            host.handleFinalVerifyFailedLocked(diagnostic);
+          });
+          return;
+        }
       }
     }
   }

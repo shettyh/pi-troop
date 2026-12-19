@@ -31,6 +31,10 @@ import {
 } from "../dag.ts";
 import { formatUsd, shortSha } from "../format-utils.ts";
 import { writeFileAtomic } from "../io.ts";
+import {
+  SLOW_PER_MERGE_COMMAND_MS,
+  readRepoMemory,
+} from "../repo-memory.ts";
 import { resolveTaskByRef } from "../task-lookup.ts";
 import type {
   BudgetState,
@@ -39,7 +43,7 @@ import type {
   TaskNode,
 } from "../types.ts";
 import {
-  detectSuggestedFinalVerifyCommands,
+  detectSuggestedVerifyCommands,
   loadEffectiveConfig,
   type UserConfigOptions,
 } from "../user-config.ts";
@@ -661,6 +665,12 @@ const TaskComplexitySchema = Type.Union([
   Type.Literal("high"),
 ]);
 
+const WorkerDifficultySchema = Type.Union([
+  Type.Literal("easy"),
+  Type.Literal("medium"),
+  Type.Literal("hard"),
+]);
+
 const TaskRiskSchema = Type.Union([
   Type.Literal("low"),
   Type.Literal("medium"),
@@ -715,6 +725,12 @@ const DISPATCH_TASK_SCHEMA_PROPS = {
     minItems: 1,
     description: "Concrete, observable acceptance criteria for this task.",
   }),
+  difficulty: Type.Optional(
+    Type.Union([WorkerDifficultySchema, TaskComplexitySchema], {
+      description:
+        'Task difficulty tier for worker model routing ("easy" | "medium" | "hard").',
+    }),
+  ),
   complexity: Type.Optional(TaskComplexitySchema),
   risk: Type.Optional(TaskRiskSchema),
   skipPerMergeVerify: Type.Optional(
@@ -1104,10 +1120,35 @@ export function registerTroopOrchestratorHooksAndTools(
         mergedConfig.autoApply = params.autoApply;
       }
 
-      // Auto-detect finalVerifyCommands from repository manifests.
-      const detected = detectSuggestedFinalVerifyCommands(repoRoot);
-      if (detected.length > 0) {
-        mergedConfig.finalVerifyCommands = detected;
+      // Auto-detect fast per-merge checks (typecheck/lint + fast repo-memory commands)
+      // separately from full final verification commands, demoting slow (>30s) commands.
+      const detected = detectSuggestedVerifyCommands(repoRoot);
+      const repoMemory = readRepoMemory(repoRoot);
+      const slowSet = new Set(repoMemory?.verifiedCommands.slowCommands ?? []);
+      const durations = repoMemory?.verifiedCommands.commandDurationsMs ?? {};
+      const isSlow = (cmd: string): boolean =>
+        slowSet.has(cmd) ||
+        (typeof durations[cmd] === "number" &&
+          durations[cmd] > SLOW_PER_MERGE_COMMAND_MS);
+
+      const perMergeDetected = Array.from(
+        new Set([
+          ...detected.perMerge,
+          ...(repoMemory?.verifiedCommands.perMerge ?? []),
+        ]),
+      ).filter((cmd) => !isSlow(cmd));
+      const finalDetected = Array.from(
+        new Set([
+          ...detected.final,
+          ...detected.perMerge.filter(isSlow),
+        ]),
+      );
+
+      if (perMergeDetected.length > 0) {
+        mergedConfig.perMergeVerifyCommands = perMergeDetected;
+      }
+      if (finalDetected.length > 0) {
+        mergedConfig.finalVerifyCommands = finalDetected;
       }
 
       const shouldWait = params.wait ?? !ctx.hasUI;
@@ -1236,6 +1277,9 @@ export function registerTroopOrchestratorHooksAndTools(
             ),
             appendAcceptanceCriteria: Type.Optional(
               Type.Array(Type.String({ minLength: 1 }), { minItems: 1 }),
+            ),
+            difficulty: Type.Optional(
+              Type.Union([WorkerDifficultySchema, TaskComplexitySchema]),
             ),
             complexity: Type.Optional(TaskComplexitySchema),
             risk: Type.Optional(TaskRiskSchema),

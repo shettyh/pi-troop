@@ -54,6 +54,10 @@ export type VerifierPolicy = "off" | "adaptive" | "always";
 
 export type TaskComplexity = "low" | "medium" | "high";
 
+export type WorkerDifficulty = "easy" | "medium" | "hard";
+
+export type TaskDifficultyInput = WorkerDifficulty | TaskComplexity;
+
 export type TaskRisk = "low" | "medium" | "high";
 
 export type ReviewLens =
@@ -99,6 +103,7 @@ export interface RunConfig {
   onTaskFailure: TaskFailurePolicy;
   workerExecutionMode: WorkerExecutionMode;
   roleModels?: Partial<Record<TroopRole, RoleModelOverride>>;
+  workerTierModels?: Partial<Record<WorkerDifficulty, RoleModelOverride>>;
   complexityModels?: Partial<Record<TaskComplexity, RoleModelOverride>>;
 }
 
@@ -197,6 +202,9 @@ export interface TaskAttempt {
   outcome: AttemptOutcome;
   summary: string;
   verdict?: VerifierVerdict;
+  difficulty?: WorkerDifficulty;
+  modelUsed?: string;
+  thinkingUsed?: string;
   startedAt: string;
   endedAt: string;
 }
@@ -213,6 +221,7 @@ export interface TaskNode {
   skipPerMergeVerify?: boolean;
   skipVerifier?: boolean;
   complexity?: TaskComplexity;
+  difficulty?: WorkerDifficulty;
   risk?: TaskRisk;
   proposalDepth?: number;
   leaseHeld: boolean;
@@ -293,6 +302,10 @@ export interface ActiveWorkerActivity {
   toolName?: string;
   recentOutput?: string;
   stalled?: boolean;
+  difficulty?: WorkerDifficulty;
+  escalatedFrom?: WorkerDifficulty;
+  model?: string;
+  thinking?: string;
 }
 
 export interface TaskInspection {
@@ -518,6 +531,11 @@ export type TroopEvent =
       requestId: string;
       runnerRunId: string;
       agent: TroopRole;
+      difficulty?: WorkerDifficulty;
+      escalatedFrom?: WorkerDifficulty;
+      model?: string;
+      thinking?: string;
+      routingReasons?: string[];
     })
   | (TroopEventBase & {
       type: "attempt_recorded";

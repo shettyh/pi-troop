@@ -1028,4 +1028,61 @@ describe("formatRepoMemoryForScoutPrompt", () => {
     assert.ok(defaultFormatted.length <= 3000);
     assert.ok(defaultFormatted.endsWith("... (truncated)"));
   });
+
+  it("tracks verify command durations and auto-demotes slow (>30s) per-merge commands to final-only", () => {
+    const repoRoot = makeTempRepo();
+    try {
+      const mem = updateRepoMemoryFromRun(
+        repoRoot,
+        makeBaseInput({
+          run: {
+            status: "completed",
+            config: {
+              perMergeVerifyCommands: ["npm run typecheck", "npm run slow-lint"],
+              finalVerifyCommands: ["npm test"],
+            },
+          },
+          tasks: [
+            {
+              id: "t1",
+              title: "Task 1",
+              status: "integrated",
+              ownedPaths: ["src/a.ts"],
+              dependsOn: [],
+              attempts: [{ outcome: "integrated", summary: "ok" }],
+            },
+          ],
+          events: [
+            {
+              type: "verify_command_finished",
+              phase: "per_merge",
+              command: "npm run typecheck",
+              exitCode: 0,
+              durationMs: 2400,
+            },
+            {
+              type: "verify_command_finished",
+              phase: "per_merge",
+              command: "npm run slow-lint",
+              exitCode: 0,
+              durationMs: 35_000,
+            },
+          ],
+        }),
+      );
+
+      assert.deepEqual(mem.verifiedCommands.perMerge, ["npm run typecheck"]);
+      assert.ok(mem.verifiedCommands.final.includes("npm run slow-lint"));
+      assert.ok(mem.verifiedCommands.final.includes("npm test"));
+      assert.deepEqual(mem.verifiedCommands.slowCommands, ["npm run slow-lint"]);
+      assert.equal(mem.verifiedCommands.commandDurationsMs?.["npm run typecheck"], 2400);
+      assert.equal(mem.verifiedCommands.commandDurationsMs?.["npm run slow-lint"], 35_000);
+
+      const reloaded = readRepoMemory(repoRoot)!;
+      assert.deepEqual(reloaded.verifiedCommands.perMerge, ["npm run typecheck"]);
+      assert.deepEqual(reloaded.verifiedCommands.slowCommands, ["npm run slow-lint"]);
+    } finally {
+      cleanupDir(repoRoot);
+    }
+  });
 });
