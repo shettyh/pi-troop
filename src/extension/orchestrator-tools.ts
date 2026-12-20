@@ -31,10 +31,6 @@ import {
 } from "../dag.ts";
 import { formatUsd, shortSha } from "../format-utils.ts";
 import { writeFileAtomic } from "../io.ts";
-import {
-  SLOW_PER_MERGE_COMMAND_MS,
-  readRepoMemory,
-} from "../repo-memory.ts";
 import { resolveTaskByRef } from "../task-lookup.ts";
 import type {
   AgentTelemetryEvent,
@@ -44,7 +40,6 @@ import type {
   TaskNode,
 } from "../types.ts";
 import {
-  detectSuggestedVerifyCommands,
   loadEffectiveConfig,
   type UserConfigOptions,
 } from "../user-config.ts";
@@ -53,7 +48,10 @@ import {
   resolveAppliedStrategy,
 } from "./completion.ts";
 import { loadEffectiveConfigWithWarnings } from "./configure-ui.ts";
-import { executeTroopScout } from "./scout-tool.ts";
+import {
+  executeTroopScout,
+  resolveAutoVerifyCommandsForRepo,
+} from "./scout-tool.ts";
 import { TROOP_WAKEUP_MESSAGE_TYPE } from "./scrollback.ts";
 import type {
   ApplyIntegrationResultLike,
@@ -62,6 +60,8 @@ import type {
   TroopLandingState,
   UndoIntegrationResultLike,
 } from "./types.ts";
+
+export { resolveAutoVerifyCommandsForRepo };
 
 export interface TroopOrchestratorHost {
   resolveRepoRoot(cwd: string): string | null;
@@ -234,37 +234,6 @@ export function resolveUnappliedCompletedBranch(
     return run.integrationBranch?.trim() || undefined;
   }
   return undefined;
-}
-
-export function resolveAutoVerifyCommandsForRepo(repoRoot: string): {
-  perMerge: string[];
-  final: string[];
-} {
-  const detected = detectSuggestedVerifyCommands(repoRoot);
-  const repoMemory = readRepoMemory(repoRoot);
-  const slowSet = new Set(repoMemory?.verifiedCommands.slowCommands ?? []);
-  const durations = repoMemory?.verifiedCommands.commandDurationsMs ?? {};
-  const isSlow = (cmd: string): boolean =>
-    slowSet.has(cmd) ||
-    (typeof durations[cmd] === "number" &&
-      durations[cmd] > SLOW_PER_MERGE_COMMAND_MS);
-
-  const allPerMergeCandidates = Array.from(
-    new Set([
-      ...detected.perMerge,
-      ...(repoMemory?.verifiedCommands.perMerge ?? []),
-    ]),
-  );
-  const perMerge = allPerMergeCandidates.filter((cmd) => !isSlow(cmd));
-  const demotedFromPerMerge = allPerMergeCandidates.filter(isSlow);
-  const final = Array.from(
-    new Set([
-      ...detected.final,
-      ...demotedFromPerMerge,
-      ...(repoMemory?.verifiedCommands.final ?? []),
-    ]),
-  );
-  return { perMerge, final };
 }
 
 export function isTroopActiveStatus(status: string | undefined): boolean {
@@ -860,6 +829,9 @@ export function registerTroopOrchestratorHooksAndTools(
       "Run 1..N parallel read-only troop-scout research subagents (read/grep/find/ls only) to investigate a repository without bloating main-window context, returning structured findings plus a [TROOP REPO CONTEXT] footer (defaults, auto-detected verify commands, dirty-tree check, repo memory). For small/coupled edits, edit directly with normal Pi tools instead of starting a wave.",
     promptSnippet:
       "Run parallel read-only codebase research before designing contracts/tasks for troop_dispatch (edit directly for small/coupled changes).",
+    promptGuidelines: [
+      "Use `troop_scout` for parallel read-only codebase research when tackling multi-module features, migrations, or unfamiliar repositories (> 5 files) so raw file reads don't bloat the main window.",
+    ],
     annotations: {
       readOnlyHint: true,
     },
@@ -984,6 +956,11 @@ export function registerTroopOrchestratorHooksAndTools(
       "Validate a main-window-authored wave plan (frozen contracts.md + acyclic task DAG with disjoint ownedPaths), initialize isolated Git worktrees + SQLite state, and launch parallel troop-worker execution with deterministic merge verification and fresh-context adversarial review. Anti-swarm fast path: edit directly with normal Pi tools for single-task or strictly sequential tiny changes (<= 3 files). Plan approval: dispatch clear, well-scoped goals directly; pause conversationally for plan approval ONLY when a goal is large/multi-phase, high-risk, or architecturally ambiguous.",
     promptSnippet:
       "Validate and launch a parallel pi-troop wave (edit directly for single-task/tiny sequential work; pause for plan approval only on large, risky, or ambiguous goals).",
+    promptGuidelines: [
+      "Swarm vs. solo routing: dispatch a parallel wave via `troop_dispatch` whenever a coding request creates or modifies 2+ independent parallelizable modules/components (e.g., parallel adapters, collectors, subcommands, storage backends, domain engines) OR a multi-module refactor spanning >= 4 concrete files across distinct areas. Stay on the direct single-agent fast path (normal Pi tools, no swarm) ONLY for single-file fixes, simple renames, or tightly sequential 1–3 file edits with zero independent parallel branches.",
+      "Plan & contract discipline: write a complete, self-contained frozen `contracts` markdown specifying exact exported type names, function signatures, parameter orders, return shapes, error classes, and behavioral invariants. Use short semantic kebab-case task IDs (never `t0`/`t1`), tight concrete disjoint `ownedPaths` (avoid broad globs like `src/**` that serialize work), and set `skipPerMergeVerify: true` ONLY on intermediate breaking-refactor contract tasks that have downstream dependents.",
+      "Execution autonomy: dispatch clear, well-scoped goals directly without pausing for plan approval; pause in chat for confirmation ONLY when requirements are genuinely ambiguous, high-risk, or involve major unrequested architectural tradeoffs.",
+    ],
     parameters: Type.Object({
       goal: Type.String({
         minLength: 1,

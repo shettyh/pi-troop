@@ -251,6 +251,134 @@ describe("routing-policy: classifyTaskDifficulty", () => {
     assert.equal(bumpedFromMedium.tier, "hard");
     assert.ok(bumpedFromMedium.reasons.includes("repo_memory_friction_lesson"));
   });
+
+  it("does not falsely promote test files with sensitive or schema keywords to hard", () => {
+    const pipelineTest = classifyTaskDifficulty({
+      task: makeTask({ ownedPaths: ["test/pipeline.test.ts"] }),
+    });
+    assert.equal(pipelineTest.tier, "easy");
+    assert.ok(!pipelineTest.reasons.includes("sensitive_path"));
+
+    const authTest = classifyTaskDifficulty({
+      task: makeTask({ ownedPaths: ["test/auth.test.ts"] }),
+    });
+    assert.equal(authTest.tier, "easy");
+    assert.ok(!authTest.reasons.includes("sensitive_path"));
+
+    const schemaTest = classifyTaskDifficulty({
+      task: makeTask({ ownedPaths: ["test/schema.test.ts"] }),
+    });
+    assert.equal(schemaTest.tier, "easy");
+    assert.ok(!schemaTest.reasons.includes("contract_schema_path"));
+
+    const leafWithPipelineTest = classifyTaskDifficulty({
+      task: makeTask({
+        difficulty: "easy",
+        risk: "low",
+        ownedPaths: ["src/collectors/counter.ts", "test/pipeline.test.ts"],
+      }),
+    });
+    assert.equal(leafWithPipelineTest.tier, "easy");
+    assert.ok(!leafWithPipelineTest.reasons.includes("sensitive_path"));
+
+    // Production pipeline/auth paths still promote to hard
+    const prodPipeline = classifyTaskDifficulty({
+      task: makeTask({
+        difficulty: "easy",
+        ownedPaths: ["src/merge/pipeline.ts", "test/pipeline.test.ts"],
+      }),
+    });
+    assert.equal(prodPipeline.tier, "hard");
+    assert.ok(prodPipeline.reasons.includes("sensitive_path"));
+  });
+
+  it("does not unnecessarily promote explicit easy leaf tasks mentioned in contracts.md to hard when risk !== high and fanOut < 3", () => {
+    const contractsMarkdown =
+      "## Frozen Contract\n- `src/collectors/counter.ts` exports `incrementCounter`.\n- `test/collectors/counter.test.ts` tests it.";
+
+    const easyLowRisk = classifyTaskDifficulty({
+      task: makeTask({
+        difficulty: "easy",
+        risk: "low",
+        ownedPaths: [
+          "src/collectors/counter.ts",
+          "test/collectors/counter.test.ts",
+        ],
+      }),
+      contractsMarkdown,
+    });
+    assert.equal(easyLowRisk.tier, "easy");
+
+    const easyMediumRisk = classifyTaskDifficulty({
+      task: makeTask({
+        difficulty: "easy",
+        risk: "medium",
+        ownedPaths: [
+          "src/collectors/counter.ts",
+          "test/collectors/counter.test.ts",
+        ],
+      }),
+      contractsMarkdown,
+    });
+    assert.equal(easyMediumRisk.tier, "medium");
+    assert.ok(easyMediumRisk.reasons.includes("contract_referenced_path"));
+    assert.ok(!easyMediumRisk.reasons.includes("contract_surface_high_impact"));
+
+    // High risk still promotes to hard
+    const easyHighRisk = classifyTaskDifficulty({
+      task: makeTask({
+        difficulty: "easy",
+        risk: "high",
+        ownedPaths: [
+          "src/collectors/counter.ts",
+          "test/collectors/counter.test.ts",
+        ],
+      }),
+      contractsMarkdown,
+    });
+    assert.equal(easyHighRisk.tier, "hard");
+    assert.ok(easyHighRisk.reasons.includes("high_risk_task"));
+
+    // High fan-out (>= 3) still promotes to hard
+    const leafTask = makeTask({
+      id: "counter",
+      difficulty: "easy",
+      risk: "low",
+      ownedPaths: [
+        "src/collectors/counter.ts",
+        "test/collectors/counter.test.ts",
+      ],
+    });
+    const highFanOut = classifyTaskDifficulty({
+      task: leafTask,
+      allTasks: [
+        leafTask,
+        makeTask({ id: "d1", dependsOn: ["counter"] }),
+        makeTask({ id: "d2", dependsOn: ["counter"] }),
+        makeTask({ id: "d3", dependsOn: ["counter"] }),
+      ],
+      contractsMarkdown,
+    });
+    assert.equal(highFanOut.tier, "hard");
+    assert.ok(highFanOut.reasons.includes("contract_surface_high_impact"));
+
+    // Medium prior with medium risk on contract-referenced file still promotes to hard
+    const mediumPriorMediumRisk = classifyTaskDifficulty({
+      task: makeTask({
+        difficulty: "medium",
+        risk: "medium",
+        ownedPaths: [
+          "src/collectors/counter.ts",
+          "test/collectors/counter.test.ts",
+        ],
+      }),
+      contractsMarkdown,
+    });
+    assert.equal(mediumPriorMediumRisk.tier, "hard");
+    assert.ok(
+      mediumPriorMediumRisk.reasons.includes("contract_surface_high_impact"),
+    );
+  });
 });
 
 describe("routing-policy: inheritance fallback & escalation", () => {

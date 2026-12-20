@@ -264,7 +264,7 @@ export function buildWakeupContent(
     const tc = snapshot.triageContext;
     if (tc && !tc.humanDecisionRequired) {
       lines.push(
-        "INSTRUCTION (AUTONOMOUS TRIAGE): Inspect the failure, pending proposals, verifier error, or contract blocker with `troop_inspect` as needed, autonomously resolve via `troop_update` (approve/reject proposals, add remediation task(s), expand non-protected `ownedPaths` & retry, or amend contracts with `allowBreaking: true` + reconciliation tasks when needed) or `troop_control(action=\"resume\")` for transient verifier errors, and post a brief 1–2 line plain-English chat note explaining what you fixed.",
+        "INSTRUCTION (AUTONOMOUS TRIAGE): Inspect the failure, pending proposals, verifier error, or contract blocker with `troop_inspect` as needed, autonomously resolve via `troop_update` (approve/reject proposals, add remediation task(s), expand non-protected `ownedPaths` & retry, or amend contracts with `allowBreaking: true` + reconciliation tasks when needed) or `troop_control(action=\"resume\")` for transient verifier errors, keep remediation tasks minimal and strictly scoped to the cited concrete blockers (avoid adding speculative extra tasks or refactoring unrelated code), and post a brief 1–2 line plain-English chat note explaining what you fixed.",
       );
     } else {
       lines.push(
@@ -374,6 +374,10 @@ export class TroopLifecycleCoordinator {
 
   clearWarmState(): void {
     this.generation++;
+    if (this.observedRunId) {
+      this.planEmittedRunIds.delete(this.observedRunId);
+      this.finalVerifyEmittedRunIds.delete(this.observedRunId);
+    }
     this.observedRunId = null;
     this.observedPendingProposals = 0;
     this.observedTaskStatuses.clear();
@@ -384,8 +388,10 @@ export class TroopLifecycleCoordinator {
 
   beginNewRun(runId: string): void {
     this.generation++;
-    this.planEmittedRunIds.delete(runId);
-    this.finalVerifyEmittedRunIds.delete(runId);
+    if (this.observedRunId !== runId) {
+      this.planEmittedRunIds.delete(runId);
+      this.finalVerifyEmittedRunIds.delete(runId);
+    }
     this.handledTerminal.delete(`${runId}:completed`);
     this.handledTerminal.delete(`${runId}:failed`);
     this.handledPauseKey = null;

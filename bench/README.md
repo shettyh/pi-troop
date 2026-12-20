@@ -44,7 +44,7 @@ node bench/cli.ts scout-eval --replay
    Inside the Pi session, either:
 
    - Paste the scenario goal directly into the main Pi window (Pi decides whether to edit solo or orchestrate via `troop_scout` + `troop_dispatch`), or
-   - Use the interactive shortcut printed by `init`: `/troop "<goal>"` (or `/troop --plan "<goal>"` to review contracts and tasks in chat before dispatching).
+   - Use the interactive shortcut printed by `init`: `/troop "<goal>"`.
 
 3. **Grade the result**
 

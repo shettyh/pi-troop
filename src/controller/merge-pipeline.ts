@@ -8,6 +8,7 @@ import {
   validateFinalVerifierVerdict,
   validateVerifierVerdict,
 } from "../prompts.ts";
+import type { PassedVerifyCommandSummary } from "../prompts/builders.ts";
 import { arbitrateAttemptProposalsOnIntegrate } from "../proposals.ts";
 import { readRepoMemory } from "../repo-memory.ts";
 import {
@@ -54,6 +55,63 @@ import {
 } from "./worker-lifecycle.ts";
 
 const MAX_VERIFIER_BACKOFF_MS = 2_000;
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*m/g;
+const MAX_VERIFY_SUMMARY_LINE_CHARS = 140;
+
+function extractVerifyOutputSummary(
+  stdout: string,
+  stderr: string,
+): string | undefined {
+  const cleanLines = (text: string): string[] =>
+    text
+      .replace(ANSI_ESCAPE_RE, "")
+      .split(/\r?\n/)
+      .map((line) => line.replace(/\s+/g, " ").trim())
+      .filter((line) => line.length > 0);
+
+  const lines = cleanLines(stdout);
+  const candidateLines = lines.length > 0 ? lines : cleanLines(stderr);
+  if (candidateLines.length === 0) return undefined;
+
+  const tail = candidateLines.slice(-12);
+  let tapTests: string | undefined;
+  let tapPass: string | undefined;
+  let tapFail: string | undefined;
+  for (const line of tail) {
+    const m = /^#\s*(tests|pass|fail)\s+(\d+)\b/i.exec(line);
+    if (!m) continue;
+    const key = m[1]!.toLowerCase();
+    if (key === "tests") tapTests = m[2];
+    else if (key === "pass") tapPass = m[2];
+    else if (key === "fail") tapFail = m[2];
+  }
+
+  const chosen =
+    tapTests !== undefined && tapPass !== undefined
+      ? `tests ${tapTests}, pass ${tapPass}${tapFail !== undefined ? `, fail ${tapFail}` : ""}`
+      : candidateLines[candidateLines.length - 1]!;
+
+  return chosen.length > MAX_VERIFY_SUMMARY_LINE_CHARS
+    ? `${chosen.slice(0, MAX_VERIFY_SUMMARY_LINE_CHARS - 3)}...`
+    : chosen;
+}
+
+export function summarizePassedVerifyCommands(
+  result: RunVerifyCommandsResult | undefined,
+): PassedVerifyCommandSummary[] {
+  if (!result || !result.ok) return [];
+  const summaries: PassedVerifyCommandSummary[] = [];
+  for (const cmdRes of result.results) {
+    if (cmdRes.exitCode !== 0) continue;
+    const summary = extractVerifyOutputSummary(cmdRes.stdout, cmdRes.stderr);
+    summaries.push({
+      command: cmdRes.command,
+      durationMs: cmdRes.durationMs,
+      ...(summary !== undefined ? { summary } : {}),
+    });
+  }
+  return summaries;
+}
 
 function resolveEffectiveVerifierPolicy(
   config: Pick<RunConfig, "verifierPolicy" | "requireFreshVerifier">,
@@ -742,6 +800,7 @@ export async function runMergeLane(
     ? []
     : (pinned?.perMergeVerifyCommands ?? run.config.perMergeVerifyCommands);
   const allStep3Cmds = [...taskVerifyCmds, ...perMergeCmds];
+  let passedStep3VerifyCommands: PassedVerifyCommandSummary[] = [];
 
   if (allStep3Cmds.length > 0) {
     const execRes = await executeVerifyCommands(host, {
@@ -840,6 +899,8 @@ export async function runMergeLane(
       });
       return;
     }
+
+    passedStep3VerifyCommands = summarizePassedVerifyCommands(verifyRes);
   }
 
   // ---- Step 4: Adaptive Per-Task Adversarial Review ----
@@ -866,6 +927,9 @@ export async function runMergeLane(
     policy: effectivePolicy,
     taskSkipVerifier,
     taskSkipPerMergeVerify: skipPerMerge,
+    finalAdversarialReviewEnabled: Boolean(
+      gateSnap.liveRun.config.finalAdversarialReview,
+    ),
     taskRisk: gateSnap.liveTask.risk,
     taskComplexity: gateSnap.liveTask.complexity,
     taskDifficulty: attemptRouting.difficulty,
@@ -898,6 +962,7 @@ export async function runMergeLane(
       verifyWt,
       diffText,
       reviewLenses: gateDecision.lenses,
+      passedVerifyCommands: passedStep3VerifyCommands,
       stepAbortSignal: verifySignal,
     });
 
@@ -1370,6 +1435,7 @@ async function runFreshVerifierStep(
     verifyWt: string;
     diffText: string;
     reviewLenses: readonly ReviewLens[];
+    passedVerifyCommands?: readonly PassedVerifyCommandSummary[];
     stepAbortSignal: AbortSignal;
   },
 ): Promise<
@@ -1382,8 +1448,15 @@ async function runFreshVerifierStep(
       escalation?: VerifierEscalation;
     }
 > {
-  const { task, attemptNum, verifyWt, diffText, reviewLenses, stepAbortSignal } =
-    args;
+  const {
+    task,
+    attemptNum,
+    verifyWt,
+    diffText,
+    reviewLenses,
+    passedVerifyCommands,
+    stepAbortSignal,
+  } = args;
   const priorRejected = [...task.attempts]
     .reverse()
     .find((a) => a.outcome === "verifier_rejected" && a.verdict)?.verdict;
@@ -1426,6 +1499,7 @@ async function runFreshVerifierStep(
         schemaFeedback,
         pendingProposals: ctx.pendingProposals,
         reviewLenses,
+        passedVerifyCommands,
       }),
     nodeId: (retry) => `${task.id}:verify:${attemptNum}:${retry}`,
     spawnLabel: (retry) => formatVerifierSpawnLabel(task.id, attemptNum, retry),
@@ -1516,6 +1590,7 @@ async function runFinalVerifierStep(
     verifyWt: string;
     diffText: string;
     lenses: readonly ReviewLens[];
+    passedVerifyCommands?: readonly PassedVerifyCommandSummary[];
     stepAbortSignal: AbortSignal;
   },
 ): Promise<
@@ -1530,7 +1605,8 @@ async function runFinalVerifierStep(
   | { kind: "ceiling_blocked"; pauseReason: PauseReason; diagnostic: string }
   | { kind: "verifier_error"; diagnostic: string }
 > {
-  const { verifyWt, diffText, lenses, stepAbortSignal } = args;
+  const { verifyWt, diffText, lenses, passedVerifyCommands, stepAbortSignal } =
+    args;
   const isInterrupted = () =>
     host.isClosed() ||
     stepAbortSignal.aborted ||
@@ -1562,6 +1638,7 @@ async function runFinalVerifierStep(
         subdirPrefix: host.worktree.subdirPrefix,
         reviewLenses: lenses,
         schemaFeedback,
+        passedVerifyCommands,
       }),
     nodeId: (retry) => `final:verify:${retry}`,
     spawnLabel: (retry) => formatFinalReviewSpawnLabel(retry),
@@ -1663,6 +1740,8 @@ export async function runFinalVerification(
     return;
   }
 
+  let passedFinalVerifyCommands: PassedVerifyCommandSummary[] = [];
+
   if (finalCmds.length > 0) {
     const execRes = await executeVerifyCommands(host, {
       phase: "final",
@@ -1724,6 +1803,8 @@ export async function runFinalVerification(
       });
       return;
     }
+
+    passedFinalVerifyCommands = summarizePassedVerifyCommands(verifyRes);
   }
 
   // ---- Holistic Final Adversarial Review ----
@@ -1777,6 +1858,7 @@ export async function runFinalVerification(
           verifyWt,
           diffText: combinedDiff.patch,
           lenses,
+          passedVerifyCommands: passedFinalVerifyCommands,
           stepAbortSignal: verifySignal,
         });
 

@@ -32,8 +32,10 @@ import {
   type PersistedTroopConfig,
   type UserConfigOptions,
 } from "../src/user-config.ts";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import {
   TroopModelsOverlayComponent,
+  loadEffectiveConfigWithWarnings,
   runModelsOverlay,
 } from "../src/extension/configure-ui.ts";
 
@@ -881,7 +883,7 @@ describe("unified /troop models SettingsList overlay UI", () => {
     assert.equal(usedOverlay, true);
   });
 
-  it("adjusts mouse y offsets for headers, ignores out-of-bounds clicks, and cancels fallback reasoning without saving", async () => {
+  it("adjusts mouse y offsets for bordered box chrome, ignores out-of-bounds clicks, and cancels fallback reasoning without saving", async () => {
     const fakeHome = makeTempDir("models-mouse-");
     const opts: UserConfigOptions = { homeDir: fakeHome, env: {} };
 
@@ -895,40 +897,35 @@ describe("unified /troop models SettingsList overlay UI", () => {
       onClose: () => {},
     });
 
-    // Clicking header (y=0, y=1) or footer (y=12) must NOT handle or open picker
-    assert.equal(
-      overlay.handleMouse({ type: "click", button: "left", x: 5, y: 0 } as never),
-      undefined,
-    );
-    assert.equal(
-      overlay.handleMouse({ type: "click", button: "left", x: 5, y: 1 } as never),
-      undefined,
-    );
-    assert.equal(
-      overlay.handleMouse({ type: "click", button: "left", x: 5, y: 12 } as never),
-      undefined,
-    );
+    // Clicking top border (y=0), subtitle (y=1), divider (y=2), or footer/bottom border (y=13) must NOT handle or open picker
+    for (const y of [0, 1, 2, 13, 14, 15]) {
+      assert.equal(
+        overlay.handleMouse({ type: "click", button: "left", x: 5, y } as never),
+        undefined,
+        `expected click at y=${y} to be ignored`,
+      );
+    }
     assert.doesNotMatch(overlay.render(100).join("\n"), /Select model for/);
 
-    // Clicking y=2 (first row after 2-line header) selects Scout (index 0) and opens model picker
-    overlay.handleMouse({ type: "press", button: "left", x: 5, y: 2 } as never);
+    // Clicking y=3 (first slot row after 3-line top chrome) selects Scout (index 0) and opens model picker
+    overlay.handleMouse({ type: "press", button: "left", x: 5, y: 3 } as never);
     const clickRes = overlay.handleMouse({
       type: "click",
       button: "left",
       x: 5,
-      y: 2,
+      y: 3,
     } as never);
     assert.equal(clickRes?.handled, true);
     assert.equal(overlay.getSelectedSlot().id, "scout.model");
     assert.match(overlay.render(100).join("\n"), /Select model for Scout/);
 
-    // Inside model_picker (3 header rows), y=2 is out of bounds and y=5 (3+2) selects haiku
+    // Inside model_picker (4 header rows: top border + subtitle + divider + title), y=3 is out of bounds and y=6 (4+2) selects haiku
     assert.equal(
-      overlay.handleMouse({ type: "click", button: "left", x: 5, y: 2 } as never),
+      overlay.handleMouse({ type: "click", button: "left", x: 5, y: 3 } as never),
       undefined,
     );
-    overlay.handleMouse({ type: "press", button: "left", x: 5, y: 5 } as never);
-    overlay.handleMouse({ type: "click", button: "left", x: 5, y: 5 } as never);
+    overlay.handleMouse({ type: "press", button: "left", x: 5, y: 6 } as never);
+    overlay.handleMouse({ type: "click", button: "left", x: 5, y: 6 } as never);
     assert.equal(loadGlobalConfig(opts).models?.scout, "anthropic/claude-haiku-4");
 
     // Fallback select wizard: cancelling reasoning select (undefined) must NOT save the model
@@ -957,5 +954,89 @@ describe("unified /troop models SettingsList overlay UI", () => {
 
     await runModelsOverlay(fallbackCtx, opts);
     assert.equal(loadGlobalConfig(opts).models?.verifier, undefined);
+  });
+
+  it("renders a full-width bordered modal box with exact width clamping, no duplicate SettingsList hint, Space picker entry, and updated /troop models warning", () => {
+    const fakeHome = makeTempDir("models-box-");
+    const opts: UserConfigOptions = { homeDir: fakeHome, env: {} };
+
+    const overlay = new TroopModelsOverlayComponent({
+      availableModels: [
+        { id: "anthropic/claude-haiku-4", reasoning: false },
+        { id: "anthropic/claude-opus-4", reasoning: true },
+      ],
+      sessionModel: "anthropic/claude-sonnet-4",
+      userConfigOpts: opts,
+      theme: {
+        fg: (_token, text) => `\x1b[36m${text}\x1b[0m`,
+        bold: (text) => `\x1b[1m${text}\x1b[22m`,
+      },
+      onClose: () => {},
+    });
+
+    const assertBoxGeometry = (lines: string[], width: number) => {
+      assert.ok(lines.length >= 6);
+      assert.match(lines[0]!, /┌─ .*pi-troop Models.*─+┐/);
+      assert.match(lines[lines.length - 1]!, /└─+┘/);
+      for (const line of lines) {
+        assert.equal(
+          visibleWidth(line),
+          width,
+          `Expected exact visible width ${width}, got ${visibleWidth(line)}: ${JSON.stringify(line)}`,
+        );
+      }
+    };
+
+    // Main view across multiple widths: exact width clamping + no duplicate SettingsList built-in hint
+    for (const width of [40, 72, 100]) {
+      const mainLines = overlay.render(width);
+      assertBoxGeometry(mainLines, width);
+      const joined = mainLines.join("\n");
+      assert.doesNotMatch(joined, /enter\/space to change/i);
+      assert.doesNotMatch(joined, /escape\/ctrl\+c to cancel/i);
+      assert.match(joined, /\[Enter\/Space select\]/);
+      if (width >= 72) {
+        assert.match(joined, /\[Esc close\]/);
+      }
+    }
+
+    // Pressing Space on main view opens model picker just like Enter
+    overlay.handleInput(" ");
+    const pickerLines = overlay.render(80);
+    assertBoxGeometry(pickerLines, 80);
+    assert.match(pickerLines.join("\n"), /Select model for Scout/);
+
+    // Navigate to Custom input and verify bordered geometry there too
+    overlay.handleInput("\x1b[B"); // Custom provider/model...
+    overlay.handleInput("\r");
+    const customLines = overlay.render(80);
+    assertBoxGeometry(customLines, 80);
+    assert.match(customLines.join("\n"), /Custom model for Scout/);
+
+    // Back out, open picker again, pick reasoning-capable opus, verify reasoning picker box
+    overlay.handleInput("\x1b");
+    overlay.handleInput(" ");
+    overlay.handleInput("\x1b[B"); // Custom
+    overlay.handleInput("\x1b[B"); // haiku
+    overlay.handleInput("\x1b[B"); // opus
+    overlay.handleInput("\r");
+    const reasoningLines = overlay.render(80);
+    assertBoxGeometry(reasoningLines, 80);
+    assert.match(reasoningLines.join("\n"), /Reasoning for Scout/);
+
+    // loadEffectiveConfigWithWarnings references /troop models (not removed /troop configure show)
+    const cfgPath = resolveGlobalConfigPath(opts);
+    fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+    fs.writeFileSync(cfgPath, JSON.stringify({ profile: "fast" }), "utf8");
+    const notices: string[] = [];
+    const fakeCtx = {
+      ui: {
+        notify: (msg: string) => notices.push(msg),
+      },
+    } as never;
+    loadEffectiveConfigWithWarnings(fakeCtx, opts);
+    assert.equal(notices.length, 1);
+    assert.match(notices[0]!, /run \/troop models for details/);
+    assert.doesNotMatch(notices[0]!, /\/troop configure show/);
   });
 });

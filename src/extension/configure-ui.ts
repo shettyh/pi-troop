@@ -9,6 +9,7 @@ import {
   SettingsList,
   matchesKey,
   truncateToWidth,
+  visibleWidth,
   type Component,
   type SelectItem,
   type SelectListTheme,
@@ -277,7 +278,7 @@ export function loadEffectiveConfigWithWarnings(
     if (!seen.has(sig)) {
       seen.add(sig);
       ctx.ui.notify(
-        `pi-troop: ${effective.warnings.length} config warning(s) in ${effective.globalConfigPath}; run /troop configure show for details.`,
+        `pi-troop: ${effective.warnings.length} config warning(s) in ${effective.globalConfigPath}; run /troop models for details.`,
         "warning",
       );
     }
@@ -336,7 +337,7 @@ export class TroopModelsOverlayComponent implements Component {
         selected ? fg("accent", text) : fg("muted", text),
       description: (text) => fg("dim", text),
       cursor: fg("accent", "▸ "),
-      hint: (text) => fg("dim", text),
+      hint: () => "",
     };
 
     const cfg = loadGlobalConfig(this.userConfigOpts);
@@ -632,7 +633,11 @@ export class TroopModelsOverlayComponent implements Component {
       return;
     }
 
-    if (matchesKey(data, Key.enter) || matchesKey(data, Key.return)) {
+    if (
+      matchesKey(data, Key.enter) ||
+      matchesKey(data, Key.return) ||
+      data === " "
+    ) {
       this.openModelPicker(slot);
       return;
     }
@@ -664,30 +669,32 @@ export class TroopModelsOverlayComponent implements Component {
   }
 
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-    // Adjust y for header lines rendered above the active child component:
-    //   main settingsList: 2 (header + divider)
-    //   model_picker / reasoning_picker: 3 (header + divider + picker title)
-    //   custom_input: 4 (header + divider + title + hint)
+    // Adjust y for bordered box chrome above the active child component:
+    //   y=0 top border, y=1 session subtitle, y=2 divider
+    //   main settingsList: 3 (top border + subtitle + divider)
+    //   model_picker / reasoning_picker: 4 (top border + subtitle + divider + picker title)
+    //   custom_input: 5 (top border + subtitle + divider + title + hint)
+    const innerX = Math.max(0, event.x - 2);
     if (
       this.subView.kind === "model_picker" ||
       this.subView.kind === "reasoning_picker"
     ) {
-      const y = event.y - 3;
+      const y = event.y - 4;
       if (y < 0) return undefined;
-      const res = this.subView.list.handleMouse({ ...event, y });
+      const res = this.subView.list.handleMouse({ ...event, x: innerX, y });
       if (res) this.onRequestRender?.();
       return res;
     }
     if (this.subView.kind === "custom_input") {
-      const y = event.y - 4;
-      if (y < 0) return undefined;
-      const res = this.subView.input.handleMouse({ ...event, y });
+      const y = event.y - 5;
+      if (y !== 0) return undefined;
+      const res = this.subView.input.handleMouse({ ...event, x: innerX, y });
       if (res) this.onRequestRender?.();
       return res;
     }
-    const y = event.y - 2;
+    const y = event.y - 3;
     if (y < 0) return undefined;
-    const res = this.settingsList.handleMouse({ ...event, y });
+    const res = this.settingsList.handleMouse({ ...event, x: innerX, y });
     this.syncSelectedIndexFromSettingsList();
     if (res?.handled && event.button === "left" && event.type === "click") {
       this.openModelPicker(this.getSelectedSlot());
@@ -697,91 +704,144 @@ export class TroopModelsOverlayComponent implements Component {
     return res;
   }
 
+  private padOrClampToWidth(line: string, targetWidth: number): string {
+    const limit = Math.max(0, Math.floor(targetWidth));
+    if (limit === 0) return "";
+    const vw = visibleWidth(line);
+    if (vw === limit) return line;
+    if (vw < limit) return `${line}${" ".repeat(limit - vw)}`;
+    const truncated = truncateToWidth(line, limit, "…");
+    const tw = visibleWidth(truncated);
+    return tw < limit ? `${truncated}${" ".repeat(limit - tw)}` : truncated;
+  }
+
   render(width: number): string[] {
-    const safeWidth = Math.max(30, width);
-    const fg = (token: string, text: string): string =>
-      this.theme?.fg ? this.theme.fg(token, text) : text;
+    const safeWidth = Math.max(30, Math.floor(width));
+    const innerWidth = Math.max(10, safeWidth - 4);
+    const fg = (token: string, text: string): string => {
+      if (!this.theme?.fg) return text;
+      try {
+        return this.theme.fg(token, text);
+      } catch {
+        if (token === "borderMuted") {
+          try {
+            return this.theme.fg("dim", text);
+          } catch {
+            return text;
+          }
+        }
+        return text;
+      }
+    };
     const bold = (text: string): string =>
       this.theme?.bold ? this.theme.bold(text) : text;
 
-    const lines: string[] = [];
-    const headerTitle = bold(fg("accent", "pi-troop Models"));
+    const side = fg("borderMuted", "│");
+    const boxLine = (content: string): string =>
+      `${side} ${this.padOrClampToWidth(content, innerWidth)} ${side}`;
+    const divider = fg("borderMuted", `├${"─".repeat(Math.max(0, safeWidth - 2))}┤`);
+    const bottomBorder = fg(
+      "borderMuted",
+      `└${"─".repeat(Math.max(0, safeWidth - 2))}┘`,
+    );
+
+    const titlePlain = "pi-troop Models";
+    const fillCount = Math.max(1, safeWidth - 4 - visibleWidth(titlePlain) - 1);
+    const topBorder = this.padOrClampToWidth(
+      fg("borderMuted", "┌─ ") +
+        bold(fg("accent", titlePlain)) +
+        fg("borderMuted", ` ${"─".repeat(fillCount)}┐`),
+      safeWidth,
+    );
+
     const sessionSubtitle = this.sessionModel
       ? fg("dim", `Session: ${this.sessionModel}`)
       : fg("dim", "All roles inherit active session model by default");
-    lines.push(truncateToWidth(`${headerTitle}  ${sessionSubtitle}`, safeWidth));
-    lines.push(fg("borderMuted", "─".repeat(safeWidth)));
+
+    const lines: string[] = [topBorder, boxLine(sessionSubtitle), divider];
 
     if (this.subView.kind === "model_picker") {
       lines.push(
-        truncateToWidth(
-          bold(`Select model for ${this.subView.slot.label.trim()}`),
-          safeWidth,
-        ),
+        boxLine(bold(`Select model for ${this.subView.slot.label.trim()}`)),
       );
-      lines.push(...this.subView.list.render(safeWidth));
-      lines.push("");
+      for (const row of this.subView.list.render(innerWidth)) {
+        lines.push(boxLine(row));
+      }
+      lines.push(divider);
       lines.push(
-        truncateToWidth(
-          fg("dim", "[↑/↓ navigate]  [Enter choose]  [Esc back]"),
-          safeWidth,
-        ),
+        boxLine(fg("dim", "[↑/↓ navigate]  [Enter choose]  [Esc back]")),
       );
+      lines.push(bottomBorder);
       return lines;
     }
 
     if (this.subView.kind === "custom_input") {
       lines.push(
-        truncateToWidth(
-          bold(`Custom model for ${this.subView.slot.label.trim()}`),
-          safeWidth,
-        ),
+        boxLine(bold(`Custom model for ${this.subView.slot.label.trim()}`)),
       );
       lines.push(
-        truncateToWidth(
-          fg("dim", "Enter provider/model or provider/model:thinking (blank keeps current)"),
-          safeWidth,
+        boxLine(
+          fg(
+            "dim",
+            "Enter provider/model or provider/model:thinking (blank keeps current)",
+          ),
         ),
       );
-      lines.push(...this.subView.input.render(safeWidth));
-      if (this.subView.error) {
-        lines.push(truncateToWidth(fg("error", this.subView.error), safeWidth));
+      for (const row of this.subView.input.render(innerWidth)) {
+        lines.push(boxLine(row));
       }
-      lines.push("");
-      lines.push(truncateToWidth(fg("dim", "[Enter save]  [Esc cancel]"), safeWidth));
+      if (this.subView.error) {
+        lines.push(boxLine(fg("error", this.subView.error)));
+      }
+      lines.push(divider);
+      lines.push(boxLine(fg("dim", "[Enter save]  [Esc cancel]")));
+      lines.push(bottomBorder);
       return lines;
     }
 
     if (this.subView.kind === "reasoning_picker") {
       lines.push(
-        truncateToWidth(
-          bold(`Reasoning for ${this.subView.slot.label.trim()} (${this.subView.modelId})`),
-          safeWidth,
+        boxLine(
+          bold(
+            `Reasoning for ${this.subView.slot.label.trim()} (${this.subView.modelId})`,
+          ),
         ),
       );
-      lines.push(...this.subView.list.render(safeWidth));
-      lines.push("");
+      for (const row of this.subView.list.render(innerWidth)) {
+        lines.push(boxLine(row));
+      }
+      lines.push(divider);
       lines.push(
-        truncateToWidth(
+        boxLine(
           fg("dim", "[d/l/m/h/x/o quick-pick]  [Enter select]  [Esc back]"),
-          safeWidth,
         ),
       );
+      lines.push(bottomBorder);
       return lines;
     }
 
-    // Main SettingsList view
-    lines.push(...this.settingsList.render(safeWidth));
+    // Main SettingsList view — strip SettingsList's built-in trailing hint/blank lines
+    const rawSettingsLines = this.settingsList
+      .render(innerWidth)
+      .filter((line) => !/enter\/space to change/i.test(line));
+    while (
+      rawSettingsLines.length > 0 &&
+      rawSettingsLines[rawSettingsLines.length - 1]!.trim().length === 0
+    ) {
+      rawSettingsLines.pop();
+    }
+    for (const row of rawSettingsLines) {
+      lines.push(boxLine(row));
+    }
 
     if (this.statusNotice) {
-      lines.push("");
+      lines.push(boxLine(""));
       lines.push(
-        truncateToWidth(
+        boxLine(
           fg(
             this.statusNotice.isError ? "error" : "success",
             `  ${this.statusNotice.text}`,
           ),
-          safeWidth,
         ),
       );
     }
@@ -789,13 +849,14 @@ export class TroopModelsOverlayComponent implements Component {
     const canReason = this.canEditReasoningForSelectedSlot();
     const slot = this.getSelectedSlot();
     const hints = [
-      "[Enter select]",
+      "[Enter/Space select]",
       ...(canReason ? ["[r reasoning]"] : []),
       ...(slot.id !== "reset" ? ["[Backspace inherit]"] : []),
       "[Esc close]",
     ];
-    lines.push("");
-    lines.push(truncateToWidth(fg("dim", `  ${hints.join("  ")}`), safeWidth));
+    lines.push(divider);
+    lines.push(boxLine(fg("dim", hints.join("  "))));
+    lines.push(bottomBorder);
     return lines;
   }
 }

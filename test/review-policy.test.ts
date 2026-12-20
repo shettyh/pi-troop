@@ -125,9 +125,10 @@ describe("path classification helpers", () => {
     assert.equal(isSensitivePath("docs/docusaurus.config.js"), true);
   });
 
-  it("identifies sensitive paths while ignoring docs-only paths", () => {
+  it("identifies sensitive and contract paths while ignoring docs-only and test paths", () => {
     const sensitive = [
       "src/auth/login.ts",
+      "src/auth.ts",
       "src/auth/**",
       "src/security/policy.ts",
       "src/crypto/hash.ts",
@@ -139,6 +140,7 @@ describe("path classification helpers", () => {
       "src/shell-runner.ts",
       "src/lock.ts",
       "src/merge-queue.ts",
+      "src/merge/pipeline.ts",
       "src/controller/merge-pipeline.ts",
       "src/controller/recovery.ts",
       "src/config.ts",
@@ -154,12 +156,21 @@ describe("path classification helpers", () => {
       "src/format-utils.ts",
       "src/review-policy.ts",
       "test/math.test.ts",
+      "test/pipeline.test.ts",
+      "test/auth.test.ts",
+      "tests/security/lock.spec.ts",
+      "src/auth/login.test.ts",
       "docs/security.md",
       "README.md",
     ];
     for (const p of nonSensitive) {
       assert.equal(isSensitivePath(p), false, `expected non-sensitive: ${p}`);
     }
+
+    assert.equal(isContractPath("src/types.ts"), true);
+    assert.equal(isContractPath("src/schemas.ts"), true);
+    assert.equal(isContractPath("test/types.test.ts"), false);
+    assert.equal(isContractPath("test/schema.test.ts"), false);
   });
 });
 
@@ -486,6 +497,49 @@ describe("selectReviewLenses and formatReviewLensesForPrompt", () => {
     assert.deepEqual(benignWordsLenses, ["correctness"]);
   });
 
+  it("does not spuriously trigger concurrency or security lenses from test file paths or test diff content", () => {
+    const testPipelineLenses = selectReviewLenses({
+      changedFiles: ["src/math.ts", "test/pipeline.test.ts"],
+      ownedPaths: ["src/math.ts", "test/pipeline.test.ts"],
+      diffText: [
+        makeFileDiff("src/math.ts", ["const total = a + b;", "return total;"]),
+        makeFileDiff("test/pipeline.test.ts", [
+          'it("runs synchronous pipeline worker queue check", () => {',
+          "  assert.equal(add(1, 2), 3);",
+          "});",
+        ]),
+      ].join(""),
+      hasProdChanges: true,
+      hasTestChanges: true,
+    });
+    assert.deepEqual(testPipelineLenses, ["correctness"]);
+
+    const testAuthLenses = selectReviewLenses({
+      changedFiles: ["src/math.ts", "test/auth.test.ts"],
+      ownedPaths: ["src/math.ts", "test/auth.test.ts"],
+      diffText: [
+        makeFileDiff("src/math.ts", ["const total = a + b;"]),
+        makeFileDiff("test/auth.test.ts", [
+          'const fakeToken = "abc";',
+          'const note = "execSync password check";',
+          "assert.ok(fakeToken);",
+        ]),
+      ].join(""),
+      hasProdChanges: true,
+      hasTestChanges: true,
+    });
+    assert.deepEqual(testAuthLenses, ["correctness"]);
+
+    // Raw snippet fallback without diff headers still detects concurrency/security content
+    const rawSnippetLenses = selectReviewLenses({
+      changedFiles: ["src/runner.ts"],
+      diffText: "await withLock(() => runJob());",
+      hasProdChanges: true,
+      hasTestChanges: true,
+    });
+    assert.deepEqual(rawSnippetLenses, ["concurrency"]);
+  });
+
   it("selects test_gaps lens for >= 25 prod lines without tests, medium/high-risk final review, or edge-case criteria without tests", () => {
     const belowThreshold = selectReviewLenses({
       changedFiles: ["src/math.ts"],
@@ -674,7 +728,7 @@ describe("evaluatePerTaskReviewGate", () => {
     assert.deepEqual(decision.lenses, ["correctness"]);
   });
 
-  it("trigger 3: sensitive_path via changedFiles or taskOwnedPaths", () => {
+  it("trigger 3: sensitive_path via changedFiles or taskOwnedPaths (excluding test paths)", () => {
     const viaChangedFile = evaluatePerTaskReviewGate(
       makeBaseAdaptiveInput({
         taskOwnedPaths: ["src/**"],
@@ -695,6 +749,18 @@ describe("evaluatePerTaskReviewGate", () => {
     assert.equal(viaOwnedPaths.shouldReview, true);
     assert.deepEqual(viaOwnedPaths.reasons, ["sensitive_path"]);
     assert.deepEqual(viaOwnedPaths.lenses, ["security"]);
+
+    const testPathOnly = evaluatePerTaskReviewGate(
+      makeBaseAdaptiveInput({
+        taskOwnedPaths: ["src/math.ts", "test/pipeline.test.ts", "test/auth.test.ts"],
+        diffText: [
+          makeFileDiff("src/math.ts", ["const x = a + b;"]),
+          makeFileDiff("test/pipeline.test.ts", ["assert.equal(add(1, 2), 3);"]),
+        ].join(""),
+      }),
+    );
+    assert.equal(testPathOnly.shouldReview, false);
+    assert.deepEqual(testPathOnly.reasons, ["low_risk_clean_pass"]);
   });
 
   it("trigger 4: skip_per_merge_verify", () => {
@@ -733,29 +799,30 @@ describe("evaluatePerTaskReviewGate", () => {
     assert.deepEqual(aboveBoundary.reasons, ["no_deterministic_verify"]);
   });
 
-  it("trigger 6: large_diff respects > 120 total lines, > 4 files, and > 60 deleted lines boundaries", () => {
-    const atLineBoundary = evaluatePerTaskReviewGate(
-      makeBaseAdaptiveInput({
-        diffText: [
-          makeFileDiff("src/math.ts", makeRepeatedLines(119)),
-          makeFileDiff("test/math.test.ts", ["assert.ok(true);"]),
-        ].join(""),
-      }),
-    );
-    assert.equal(atLineBoundary.metrics.totalChangedLines, 120);
-    assert.equal(atLineBoundary.shouldReview, false);
-
-    const overLineBoundary = evaluatePerTaskReviewGate(
+  it("trigger 6: large_diff respects > 120 prod lines (ignoring test lines), > 4 files, and > 60 prod deleted lines boundaries", () => {
+    const atProdLineBoundaryWithLargeTests = evaluatePerTaskReviewGate(
       makeBaseAdaptiveInput({
         diffText: [
           makeFileDiff("src/math.ts", makeRepeatedLines(120)),
+          makeFileDiff("test/math.test.ts", makeRepeatedLines(100, "assert.equal(1, 1); // t")),
+        ].join(""),
+      }),
+    );
+    assert.equal(atProdLineBoundaryWithLargeTests.metrics.totalChangedLines, 220);
+    assert.equal(atProdLineBoundaryWithLargeTests.shouldReview, false);
+    assert.deepEqual(atProdLineBoundaryWithLargeTests.reasons, ["low_risk_clean_pass"]);
+
+    const overProdLineBoundary = evaluatePerTaskReviewGate(
+      makeBaseAdaptiveInput({
+        diffText: [
+          makeFileDiff("src/math.ts", makeRepeatedLines(121)),
           makeFileDiff("test/math.test.ts", ["assert.ok(true);"]),
         ].join(""),
       }),
     );
-    assert.equal(overLineBoundary.metrics.totalChangedLines, 121);
-    assert.equal(overLineBoundary.shouldReview, true);
-    assert.deepEqual(overLineBoundary.reasons, ["large_diff"]);
+    assert.equal(overProdLineBoundary.metrics.totalChangedLines, 122);
+    assert.equal(overProdLineBoundary.shouldReview, true);
+    assert.deepEqual(overProdLineBoundary.reasons, ["large_diff"]);
 
     const atFileBoundary = evaluatePerTaskReviewGate(
       makeBaseAdaptiveInput({
@@ -785,16 +852,16 @@ describe("evaluatePerTaskReviewGate", () => {
     assert.equal(overFileBoundary.shouldReview, true);
     assert.deepEqual(overFileBoundary.reasons, ["large_diff"]);
 
-    const atDeleteBoundary = evaluatePerTaskReviewGate(
+    const atDeleteBoundaryWithTestDeletes = evaluatePerTaskReviewGate(
       makeBaseAdaptiveInput({
         diffText: [
           makeFileDiff("src/math.ts", ["const keep = 1;"], makeRepeatedLines(60)),
-          makeFileDiff("test/math.test.ts", ["assert.ok(true);"]),
+          makeFileDiff("test/math.test.ts", ["assert.ok(true);"], makeRepeatedLines(80, "oldTest")),
         ].join(""),
       }),
     );
-    assert.equal(atDeleteBoundary.metrics.deletedLines, 60);
-    assert.equal(atDeleteBoundary.shouldReview, false);
+    assert.equal(atDeleteBoundaryWithTestDeletes.metrics.deletedLines, 140);
+    assert.equal(atDeleteBoundaryWithTestDeletes.shouldReview, false);
 
     const overDeleteBoundary = evaluatePerTaskReviewGate(
       makeBaseAdaptiveInput({
@@ -959,6 +1026,144 @@ describe("evaluatePerTaskReviewGate", () => {
     assert.equal(codeUnderDocs.shouldReview, true);
     assert.ok(codeUnderDocs.reasons.includes("sensitive_path"));
     assert.ok(codeUnderDocs.lenses.includes("security"));
+  });
+
+  it("defers leaf contract-mentioned modules when finalAdversarialReviewEnabled is true and tests + verify ran, while keeping strict triggers", () => {
+    const contractsMarkdown = [
+      "## Frozen Contract",
+      "- `src/collectors/counter.ts` exports `incrementCounter`.",
+      "- `src/types.ts` defines shared `CounterState`.",
+      "- `src/schemas.ts` validates payloads.",
+    ].join("\n");
+
+    const leafDiff = [
+      makeFileDiff("src/collectors/counter.ts", [
+        "export function incrementCounter(n: number) {",
+        "  return n + 1;",
+        "}",
+      ]),
+      makeFileDiff("test/collectors/counter.test.ts", [
+        "assert.equal(incrementCounter(1), 2);",
+      ]),
+    ].join("");
+
+    // Verified + tested leaf module with finalAdversarialReviewEnabled -> fast path!
+    const deferredLeaf = evaluatePerTaskReviewGate(
+      makeBaseAdaptiveInput({
+        finalAdversarialReviewEnabled: true,
+        contractsMarkdown,
+        taskOwnedPaths: [
+          "src/collectors/counter.ts",
+          "test/collectors/counter.test.ts",
+        ],
+        perMergeVerifyCommandsRan: 1,
+        diffText: leafDiff,
+      }),
+    );
+    assert.equal(deferredLeaf.shouldReview, false);
+    assert.deepEqual(deferredLeaf.reasons, ["low_risk_clean_pass"]);
+
+    // Backwards compatibility: when finalAdversarialReviewEnabled is false/omitted, still triggers
+    const nonDeferredLeaf = evaluatePerTaskReviewGate(
+      makeBaseAdaptiveInput({
+        finalAdversarialReviewEnabled: false,
+        contractsMarkdown,
+        taskOwnedPaths: [
+          "src/collectors/counter.ts",
+          "test/collectors/counter.test.ts",
+        ],
+        perMergeVerifyCommandsRan: 1,
+        diffText: leafDiff,
+      }),
+    );
+    assert.equal(nonDeferredLeaf.shouldReview, true);
+    assert.deepEqual(nonDeferredLeaf.reasons, ["contract_surface_change"]);
+
+    // Unverified leaf module (perMergeVerifyCommandsRan === 0) STILL triggers
+    const unverifiedLeaf = evaluatePerTaskReviewGate(
+      makeBaseAdaptiveInput({
+        finalAdversarialReviewEnabled: true,
+        contractsMarkdown,
+        taskOwnedPaths: [
+          "src/collectors/counter.ts",
+          "test/collectors/counter.test.ts",
+        ],
+        perMergeVerifyCommandsRan: 0,
+        diffText: leafDiff,
+      }),
+    );
+    assert.equal(unverifiedLeaf.shouldReview, true);
+    assert.ok(unverifiedLeaf.reasons.includes("contract_surface_change"));
+
+    // Untested leaf module (!hasTestChanges) STILL triggers
+    const untestedLeaf = evaluatePerTaskReviewGate(
+      makeBaseAdaptiveInput({
+        finalAdversarialReviewEnabled: true,
+        contractsMarkdown,
+        taskOwnedPaths: ["src/collectors/counter.ts"],
+        perMergeVerifyCommandsRan: 1,
+        diffText: makeFileDiff("src/collectors/counter.ts", [
+          "export function incrementCounter(n: number) { return n + 1; }",
+        ]),
+      }),
+    );
+    assert.equal(untestedLeaf.shouldReview, true);
+    assert.ok(untestedLeaf.reasons.includes("contract_surface_change"));
+
+    // Contract path files (src/types.ts, src/schemas.ts) STILL trigger immediately even with tests + verify
+    const typesEdit = evaluatePerTaskReviewGate(
+      makeBaseAdaptiveInput({
+        finalAdversarialReviewEnabled: true,
+        contractsMarkdown,
+        taskOwnedPaths: ["src/types.ts", "test/types.test.ts"],
+        perMergeVerifyCommandsRan: 1,
+        diffText: [
+          makeFileDiff("src/types.ts", ["  count: number;"]),
+          makeFileDiff("test/types.test.ts", ["assert.ok(true);"]),
+        ].join(""),
+      }),
+    );
+    assert.equal(typesEdit.shouldReview, true);
+    assert.deepEqual(typesEdit.reasons, ["contract_surface_change"]);
+
+    const schemasEdit = evaluatePerTaskReviewGate(
+      makeBaseAdaptiveInput({
+        finalAdversarialReviewEnabled: true,
+        contractsMarkdown,
+        taskOwnedPaths: ["src/schemas.ts", "test/schemas.test.ts"],
+        perMergeVerifyCommandsRan: 1,
+        diffText: [
+          makeFileDiff("src/schemas.ts", ["  strict: true,"]),
+          makeFileDiff("test/schemas.test.ts", ["assert.ok(true);"]),
+        ].join(""),
+      }),
+    );
+    assert.equal(schemasEdit.shouldReview, true);
+    assert.deepEqual(schemasEdit.reasons, ["contract_surface_change"]);
+
+    // Renamed prod file referenced in contractsMarkdown STILL triggers even with tests + verify
+    const renamedLeaf = evaluatePerTaskReviewGate(
+      makeBaseAdaptiveInput({
+        finalAdversarialReviewEnabled: true,
+        contractsMarkdown,
+        taskOwnedPaths: [
+          "src/collectors/**",
+          "test/collectors/counter.test.ts",
+        ],
+        perMergeVerifyCommandsRan: 1,
+        diffText: [
+          "diff --git a/src/collectors/counter.ts b/src/collectors/v2-counter.ts",
+          "similarity index 100%",
+          "rename from src/collectors/counter.ts",
+          "rename to src/collectors/v2-counter.ts",
+          makeFileDiff("test/collectors/counter.test.ts", [
+            "assert.equal(incrementCounter(1), 2);",
+          ]),
+        ].join("\n"),
+      }),
+    );
+    assert.equal(renamedLeaf.shouldReview, true);
+    assert.ok(renamedLeaf.reasons.includes("contract_surface_change"));
   });
 
   it("collects all matching adaptive triggers and selects up to 3 focused lenses", () => {

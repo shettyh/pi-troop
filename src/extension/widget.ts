@@ -346,6 +346,13 @@ function shortPauseLabel(reason: PauseReason | undefined): string {
   }
 }
 
+function isAutonomousTriagePause(snapshot: TroopStatusSnapshotLike): boolean {
+  return (
+    snapshot.run.status === "paused" &&
+    snapshot.triageContext?.humanDecisionRequired === false
+  );
+}
+
 function buildPauseAttentionText(
   snapshot: TroopStatusSnapshotLike,
 ): string {
@@ -360,18 +367,18 @@ function buildPauseAttentionText(
     case "setup_required":
       return "worktree setup required — fix repo dependencies & resume, or /troop stop";
     case "proposal_review":
-      return `${pluralize(Math.max(1, pendingProposals), "pending proposal")} — review in chat via troop_update`;
+      return `${pluralize(Math.max(1, pendingProposals), "pending proposal")} — ask Pi to review in chat`;
     case "contract_amendment":
-      return `${pluralize(Math.max(1, pendingBlockers), "contract blocker")} — inspect & amend via troop_update`;
+      return `${pluralize(Math.max(1, pendingBlockers), "contract blocker")} — ask Pi to review & amend in chat`;
     case "task_failed":
-      return "task failed — /troop status or remediate via troop_update";
+      return "task failed — ask Pi to retry or fix";
     case "verifier_error":
     case "verifier_escalation":
-      return "verifier requires attention — /troop status or remediate via troop_update";
+      return "verifier requires attention — ask Pi to review or fix";
     case "final_verify_failed":
-      return "final verification failed — /troop status or remediate via troop_update";
+      return "final verification failed — ask Pi to retry or fix";
     case "integrity_error":
-      return "integration branch diverged externally — /troop status or /troop diff to inspect";
+      return "integration branch diverged externally — ask Pi to inspect diff";
     case "recovered":
       return "recovered after reload — ask Pi to resume or /troop stop";
     case "user":
@@ -420,7 +427,7 @@ function resolveDotTone(
       return "accent";
     }
     case "paused":
-      return "warning";
+      return isAutonomousTriagePause(snapshot) ? "accent" : "warning";
     case "failed":
       return "error";
     case "completed":
@@ -538,9 +545,16 @@ function buildSummarySegments(
 
     case "paused": {
       const label = shortPauseLabel(run.pauseReason);
-      const pausePrefix = label === "paused" ? "paused" : `paused: ${label}`;
+      const autoTriaging = isAutonomousTriagePause(snapshot);
+      const pausePrefix = autoTriaging
+        ? label === "paused"
+          ? "auto-triaging…"
+          : `auto-triaging: ${label}`
+        : label === "paused"
+          ? "paused"
+          : `paused: ${label}`;
       const groups: StyledSegment[][] = [
-        [{ text: pausePrefix, tone: "warning" }],
+        [{ text: pausePrefix, tone: autoTriaging ? "accent" : "warning" }],
       ];
       if (counts.total > 0) {
         groups.push([
@@ -570,7 +584,7 @@ function buildSummarySegments(
           [{ text: `${ratioPrefix}landed`, tone: "success" }],
           [
             {
-              text: "/troop undo",
+              text: "ask Pi to undo",
               tone: "muted",
             },
           ],
@@ -583,14 +597,14 @@ function buildSummarySegments(
         );
         const groups: StyledSegment[][] = [
           [{ text: `${ratioPrefix}on ${branch}`, tone: "warning" }],
-          [{ text: "/troop diff or ask in chat", tone: "muted" }],
+          [{ text: "ask Pi for diff or apply", tone: "muted" }],
         ];
         return joinWithDot(groups);
       }
       if (landing?.status === "failed") {
         const groups: StyledSegment[][] = [
           [{ text: `${ratioPrefix}auto-apply failed`, tone: "error" }],
-          [{ text: "/troop diff or ask in chat", tone: "muted" }],
+          [{ text: "ask Pi for diff or apply", tone: "muted" }],
         ];
         return joinWithDot(groups);
       }
@@ -600,7 +614,7 @@ function buildSummarySegments(
         );
         const groups: StyledSegment[][] = [
           [{ text: `${ratioPrefix}ready on ${branch}`, tone: "warning" }],
-          [{ text: "/troop diff or ask in chat", tone: "muted" }],
+          [{ text: "ask Pi for diff or apply", tone: "muted" }],
         ];
         return joinWithDot(groups);
       }
@@ -614,7 +628,7 @@ function buildSummarySegments(
         [{ text: `${ratioPrefix}done`, tone: "success" }],
         [
           {
-            text: "/troop diff",
+            text: "ask Pi for diff",
             tone: "muted",
           },
         ],
@@ -745,8 +759,8 @@ function resolveActivePhaseSummary(tasks: readonly TaskNode[]): string | undefin
 
 interface AttentionRow {
   kind: "attention";
-  glyph: "⚠" | "✗";
-  tone: "warning" | "error";
+  glyph: "⚠" | "✗" | "◆";
+  tone: "warning" | "error" | "accent" | "muted";
   text: string;
 }
 
@@ -939,7 +953,7 @@ function buildTreeRows(
         kind: "attention",
         glyph: "⚠",
         tone: "warning",
-        text: `${pluralize(pendingBlockers, "contract blocker")} — review via troop_update`,
+        text: `${pluralize(pendingBlockers, "contract blocker")} — ask Pi to review in chat`,
       });
     }
     if (pendingProposals > 0 && run.config.proposalPolicy !== "auto_admit") {
@@ -947,7 +961,7 @@ function buildTreeRows(
         kind: "attention",
         glyph: "⚠",
         tone: "warning",
-        text: `${pluralize(pendingProposals, "pending proposal")} — review via troop_update`,
+        text: `${pluralize(pendingProposals, "pending proposal")} — ask Pi to review in chat`,
       });
     }
 
@@ -959,13 +973,25 @@ function buildTreeRows(
   }
 
   if (run.status === "paused") {
+    const autoTriaging = isAutonomousTriagePause(snapshot);
+    const pauseLabel = shortPauseLabel(run.pauseReason);
     const rows: TreeRow[] = [
-      {
-        kind: "attention",
-        glyph: "⚠",
-        tone: "warning",
-        text: buildPauseAttentionText(snapshot),
-      },
+      autoTriaging
+        ? {
+            kind: "attention",
+            glyph: "◆",
+            tone: "accent",
+            text:
+              pauseLabel === "paused"
+                ? "auto-triaging…"
+                : `auto-triaging ${pauseLabel}…`,
+          }
+        : {
+            kind: "attention",
+            glyph: "⚠",
+            tone: "warning",
+            text: buildPauseAttentionText(snapshot),
+          },
     ];
     const diag = snapshot.lastDiagnostic
       ? sanitizeInline(snapshot.lastDiagnostic)
@@ -979,12 +1005,11 @@ function buildTreeRows(
         : undefined;
       const cleanId = target ? sanitizeInline(target.id) : "";
       const prefix = cleanId ? `${cleanId} — ` : "";
-      const suffix = cleanId ? ` (/troop status ${cleanId})` : "";
       rows.push({
         kind: "attention",
         glyph: "✗",
-        tone: "error",
-        text: `${prefix}${diag}${suffix}`,
+        tone: autoTriaging ? "muted" : "error",
+        text: `${prefix}${diag}`,
       });
     }
     if (activeAgents.length > 0) {
@@ -1008,15 +1033,12 @@ function buildTreeRows(
       const prefix = cleanId
         ? `${cleanId}${cleanTitle ? ` · ${cleanTitle}` : ""} — `
         : "";
-      const suffix = cleanId
-        ? ` (/troop status ${cleanId})`
-        : " (/troop status)";
       return [
         {
           kind: "attention",
           glyph: "✗",
           tone: "error",
-          text: `${prefix}${diag}${suffix}`,
+          text: `${prefix}${diag}`,
         },
       ];
     }
@@ -1028,7 +1050,7 @@ function buildTreeRows(
           kind: "attention" as const,
           glyph: "✗" as const,
           tone: "error" as const,
-          text: `${cleanId}${cleanTitle ? ` · ${cleanTitle}` : ""} failed — /troop status ${cleanId}`,
+          text: `${cleanId}${cleanTitle ? ` · ${cleanTitle}` : ""} failed — ask Pi to retry or fix`,
         };
       });
     }
@@ -1037,7 +1059,7 @@ function buildTreeRows(
         kind: "attention",
         glyph: "✗",
         tone: "error",
-        text: "Run failed — /troop status for details",
+        text: "Run failed — ask Pi for details",
       },
     ];
   }
@@ -2359,14 +2381,31 @@ export class TroopTreeWidget implements Component, Focusable {
     }
 
     // Compact unfocused mode
-    const hint = this.cachedNodes.length > 0 ? "↓ tree" : undefined;
-    lines.push(this.renderRootLine(width, nowMs, hint));
-    this.renderedRowTargets.push({ kind: "root" });
-
     const snap =
       this.snapshot && this.snapshot.run.status !== "aborted"
         ? this.snapshot
         : null;
+    const hasActiveScouts = this.scouts.some(
+      (s) => s.status === "running" || s.status === "queued",
+    );
+    const hasActiveRunAgents = Boolean(
+      snap &&
+        (snap.activeWorkers > 0 ||
+          Boolean(snap.activeVerifyingTaskId) ||
+          snap.run.status === "verifying_final" ||
+          snap.tasks.some(
+            (t) => t.status === "running" || t.status === "verifying",
+          )),
+    );
+    const hasLiveAgents = hasActiveScouts || hasActiveRunAgents;
+    const hint =
+      this.cachedNodes.length > 0
+        ? hasLiveAgents
+          ? ["Alt+T tree", "Alt+T"]
+          : ["↓ / Alt+T tree", "Alt+T tree", "↓ tree"]
+        : undefined;
+    lines.push(this.renderRootLine(width, nowMs, hint));
+    this.renderedRowTargets.push({ kind: "root" });
 
     if (!snap) {
       // Pre-dispatch scouting mode: show active/recent scout rows directly.

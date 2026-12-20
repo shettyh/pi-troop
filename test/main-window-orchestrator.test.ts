@@ -19,13 +19,18 @@ import { resolveRunConfig } from "../src/config.ts";
 import { TroopController } from "../src/controller.ts";
 import { evaluateSwarmWorthiness } from "../src/dag.ts";
 import { buildWakeupContent } from "../src/extension/completion.ts";
-import { isPromptRelatedToRecentWave } from "../src/extension/orchestrator-tools.ts";
+import {
+  buildTroopOrchestratorContext,
+  isPromptRelatedToRecentWave,
+  resolveAutoVerifyCommandsForRepo,
+} from "../src/extension/orchestrator-tools.ts";
 import {
   TROOP_MILESTONE_ENTRY_TYPE,
   TROOP_WAKEUP_MESSAGE_TYPE,
   type TroopMilestoneData,
 } from "../src/extension/scrollback.ts";
 import {
+  buildTroopRepoContextFooter,
   executeTroopScout,
   type TroopScoutProgressUpdate,
 } from "../src/extension/scout-tool.ts";
@@ -47,7 +52,7 @@ import type {
   TaskNode,
   TroopStatusSnapshot,
 } from "../src/types.ts";
-import { saveGlobalConfig } from "../src/user-config.ts";
+import { loadEffectiveConfig, saveGlobalConfig } from "../src/user-config.ts";
 import { WorktreeManager } from "../src/worktree.ts";
 
 function git(cwd: string, args: string[]): string {
@@ -2504,5 +2509,173 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
     await fakePi.emitEvent("agent_end", { messages: [] }, ctx);
     await fakePi.callTool("troop_update", { retryTasks: [{ taskId: "t1" }] }, ctx);
     assert.equal(capturedAutonomous[1], false);
+  });
+
+  it("registers non-empty promptGuidelines on troop_scout and troop_dispatch while keeping idle before_agent_start context undefined", () => {
+    const fakePi = makeFakePi();
+    const ext = createPiTroopExtension({
+      resolveRepoRoot: () => null,
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => null,
+      openLatestRun: async () => null,
+    });
+    ext(fakePi.pi);
+
+    const scoutTool = fakePi.tools.get("troop_scout");
+    const dispatchTool = fakePi.tools.get("troop_dispatch");
+    assert.ok(scoutTool);
+    assert.ok(dispatchTool);
+    assert.ok(
+      Array.isArray(scoutTool.promptGuidelines) &&
+        scoutTool.promptGuidelines.length > 0,
+    );
+    assert.ok(
+      Array.isArray(dispatchTool.promptGuidelines) &&
+        dispatchTool.promptGuidelines.length > 0,
+    );
+    assert.match(scoutTool.promptGuidelines.join("\n"), /troop_scout/);
+    assert.match(dispatchTool.promptGuidelines.join("\n"), /troop_dispatch/);
+    assert.match(
+      dispatchTool.promptGuidelines.join("\n"),
+      /2\+ independent parallelizable/,
+    );
+    assert.equal(buildTroopOrchestratorContext(null, null), undefined);
+  });
+
+  it("promotes non-slow final test commands to perMerge when no typecheck/lint exists, respects slowCommands demotion, and reports both in buildTroopRepoContextFooter", () => {
+    const testOnlyRepo = makeTempDir("pi-troop-verify-testonly-");
+    initGitRepo(testOnlyRepo);
+    fs.writeFileSync(
+      path.join(testOnlyRepo, "package.json"),
+      JSON.stringify({ name: "test-only", scripts: { test: "node --test" } }),
+      "utf8",
+    );
+
+    // 1. Test-only repo promotes fast `npm test` into perMerge
+    const promoted = resolveAutoVerifyCommandsForRepo(testOnlyRepo);
+    assert.deepEqual(promoted.perMerge, ["npm test"]);
+    assert.deepEqual(promoted.final, ["npm test"]);
+
+    const effective = loadEffectiveConfig({
+      env: { PI_TROOP_GLOBAL_CONFIG: process.env.PI_TROOP_GLOBAL_CONFIG },
+    });
+    const promotedFooter = buildTroopRepoContextFooter(testOnlyRepo, effective);
+    assert.match(
+      promotedFooter,
+      /Verify commands: perMerge=npm test \(auto-detected\) \| final=npm test \(auto-detected\)/,
+    );
+
+    // 2. RepoMemory slowCommands demotes `npm test` back out of perMerge to final-only
+    updateRepoMemoryFromRun(testOnlyRepo, {
+      run: {
+        status: "completed",
+        config: {
+          perMergeVerifyCommands: ["npm test"],
+          finalVerifyCommands: ["npm test"],
+        },
+      },
+      tasks: [
+        {
+          id: "t1",
+          title: "Task 1",
+          status: "integrated",
+          ownedPaths: ["src/base.ts"],
+          dependsOn: [],
+          attempts: [{ outcome: "integrated", summary: "ok" }],
+        },
+      ],
+      blackboard: [],
+      events: [
+        {
+          type: "verify_command_finished",
+          phase: "per_merge",
+          command: "npm test",
+          exitCode: 0,
+          durationMs: 40_000,
+        },
+      ],
+    });
+    const demoted = resolveAutoVerifyCommandsForRepo(testOnlyRepo);
+    assert.deepEqual(demoted.perMerge, []);
+    assert.deepEqual(demoted.final, ["npm test"]);
+
+    const demotedFooter = buildTroopRepoContextFooter(testOnlyRepo, effective);
+    assert.match(
+      demotedFooter,
+      /Verify commands: perMerge=\(none detected\) \| final=npm test \(auto-detected\)/,
+    );
+
+    // 3. Repo with typecheck keeps perMerge as typecheck only (does not promote npm test)
+    const typedRepo = makeTempDir("pi-troop-verify-typed-");
+    initGitRepo(typedRepo);
+    fs.writeFileSync(
+      path.join(typedRepo, "package.json"),
+      JSON.stringify({
+        name: "typed-repo",
+        scripts: { typecheck: "tsc --noEmit", test: "node --test" },
+      }),
+      "utf8",
+    );
+    const typed = resolveAutoVerifyCommandsForRepo(typedRepo);
+    assert.deepEqual(typed.perMerge, ["npm run typecheck"]);
+    assert.deepEqual(typed.final, ["npm run typecheck", "npm test"]);
+
+    const typedFooter = buildTroopRepoContextFooter(typedRepo, effective);
+    assert.match(
+      typedFooter,
+      /Verify commands: perMerge=npm run typecheck \(auto-detected\) \| final=npm run typecheck ; npm test \(auto-detected\)/,
+    );
+  });
+
+  it("instructs autonomous triage wakeups to keep remediation tasks minimal and strictly scoped to cited blockers", () => {
+    const pausedRun: SwarmRun = {
+      schemaVersion: 1,
+      id: "run-triage-scope",
+      goal: "Fix verify blocker",
+      baseCommit: "11111111",
+      integrationBranch: "troop/run-triage-scope/integration",
+      expectedIntegrationSha: "11111111",
+      contractVersion: 1,
+      contractSha256: "abc",
+      status: "paused",
+      pauseReason: "final_verify_failed",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      config: resolveRunConfig(),
+      budget: { spawnsUsed: 2, inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0.1 },
+    };
+    const snap: TroopStatusSnapshot = {
+      run: pausedRun,
+      tasks: [],
+      blackboardCount: 0,
+      contractsMarkdown: "# C",
+      activeWorkers: 0,
+      mergeQueueDepth: 0,
+      triageContext: {
+        pauseReason: "final_verify_failed",
+        remediationsUsed: 1,
+        remediationsRemaining: 2,
+        maxAutoRemediations: 3,
+        amendmentsUsed: 1,
+        amendmentsRemaining: 1,
+        maxAutoAmendments: 2,
+        stagnated: false,
+        humanDecisionRequired: false,
+        failedTasks: [],
+        pendingContractBlockers: [],
+      },
+    };
+    const wakeup = buildWakeupContent(snap, {
+      runId: pausedRun.id,
+      goal: pausedRun.goal,
+      status: "paused",
+      pauseReason: "final_verify_failed",
+    });
+    assert.match(wakeup, /AUTONOMOUS TRIAGE/);
+    assert.match(
+      wakeup,
+      /minimal and strictly scoped to the cited concrete blockers/i,
+    );
   });
 });

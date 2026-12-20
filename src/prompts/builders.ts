@@ -15,6 +15,83 @@ const MAX_PROMPT_BLACKBOARD_ENTRIES = 20;
 const MAX_PROMPT_DIFF_CHARS = 64_000;
 const MAX_PROMPT_SNIPPET_CHARS = 8_000;
 const MAX_PROPOSALS_PER_ATTEMPT = 4;
+const MAX_VERIFY_SUMMARY_CHARS = 140;
+const MAX_HANDOFF_NOTES_PER_TASK = 5;
+
+const HANDOFF_BLACKBOARD_KINDS: ReadonlySet<BlackboardEntry["kind"]> = new Set([
+  "interface_note",
+  "decision",
+  "discovery",
+]);
+
+export interface PassedVerifyCommandSummary {
+  command: string;
+  durationMs?: number;
+  summary?: string;
+}
+
+function formatPassedVerifyCommandsSection(
+  commands: readonly PassedVerifyCommandSummary[] | undefined,
+): string | null {
+  if (!commands || commands.length === 0) return null;
+  const lines: string[] = [];
+  for (const cmd of commands) {
+    const trimmedCmd = cmd.command.trim();
+    if (!trimmedCmd) continue;
+    const durationPart =
+      cmd.durationMs !== undefined ? ` (${Math.round(cmd.durationMs)}ms)` : "";
+    const rawSummary = cmd.summary?.replace(/\s+/g, " ").trim();
+    const summaryPart = rawSummary
+      ? ` — ${
+          rawSummary.length > MAX_VERIFY_SUMMARY_CHARS
+            ? `${rawSummary.slice(0, MAX_VERIFY_SUMMARY_CHARS - 3)}...`
+            : rawSummary
+        }`
+      : "";
+    lines.push(`- \`${trimmedCmd}\` — exit 0${durationPart}${summaryPart}`);
+  }
+  if (lines.length === 0) return null;
+  return [
+    "## Deterministic Verification Already Passed (Controller-Executed)",
+    "The controller already executed these deterministic checks on this exact commit and all exited 0. Trust these passing results unless the diff genuinely misses required behavior or tests are clearly vacuous/broken:",
+    ...lines,
+  ].join("\n");
+}
+
+function buildUpstreamDependencyHandoffsSection(
+  task: TaskNode,
+  allTasks: readonly TaskNode[],
+  blackboardEntries: readonly BlackboardEntry[],
+): string | null {
+  if (task.dependsOn.length === 0) return null;
+  const depSet = new Set(task.dependsOn);
+  const integratedDeps = allTasks.filter(
+    (t) => depSet.has(t.id) && t.status === "integrated",
+  );
+  if (integratedDeps.length === 0) return null;
+
+  const lines: string[] = [];
+  for (const dep of integratedDeps) {
+    const owned = dep.ownedPaths.map((p) => `\`${p}\``).join(", ");
+    lines.push(`- **${dep.id}** — ${dep.title} | owned: ${owned}`);
+    const notes = blackboardEntries
+      .filter(
+        (e) =>
+          e.status === "committed" &&
+          e.taskId === dep.id &&
+          HANDOFF_BLACKBOARD_KINDS.has(e.kind),
+      )
+      .slice(-MAX_HANDOFF_NOTES_PER_TASK);
+    for (const note of notes) {
+      const pathsSuffix =
+        note.paths && note.paths.length > 0
+          ? ` [${note.paths.join(", ")}]`
+          : "";
+      lines.push(`  - (${note.kind}) ${note.summary}${pathsSuffix}`);
+    }
+  }
+  return `## Upstream Dependency Handoffs\n${lines.join("\n")}`;
+}
 
 function truncateText(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
@@ -402,6 +479,15 @@ export function buildWorkerPrompt(input: WorkerPromptInput): string {
   }
   sections.push(taskLines.join("\n\n"));
 
+  const upstreamHandoffsSection = buildUpstreamDependencyHandoffsSection(
+    task,
+    allTasks,
+    blackboardEntries,
+  );
+  if (upstreamHandoffsSection) {
+    sections.push(upstreamHandoffsSection);
+  }
+
   const siblings = allTasks.filter((t) => t.id !== task.id);
   if (siblings.length > 0) {
     sections.push(
@@ -474,6 +560,7 @@ export interface VerifierPromptInput {
   schemaFeedback?: string;
   pendingProposals?: readonly ProposedTask[];
   reviewLenses?: readonly ReviewLens[];
+  passedVerifyCommands?: readonly PassedVerifyCommandSummary[];
 }
 
 function formatProposalForVerifier(proposal: ProposedTask): string {
@@ -498,12 +585,6 @@ export function buildVerifierPrompt(input: VerifierPromptInput): string {
   const { run, task, contractsMarkdown, allTasks, blackboardEntries, diffText } =
     input;
   const sections: string[] = [];
-
-  if (input.schemaFeedback?.trim()) {
-    sections.push(
-      `# Schema / Scope Validation Retry\nYour previous VerifierVerdict failed validation:\n${input.schemaFeedback.trim()}\n\nReturn a strictly valid VerifierVerdict JSON object.`,
-    );
-  }
 
   sections.push(
     `# Frozen Contract (v${run.contractVersion})\n${contractsMarkdown.trim()}`,
@@ -554,9 +635,22 @@ export function buildVerifierPrompt(input: VerifierPromptInput): string {
     if (lensSection) sections.push(lensSection);
   }
 
+  const passedVerifySection = formatPassedVerifyCommandsSection(
+    input.passedVerifyCommands,
+  );
+  if (passedVerifySection) {
+    sections.push(passedVerifySection);
+  }
+
   sections.push(
     `## Candidate Diff (expectedIntegrationSha..candidateCommitSha)\n\`\`\`diff\n${truncateText(diffText.trim(), MAX_PROMPT_DIFF_CHARS)}\n\`\`\``,
   );
+
+  if (input.schemaFeedback?.trim()) {
+    sections.push(
+      `## Schema / Scope Validation Retry\nYour previous VerifierVerdict failed validation:\n${input.schemaFeedback.trim()}\n\nReturn a strictly valid VerifierVerdict JSON object.`,
+    );
+  }
 
   sections.push(
     `## Verdict Requirements\nReturn a JSON object matching VerifierVerdict:\n- If pass is true: blockers MUST be [] and escalation MUST be omitted.\n- If pass is false: either set escalation ("contract_gap" or "upstream_bug") with blockers: [], OR list non-empty blockers whose path strictly matches this task's ownedPaths.\n- Do not block on downstream wiring owned by other tasks or purely stylistic preferences (put those in nonBlockingNotes).`,
@@ -574,6 +668,7 @@ export interface FinalVerifierPromptInput {
   subdirPrefix?: string;
   reviewLenses?: readonly ReviewLens[];
   schemaFeedback?: string;
+  passedVerifyCommands?: readonly PassedVerifyCommandSummary[];
 }
 
 export function buildFinalVerifierPrompt(
@@ -581,12 +676,6 @@ export function buildFinalVerifierPrompt(
 ): string {
   const { run, tasks, contractsMarkdown, blackboardEntries, diffText } = input;
   const sections: string[] = [];
-
-  if (input.schemaFeedback?.trim()) {
-    sections.push(
-      `# Schema Validation Retry\nYour previous VerifierVerdict failed validation:\n${input.schemaFeedback.trim()}\n\nReturn a strictly valid VerifierVerdict JSON object.`,
-    );
-  }
 
   sections.push(
     `# Final Holistic Adversarial Review\nPerform a cross-module adversarial audit over the complete integrated diff (\`${run.baseCommit}\`..\`${run.expectedIntegrationSha}\`) for this run. Check cross-task seams, end-to-end contract compliance, acceptance criteria across all tasks, security, concurrency hazards, and regressions.`,
@@ -629,12 +718,25 @@ export function buildFinalVerifierPrompt(
     if (lensSection) sections.push(lensSection);
   }
 
+  const passedVerifySection = formatPassedVerifyCommandsSection(
+    input.passedVerifyCommands,
+  );
+  if (passedVerifySection) {
+    sections.push(passedVerifySection);
+  }
+
   sections.push(
     `## Complete Integrated Diff (${run.baseCommit}..${run.expectedIntegrationSha})\n\`\`\`diff\n${truncateText(diffText.trim(), MAX_PROMPT_DIFF_CHARS)}\n\`\`\``,
   );
 
+  if (input.schemaFeedback?.trim()) {
+    sections.push(
+      `## Schema Validation Retry\nYour previous VerifierVerdict failed validation:\n${input.schemaFeedback.trim()}\n\nReturn a strictly valid VerifierVerdict JSON object.`,
+    );
+  }
+
   sections.push(
-    `## Verdict Requirements\nReturn a JSON object matching VerifierVerdict:\n- If pass is true: blockers MUST be [] and escalation MUST be omitted.\n- If pass is false: list concrete, reproducible blockers (each with a valid canonical repo-relative POSIX \`path\`, optional \`line\`, \`category\`, \`description\`, and actionable \`requiredFix\`) OR set \`escalation\` with \`blockers: []\`.\n- Unlike per-task review, final review blockers may reference any canonical repo-relative file path across the integrated diff.\n- Put style nits or non-blocking suggestions in \`nonBlockingNotes\`.`,
+    `## Verdict Requirements\nReturn a JSON object matching VerifierVerdict:\n- If pass is true: blockers MUST be [] and escalation MUST be omitted.\n- If pass is false: list concrete, reproducible blockers (each with a valid canonical repo-relative POSIX \`path\`, optional \`line\`, \`category\`, \`description\`, and actionable \`requiredFix\`) OR set \`escalation\` with \`blockers: []\`.\n- Unlike per-task review, final review blockers may reference any canonical repo-relative file path across the integrated diff.\n- Focus on real cross-module seam defects, contract mismatches, unmet acceptance criteria, and genuine correctness, security, or regression bugs.\n- Do NOT block on speculative out-of-contract edge cases, type-invalid inputs outside documented validation rules, or hostile-getter/re-entrant hypotheticals; put optional hardening suggestions and style nits in \`nonBlockingNotes\`.`,
   );
 
   return sections.join("\n\n");

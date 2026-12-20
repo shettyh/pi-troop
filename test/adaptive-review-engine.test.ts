@@ -1360,4 +1360,140 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
     assert.equal(leafTask.attempts[0]!.difficulty, "easy");
     assert.equal(leafTask.attempts[0]!.modelUsed, "fast/haiku");
   });
+
+  it("8. threads execution-grounded verify summaries into per-task & final verifier prompts and passes finalAdversarialReviewEnabled into review gate", async () => {
+    // 8a. With finalAdversarialReview: false, a contract-mentioned leaf file + tests
+    //     triggers per-task review (finalAdversarialReviewEnabled=false) and receives
+    //     Step 3 passing verify command summaries in its prompt.
+    const perTaskRepo = initTempGitRepo();
+    const perTaskWm = await WorktreeManager.create(perTaskRepo.repoRoot, {
+      cacheRoot: perTaskRepo.cacheRoot,
+    });
+    const perTaskVerifierPrompts: string[] = [];
+    const perTaskRunner = new FakeRunnerAdapter({
+      onSpawn: async (req, handle) => {
+        if (req.agent === "troop-verifier") {
+          perTaskVerifierPrompts.push(req.task);
+          handle.complete({ structuredOutput: passVerdict() });
+          return;
+        }
+        writeRelFile(
+          req.cwd,
+          "src/widget.ts",
+          "export function formatWidget(name: string): string { return `widget:${name}`; }\n",
+        );
+        writeRelFile(
+          req.cwd,
+          "test/widget.test.ts",
+          "export const ok = true;\n",
+        );
+        handle.complete({ output: "Done widget" });
+      },
+    });
+
+    const widgetPlan: CreateFromPlanInput = {
+      goal: "Add widget helper",
+      contractsMarkdown:
+        "# Contracts\n- `src/widget.ts` exports `formatWidget(name: string): string`\n",
+      tasks: [
+        {
+          id: "widget",
+          title: "Widget formatter",
+          description: "Implement widget formatter and tests",
+          dependsOn: [],
+          ownedPaths: ["src/widget.ts", "test/widget.test.ts"],
+          acceptanceCriteria: ["Exports formatWidget"],
+          complexity: "low",
+          risk: "low",
+        },
+      ],
+    };
+
+    const perTaskCtrl = await TroopController.createFromPlan(widgetPlan, {
+      repoRoot: perTaskRepo.repoRoot,
+      worktreeManager: perTaskWm,
+      runner: perTaskRunner,
+      verifierRetryBackoffMs: 0,
+      config: {
+        verifierPolicy: "adaptive",
+        finalAdversarialReview: false,
+        perMergeVerifyCommands: ['node -e "console.log(\'pass 7\')"'],
+      },
+    });
+    controllersToClose.push(perTaskCtrl);
+    const perTaskSettled = await perTaskCtrl.waitUntilSettled();
+    assert.equal(perTaskSettled.status, "completed");
+    assert.equal(perTaskVerifierPrompts.length, 1);
+    assert.match(
+      perTaskVerifierPrompts[0]!,
+      /## Deterministic Verification Already Passed \(Controller-Executed\)/,
+    );
+    assert.match(perTaskVerifierPrompts[0]!, /exit 0 \(\d+ms\) — pass 7/);
+
+    // 8b. With finalAdversarialReview: true, finalAdversarialReviewEnabled=true is
+    //     passed to evaluatePerTaskReviewGate, so the clean leaf task with tests is
+    //     skipped per-task and reviewed holistically at final review with passing
+    //     finalVerifyCommands summaries threaded into the final verifier prompt.
+    const finalRepo = initTempGitRepo();
+    const finalWm = await WorktreeManager.create(finalRepo.repoRoot, {
+      cacheRoot: finalRepo.cacheRoot,
+    });
+    const finalSpawns: SpawnRequest[] = [];
+    const finalRunner = new FakeRunnerAdapter({
+      onSpawn: async (req, handle) => {
+        if (req.agent === "troop-verifier") {
+          finalSpawns.push(req);
+          handle.complete({ structuredOutput: passVerdict("Holistic ok") });
+          return;
+        }
+        writeRelFile(
+          req.cwd,
+          "src/widget.ts",
+          "export function formatWidget(name: string): string { return `widget:${name}`; }\n",
+        );
+        writeRelFile(
+          req.cwd,
+          "test/widget.test.ts",
+          "export const ok = true;\n",
+        );
+        handle.complete({ output: "Done widget" });
+      },
+    });
+
+    const finalCtrl = await TroopController.createFromPlan(widgetPlan, {
+      repoRoot: finalRepo.repoRoot,
+      worktreeManager: finalWm,
+      runner: finalRunner,
+      verifierRetryBackoffMs: 0,
+      config: {
+        verifierPolicy: "adaptive",
+        finalAdversarialReview: true,
+        perMergeVerifyCommands: ['node -e "console.log(\'pass 7\')"'],
+        finalVerifyCommands: ['node -e "console.log(\'pass 18\')"'],
+      },
+    });
+    controllersToClose.push(finalCtrl);
+    const finalSettled = await finalCtrl.waitUntilSettled();
+    assert.equal(finalSettled.status, "completed");
+
+    // Per-task review was skipped because finalAdversarialReviewEnabled=true deferred the leaf task
+    const skippedEvents = finalCtrl.store
+      .readEvents()
+      .filter(
+        (e): e is Extract<TroopEvent, { type: "verifier_skipped" }> =>
+          e.type === "verifier_skipped",
+      );
+    assert.equal(skippedEvents.length, 1);
+    assert.equal(skippedEvents[0]!.taskId, "widget");
+    assert.deepEqual(skippedEvents[0]!.reasons, ["low_risk_clean_pass"]);
+
+    // Final adversarial verifier ran once and received finalVerifyCommands summary
+    assert.equal(finalSpawns.length, 1);
+    assert.equal(finalSpawns[0]!.label, "review final");
+    assert.match(
+      finalSpawns[0]!.task,
+      /## Deterministic Verification Already Passed \(Controller-Executed\)/,
+    );
+    assert.match(finalSpawns[0]!.task, /exit 0 \(\d+ms\) — pass 18/);
+  });
 });

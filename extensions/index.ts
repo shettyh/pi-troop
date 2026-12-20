@@ -197,6 +197,7 @@ function inferTurnOriginFromSessionBranch(
 export function createPiTroopExtension(
   overrides?: Partial<PiTroopExtensionDeps>,
 ): (pi: ExtensionAPI) => void {
+  const hasExplicitFleetPublisher = Boolean(overrides?.createFleetPublisher);
   const deps: PiTroopExtensionDeps = {
     ...createDefaultDeps(),
     ...overrides,
@@ -382,15 +383,19 @@ export function createPiTroopExtension(
     function ensureSessionServices(ctx: ExtensionContext): void {
       ensureRpcReadySubscription();
       tryRegisterRoles();
-      if (!fleetPublisher) {
+      if (hasExplicitFleetPublisher && !fleetPublisher) {
         const sessionId = resolveFleetSessionId(ctx.sessionManager);
         fleetPublisher = deps.createFleetPublisher(sessionId);
       }
       if (!runner) {
-        runner = deps.createRunner(pi, {
+        const runnerOpts = {
           isAvailable: () => Boolean(rolesReg?.ok),
-          fleetPublisher,
-        });
+          ...(fleetPublisher ? { fleetPublisher } : {}),
+        };
+        runner = deps.createRunner(
+          pi,
+          runnerOpts as Parameters<PiTroopExtensionDeps["createRunner"]>[1],
+        );
       }
     }
 
@@ -844,6 +849,11 @@ export function createPiTroopExtension(
       const currentGen = sessionGeneration;
       activeCtx = ctx;
       ensureSessionServices(ctx);
+      (
+        treeController as {
+          attachTerminalInput?: (ctx: ExtensionContext) => void;
+        }
+      ).attachTerminalInput?.(ctx);
 
       const repoRoot = deps.resolveRepoRoot(ctx.cwd);
       if (!repoRoot || !runner) return;
@@ -968,12 +978,15 @@ export function createPiTroopExtension(
         // cmd.kind === "stop"
         ensureSessionServices(ctx);
         try {
+          const hasWarmOrScoutState =
+            Boolean(lifecycle.getWarmSnapshot()) ||
+            treeController.store.listScouts().length > 0;
           const ctrl = await ensureController(ctx, {
             allowTerminal: true,
-            ...(lifecycle.getWarmSnapshot() ? { silent: true } : {}),
+            ...(hasWarmOrScoutState ? { silent: true } : {}),
           });
           if (!ctrl) {
-            if (lifecycle.getWarmSnapshot()) {
+            if (hasWarmOrScoutState) {
               clearControllerRef(ctx);
               ctx.ui.notify("Cleared recent pi-troop wave state.", "info");
             }
