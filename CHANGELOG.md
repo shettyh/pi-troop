@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.15.0](https://github.com/shettyh/pi-troop/compare/v0.14.0...v0.15.0) (2026-12-20)
+
+
+### Features
+
+* **ux,review,prompts:** polish interactive TUI UX and calibrate swarm routing & verification ([6ffb4ac](https://github.com/shettyh/pi-troop/commit/6ffb4ac9e99ab0c8cc077d0b1b6a051a1e0c43a3))
+* **ux,review,prompts:** polish interactive TUI UX and calibrate swarm routing & verification ([5a96c13](https://github.com/shettyh/pi-troop/commit/5a96c1347d21b56e0f90f01c97c7ef32c151d447))
+
 ## [0.14.0](https://github.com/shettyh/pi-troop/compare/v0.13.0...v0.14.0) (2026-12-20)
 
 
