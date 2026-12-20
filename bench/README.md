@@ -1,6 +1,6 @@
 # pi-troop Dogfood Benchmark Harness
 
-`bench/` provides self-contained, zero-dependency synthetic TypeScript repositories for evaluating `pi-troop` end to end under [RFC-0004](../rfcs/0004-main-window-orchestrator.md):
+`bench/` provides self-contained, zero-dependency synthetic TypeScript repositories for evaluating `pi-troop` end to end under the main-window orchestrator architecture:
 
 - **Fast deterministic CI smoke runs (runs anywhere, including CI)** — `npm run bench:smoke` and `test/bench.test.ts` feed each scenario's reference plan directly into `TroopController.createFromPlan` (and `TroopController.mutateDag` for contract-amendment recovery) using `WorktreeManager` + `FakeRunnerAdapter` with **zero `troop-scout` spawns, no `pi` CLI, no `pi-subagents`, and no LLM credentials required**.
 - **Main-window planning eval (`scout-eval`)** — evaluates main-window planning and swarm-vs-solo routing across 16 cases using `PI_TROOP_DRY_RUN_DISPATCH=1` (or 100% offline with `--replay`).
