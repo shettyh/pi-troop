@@ -1,9 +1,12 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  evaluateFinalReviewSkip,
   evaluatePerTaskReviewGate,
   formatReviewLensesForPrompt,
+  isContractPath,
   isDocsOnlyPath,
+  isFileReferencedInContracts,
   isProdFilePath,
   isSensitivePath,
   isTestFilePath,
@@ -995,5 +998,164 @@ describe("evaluatePerTaskReviewGate", () => {
       "contract_surface_change",
     ]);
     assert.deepEqual(decision.lenses, ["security", "concurrency", "contracts"]);
+  });
+
+  it("triggers high_complexity_task + correctness lens for taskDifficulty === hard and downgraded_worker_tier for easy prod edits", () => {
+    const hardDiff = evaluatePerTaskReviewGate(
+      makeBaseAdaptiveInput({
+        taskComplexity: undefined,
+        taskDifficulty: "hard",
+      }),
+    );
+    assert.equal(hardDiff.shouldReview, true);
+    assert.ok(hardDiff.reasons.includes("high_complexity_task"));
+    assert.ok(hardDiff.lenses.includes("correctness"));
+
+    // Downgraded easy worker with 0 per-merge verify commands and small prod change triggers review
+    const downgradedNoVerify = evaluatePerTaskReviewGate(
+      makeBaseAdaptiveInput({
+        taskDifficulty: "easy",
+        usedDowngradedTier: true,
+        perMergeVerifyCommandsRan: 0,
+      }),
+    );
+    assert.equal(downgradedNoVerify.shouldReview, true);
+    assert.ok(downgradedNoVerify.reasons.includes("downgraded_worker_tier"));
+
+    // Downgraded easy worker with per-merge verify ran and > 30 lines prod diff triggers review
+    const downgradedLargeProd = evaluatePerTaskReviewGate(
+      makeBaseAdaptiveInput({
+        taskDifficulty: "easy",
+        usedDowngradedTier: true,
+        perMergeVerifyCommandsRan: 1,
+        diffText: [
+          makeFileDiff("src/math.ts", makeRepeatedLines(35)),
+          makeFileDiff("test/math.test.ts", ["assert.equal(1, 1);"]),
+        ].join(""),
+      }),
+    );
+    assert.equal(downgradedLargeProd.shouldReview, true);
+    assert.ok(downgradedLargeProd.reasons.includes("downgraded_worker_tier"));
+
+    // Downgraded easy worker with verified tiny prod change + tests stays on fast path
+    const downgradedTinyVerified = evaluatePerTaskReviewGate(
+      makeBaseAdaptiveInput({
+        taskDifficulty: "easy",
+        usedDowngradedTier: true,
+        perMergeVerifyCommandsRan: 1,
+      }),
+    );
+    assert.equal(downgradedTinyVerified.shouldReview, false);
+
+    // Downgraded easy worker on docs-only change stays on fast path
+    const downgradedDocsOnly = evaluatePerTaskReviewGate(
+      makeBaseAdaptiveInput({
+        taskDifficulty: "easy",
+        usedDowngradedTier: true,
+        perMergeVerifyCommandsRan: 0,
+        taskOwnedPaths: ["docs/readme.md"],
+        diffText: makeFileDiff("docs/readme.md", ["# Updated"]),
+      }),
+    );
+    assert.equal(downgradedDocsOnly.shouldReview, false);
+  });
+
+  it("evaluateFinalReviewSkip skips docs/test-only diffs and single already-reviewed v1 tasks, but keeps multi-task or unreviewed runs", () => {
+    const docsSkip = evaluateFinalReviewSkip({
+      tasks: [{ id: "t1", status: "integrated", attempts: [] }],
+      contractVersion: 1,
+      diffText: makeFileDiff("docs/guide.md", ["# Hello"]),
+    });
+    assert.equal(docsSkip.shouldSkip, true);
+    assert.equal(docsSkip.reason, "docs_or_tests_only");
+
+    const testOnlySkip = evaluateFinalReviewSkip({
+      tasks: [{ id: "t1", status: "integrated", attempts: [] }],
+      contractVersion: 1,
+      diffText: makeFileDiff("test/foo.test.ts", ["assert.ok(true);"]),
+    });
+    assert.equal(testOnlySkip.shouldSkip, true);
+    assert.equal(testOnlySkip.reason, "docs_or_tests_only");
+
+    const soloReviewedSkip = evaluateFinalReviewSkip({
+      tasks: [
+        {
+          id: "t1",
+          status: "integrated",
+          attempts: [
+            {
+              attempt: 1,
+              contractVersion: 1,
+              baseIntegrationSha: "a",
+              attemptBaseSha: "a",
+              outcome: "integrated",
+              summary: "ok",
+              verdict: { pass: true, blockers: [], nonBlockingNotes: [] },
+              startedAt: "2026-12-19T00:00:00Z",
+              endedAt: "2026-12-19T00:01:00Z",
+            },
+          ],
+        },
+      ],
+      contractVersion: 1,
+      diffText: makeFileDiff("src/app.ts", ["export const ok = true;"]),
+    });
+    assert.equal(soloReviewedSkip.shouldSkip, true);
+    assert.equal(soloReviewedSkip.reason, "single_task_already_reviewed");
+
+    // Amended contract v2 -> do NOT skip
+    const amendedKeep = evaluateFinalReviewSkip({
+      tasks: [
+        {
+          id: "t1",
+          status: "integrated",
+          attempts: [
+            {
+              attempt: 1,
+              contractVersion: 2,
+              baseIntegrationSha: "a",
+              attemptBaseSha: "a",
+              outcome: "integrated",
+              summary: "ok",
+              verdict: { pass: true, blockers: [], nonBlockingNotes: [] },
+              startedAt: "2026-12-19T00:00:00Z",
+              endedAt: "2026-12-19T00:01:00Z",
+            },
+          ],
+        },
+      ],
+      contractVersion: 2,
+      diffText: makeFileDiff("src/app.ts", ["export const ok = true;"]),
+    });
+    assert.equal(amendedKeep.shouldSkip, false);
+
+    // Unreviewed solo prod task -> do NOT skip
+    const unreviewedKeep = evaluateFinalReviewSkip({
+      tasks: [
+        {
+          id: "t1",
+          status: "integrated",
+          attempts: [
+            {
+              attempt: 1,
+              contractVersion: 1,
+              baseIntegrationSha: "a",
+              attemptBaseSha: "a",
+              outcome: "integrated",
+              summary: "ok",
+              startedAt: "2026-12-19T00:00:00Z",
+              endedAt: "2026-12-19T00:01:00Z",
+            },
+          ],
+        },
+      ],
+      contractVersion: 1,
+      diffText: makeFileDiff("src/app.ts", ["export const ok = true;"]),
+    });
+    assert.equal(unreviewedKeep.shouldSkip, false);
+
+    // Verify exported contract helpers
+    assert.equal(isContractPath("src/protocol/wire.ts"), true);
+    assert.equal(isFileReferencedInContracts("src/app.ts", "See `src/app.ts`."), true);
   });
 });

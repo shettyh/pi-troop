@@ -530,6 +530,7 @@ export class TroopController {
             skipPerMergeVerify: t.skipPerMergeVerify,
             skipVerifier: false,
             complexity: t.complexity,
+            difficulty: t.difficulty,
             risk: t.risk,
             proposalDepth: 0,
             leaseHeld: false,

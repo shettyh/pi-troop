@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { resolveWorkerModelForTask } from "../config.ts";
 import {
   countFailedAttempts,
   countInterruptedAttempts,
@@ -11,6 +10,8 @@ import {
   type WorkerRetryContext,
 } from "../prompts.ts";
 import { placeAttemptProposalHolds } from "../proposals.ts";
+import { readRepoMemory } from "../repo-memory.ts";
+import { resolveWorkerRoutingForAttempt } from "../routing-policy.ts";
 import type { TroopStore } from "../store.ts";
 import { formatWorkerSpawnLabel } from "../task-lookup.ts";
 import type {
@@ -22,6 +23,7 @@ import type {
   SwarmRun,
   TaskNode,
   VerifierVerdict,
+  WorkerDifficulty,
 } from "../types.ts";
 import { attemptRef, taskBranch, taskRef } from "../worktree.ts";
 import {
@@ -117,6 +119,9 @@ export async function recordContractBlockedLocked(
     baseIntegrationSha: string;
     attemptBaseSha: string;
     contractVersion: number;
+    difficulty?: WorkerDifficulty;
+    modelUsed?: string;
+    thinkingUsed?: string;
   },
   blockerSummary: string,
   runnerRunId: string | undefined,
@@ -149,6 +154,11 @@ export async function recordContractBlockedLocked(
       attemptBaseSha: meta.attemptBaseSha,
       outcome: "contract_blocked",
       summary: blockerSummary,
+      ...(meta.difficulty !== undefined ? { difficulty: meta.difficulty } : {}),
+      ...(meta.modelUsed !== undefined ? { modelUsed: meta.modelUsed } : {}),
+      ...(meta.thinkingUsed !== undefined
+        ? { thinkingUsed: meta.thinkingUsed }
+        : {}),
       startedAt: meta.startedAt,
       endedAt: now,
     });
@@ -235,6 +245,9 @@ export async function recordWorkerInterruptedLocked(
     baseIntegrationSha: string;
     attemptBaseSha: string;
     contractVersion: number;
+    difficulty?: WorkerDifficulty;
+    modelUsed?: string;
+    thinkingUsed?: string;
   },
   runnerRunId: string | undefined,
   summary: string,
@@ -252,6 +265,11 @@ export async function recordWorkerInterruptedLocked(
       attemptBaseSha: meta.attemptBaseSha,
       outcome: "interrupted",
       summary,
+      ...(meta.difficulty !== undefined ? { difficulty: meta.difficulty } : {}),
+      ...(meta.modelUsed !== undefined ? { modelUsed: meta.modelUsed } : {}),
+      ...(meta.thinkingUsed !== undefined
+        ? { thinkingUsed: meta.thinkingUsed }
+        : {}),
       startedAt: meta.startedAt,
       endedAt: now,
     });
@@ -374,6 +392,11 @@ export async function recordWorkerBounceLocked(
       outcome,
       summary,
       verdict: opts?.verdict,
+      ...(meta.difficulty !== undefined ? { difficulty: meta.difficulty } : {}),
+      ...(meta.modelUsed !== undefined ? { modelUsed: meta.modelUsed } : {}),
+      ...(meta.thinkingUsed !== undefined
+        ? { thinkingUsed: meta.thinkingUsed }
+        : {}),
       startedAt: meta.startedAt,
       endedAt: now,
     });
@@ -668,11 +691,12 @@ async function dispatchSingleWorkerLocked(
   });
 
   const updatedTask = host.store.getTask(task.id)!;
+  const allTasks = host.store.listTasks();
   const prompt = buildWorkerPrompt({
     run: host.requireRun(),
     task: updatedTask,
     contractsMarkdown,
-    allTasks: host.store.listTasks(),
+    allTasks,
     blackboardEntries: host.store.readBlackboard({
       callerTaskId: task.id,
       callerAttempt: attemptNum,
@@ -681,7 +705,18 @@ async function dispatchSingleWorkerLocked(
     retryContext,
   });
 
-  const roleModel = resolveWorkerModelForTask(run.config, updatedTask);
+  const repoMemory = readRepoMemory(host.repoRoot);
+  const routing = resolveWorkerRoutingForAttempt({
+    config: run.config,
+    task: updatedTask,
+    allTasks,
+    contractsMarkdown,
+    contractVersion: run.contractVersion,
+    repoMemory,
+    attempts: updatedTask.attempts,
+    retryResetAttempt: updatedTask.retryResetAttempt,
+    caseInsensitive: host.worktree.caseInsensitive,
+  });
   const label = formatWorkerSpawnLabel(task.id, attemptNum);
   const spawnReq: SpawnRequest = {
     ownerRunId: host.runId,
@@ -692,8 +727,8 @@ async function dispatchSingleWorkerLocked(
     cwd: wtPath,
     context: "fresh",
     label,
-    model: roleModel?.model,
-    thinking: roleModel?.thinking,
+    model: routing.model,
+    thinking: routing.thinking,
     ...(run.config.subagentTimeoutMs !== undefined
       ? { timeoutMs: run.config.subagentTimeoutMs }
       : {}),
@@ -709,6 +744,15 @@ async function dispatchSingleWorkerLocked(
     baseIntegrationSha: integrationSha,
     attemptBaseSha,
     contractVersion: run.contractVersion,
+    difficulty: routing.difficulty,
+    ...(routing.escalatedFrom !== undefined
+      ? { escalatedFrom: routing.escalatedFrom }
+      : {}),
+    ...(routing.model !== undefined ? { modelUsed: routing.model } : {}),
+    ...(routing.thinking !== undefined
+      ? { thinkingUsed: routing.thinking }
+      : {}),
+    usedDowngradedTier: routing.usedDowngradedTier,
   };
   host.sessions.registerWorker(meta, label);
   host.emitStateChange();
@@ -727,6 +771,13 @@ async function dispatchSingleWorkerLocked(
       requestId,
       runnerRunId,
       agent: "troop-worker",
+      difficulty: routing.difficulty,
+      ...(routing.escalatedFrom !== undefined
+        ? { escalatedFrom: routing.escalatedFrom }
+        : {}),
+      ...(routing.model !== undefined ? { model: routing.model } : {}),
+      ...(routing.thinking !== undefined ? { thinking: routing.thinking } : {}),
+      routingReasons: routing.reasons,
     });
   } catch (err) {
     host.sessions.unregisterWorker(requestId);

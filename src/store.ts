@@ -14,9 +14,11 @@ import {
   VALID_ID_REGEX,
   VALID_TASK_COMPLEXITIES,
   VALID_TASK_RISKS,
+  VALID_WORKER_DIFFICULTIES,
   assertValidId,
   isValidTaskComplexity,
   isValidTaskRisk,
+  isValidWorkerDifficulty,
   resolveRunConfig,
   sha256,
 } from "./config.ts";
@@ -55,6 +57,7 @@ import type {
   TaskRisk,
   TaskStatus,
   TroopEvent,
+  WorkerDifficulty,
   WorkerRetryContext,
 } from "./types.ts";
 import { integrationBranch } from "./worktree/git.ts";
@@ -117,6 +120,7 @@ export interface TaskNodeInput {
   skipPerMergeVerify?: boolean;
   skipVerifier?: boolean;
   complexity?: TaskComplexity;
+  difficulty?: WorkerDifficulty;
   risk?: TaskRisk;
   proposalDepth?: number;
   leaseHeld?: boolean;
@@ -145,6 +149,7 @@ export interface UpdateTaskPatch {
   skipPerMergeVerify?: boolean;
   skipVerifier?: boolean;
   complexity?: TaskComplexity | null;
+  difficulty?: WorkerDifficulty | null;
   risk?: TaskRisk | null;
   proposalDepth?: number;
   leaseHeld?: boolean;
@@ -295,6 +300,7 @@ const TASK_PATCH_COLUMNS: ReadonlyArray<
   ["skipPerMergeVerify", "skip_per_merge_verify", "bool"],
   ["skipVerifier", "skip_verifier", "bool"],
   ["complexity", "complexity", "nullable"],
+  ["difficulty", "difficulty", "nullable"],
   ["risk", "risk", "nullable"],
   ["proposalDepth", "proposal_depth", "raw"],
   ["leaseHeld", "lease_held", "bool"],
@@ -618,13 +624,13 @@ export class TroopStore {
         `INSERT INTO tasks (
           id, ord, title, phase, description, depends_on_json, owned_paths_json,
           acceptance_criteria_json, verify_commands_json, skip_per_merge_verify,
-          skip_verifier, complexity, risk, proposal_depth, lease_held,
+          skip_verifier, complexity, difficulty, risk, proposal_depth, lease_held,
           unblock_dependents_on_skip, status, active_contract_version,
           integrated_contract_version, retry_reset_attempt,
           pending_spawn_request_id, active_run_id, attempt_base_sha,
           worktree_path, worktree_branch, candidate_commit_sha,
           steering_notes_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
 
       for (const task of tasks) {
@@ -632,6 +638,11 @@ export class TroopStore {
         if (task.complexity !== undefined && !isValidTaskComplexity(task.complexity)) {
           throw new Error(
             `Invalid task complexity "${String(task.complexity)}" for task "${task.id}": expected one of ${VALID_TASK_COMPLEXITIES.join(", ")}`,
+          );
+        }
+        if (task.difficulty !== undefined && !isValidWorkerDifficulty(task.difficulty)) {
+          throw new Error(
+            `Invalid task difficulty "${String(task.difficulty)}" for task "${task.id}": expected one of ${VALID_WORKER_DIFFICULTIES.join(", ")}`,
           );
         }
         if (task.risk !== undefined && !isValidTaskRisk(task.risk)) {
@@ -658,6 +669,7 @@ export class TroopStore {
           task.skipPerMergeVerify ? 1 : 0,
           task.skipVerifier ? 1 : 0,
           task.complexity ?? null,
+          task.difficulty ?? null,
           task.risk ?? null,
           task.proposalDepth ?? 0,
           task.leaseHeld ? 1 : 0,
@@ -827,6 +839,15 @@ export class TroopStore {
         );
       }
       if (
+        patch.difficulty !== undefined &&
+        patch.difficulty !== null &&
+        !isValidWorkerDifficulty(patch.difficulty)
+      ) {
+        throw new Error(
+          `Invalid task difficulty "${String(patch.difficulty)}" for task "${taskId}": expected one of ${VALID_WORKER_DIFFICULTIES.join(", ")}`,
+        );
+      }
+      if (
         patch.risk !== undefined &&
         patch.risk !== null &&
         !isValidTaskRisk(patch.risk)
@@ -889,8 +910,9 @@ export class TroopStore {
           `INSERT INTO attempts (
             task_id, attempt, run_id, contract_version, base_integration_sha,
             attempt_base_sha, verified_integration_sha, worker_head_sha,
-            outcome, summary, verdict_json, started_at, ended_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            outcome, summary, verdict_json, difficulty, model_used,
+            thinking_used, started_at, ended_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           taskId,
@@ -906,6 +928,9 @@ export class TroopStore {
           attempt.verdict !== undefined
             ? JSON.stringify(attempt.verdict)
             : null,
+          attempt.difficulty ?? null,
+          attempt.modelUsed ?? null,
+          attempt.thinkingUsed ?? null,
           attempt.startedAt,
           attempt.endedAt,
         );

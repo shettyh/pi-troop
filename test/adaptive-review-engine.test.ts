@@ -250,6 +250,33 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
     assert.equal(cliSpawn1.model, "base-worker");
     assert.equal(cliSpawn1.thinking, "medium");
     assert.equal(cliSpawn2.label, "cli #2");
+    // Dynamic escalation after verifier_rejected promotes medium -> hard (deep-pro)
+    assert.equal(cliSpawn2.model, "deep-pro");
+    assert.equal(cliSpawn2.thinking, "high");
+
+    // Verify attempt telemetry & worker_spawned audit metadata recorded tier/model/escalation
+    assert.equal(storedCli.attempts.length, 2);
+    assert.equal(storedCli.attempts[0]!.difficulty, "medium");
+    assert.equal(storedCli.attempts[0]!.modelUsed, "base-worker");
+    assert.equal(storedCli.attempts[0]!.thinkingUsed, "medium");
+    assert.equal(storedCli.attempts[1]!.difficulty, "hard");
+    assert.equal(storedCli.attempts[1]!.modelUsed, "deep-pro");
+    assert.equal(storedCli.attempts[1]!.thinkingUsed, "high");
+
+    const spawnedEvents = controller.store
+      .readEvents()
+      .filter(
+        (e): e is Extract<TroopEvent, { type: "worker_spawned" }> =>
+          e.type === "worker_spawned",
+      );
+    const cliSpawn2Event = spawnedEvents.find(
+      (e) => e.taskId === "cli" && e.attempt === 2,
+    );
+    assert.ok(cliSpawn2Event);
+    assert.equal(cliSpawn2Event.difficulty, "hard");
+    assert.equal(cliSpawn2Event.escalatedFrom, "medium");
+    assert.equal(cliSpawn2Event.model, "deep-pro");
+    assert.equal(cliSpawn2Event.thinking, "high");
 
     // Verify verifier spawn labels including retry & attempt #2
     const verifierSpawns = recordedSpawns.filter(
@@ -685,7 +712,7 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
         runner: stagRunner,
         verifierRetryBackoffMs: 0,
         config: {
-          verifierPolicy: "adaptive",
+          verifierPolicy: "off",
           finalAdversarialReview: true,
           maxAutoRemediations: 3,
           perMergeVerifyCommands: ['node -e "process.exit(0)"'],
@@ -1104,5 +1131,233 @@ describe("Adaptive review, complexity tiering, spawn labels, final review & repo
     assert.equal(upSettled.status, "completed");
     assert.equal(upSettled.autoRemediationsUsed, 1);
     assert.equal(upFinalCalls, 2);
+  });
+
+  it("7. triggers downgraded_worker_tier review guard, skips redundant final review, and demotes slow per-merge commands in RepoMemory", async () => {
+    // 7a. Downgraded easy worker editing prod without verify commands triggers per-task review,
+    //     and single already-reviewed task skips redundant finalAdversarialReview!
+    const { repoRoot, cacheRoot } = initTempGitRepo();
+    const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+    const verifierSpawns: SpawnRequest[] = [];
+    const runner = new FakeRunnerAdapter({
+      onSpawn: async (req, handle) => {
+        if (req.agent === "troop-verifier") {
+          verifierSpawns.push(req);
+          handle.complete({ structuredOutput: passVerdict("Audited downgraded easy worker") });
+          return;
+        }
+        writeRelFile(req.cwd, "src/small.ts", "export const x = 1;\n");
+        handle.complete({ output: "Done" });
+      },
+    });
+
+    const controller = await TroopController.createFromPlan(
+      {
+        goal: "Small utility on downgraded easy tier",
+        contractsMarkdown: "# Contracts\nExport x.\n",
+        tasks: [
+          {
+            id: "small",
+            title: "Small util",
+            description: "Add small util",
+            dependsOn: [],
+            ownedPaths: ["src/small.ts"],
+            acceptanceCriteria: ["Exports x"],
+            difficulty: "easy",
+            risk: "low",
+          },
+        ],
+      },
+      {
+        repoRoot,
+        worktreeManager: wm,
+        runner,
+        verifierRetryBackoffMs: 0,
+        config: {
+          verifierPolicy: "adaptive",
+          finalAdversarialReview: true,
+          perMergeVerifyCommands: [],
+          workerTierModels: {
+            easy: { model: "anthropic/claude-haiku-4" },
+          },
+        },
+      },
+    );
+    controllersToClose.push(controller);
+
+    const settled = await controller.waitUntilSettled();
+    assert.equal(settled.status, "completed");
+
+    // Per-task verifier ran due to downgraded_worker_tier, and redundant final review was skipped!
+    assert.equal(verifierSpawns.length, 1);
+    assert.equal(verifierSpawns[0]!.label, "review small");
+    const skipFinalEvent = controller.store
+      .readEvents()
+      .find(
+        (e) =>
+          e.type === "recovery_action" &&
+          e.action === "final_verifier_skipped",
+      );
+    assert.ok(skipFinalEvent);
+    assert.equal(
+      (skipFinalEvent as Extract<TroopEvent, { type: "recovery_action" }>).details,
+      "single_task_already_reviewed",
+    );
+
+    // 7b. Docs-only wave also skips redundant finalAdversarialReview
+    const docsRepo = initTempGitRepo();
+    const docsWm = await WorktreeManager.create(docsRepo.repoRoot, {
+      cacheRoot: docsRepo.cacheRoot,
+    });
+    const docsVerifierSpawns: SpawnRequest[] = [];
+    const docsRunner = new FakeRunnerAdapter({
+      onSpawn: async (req, handle) => {
+        if (req.agent === "troop-verifier") {
+          docsVerifierSpawns.push(req);
+          handle.complete({ structuredOutput: passVerdict() });
+          return;
+        }
+        writeRelFile(req.cwd, "docs/guide.md", "# Docs\nUpdated.\n");
+        handle.complete({ output: "Done" });
+      },
+    });
+    const docsCtrl = await TroopController.createFromPlan(
+      {
+        goal: "Update docs",
+        contractsMarkdown: "# Contracts\nUpdate docs/guide.md.\n",
+        tasks: [
+          {
+            id: "docs-1",
+            title: "Docs update",
+            description: "Update guide",
+            dependsOn: [],
+            ownedPaths: ["docs/guide.md"],
+            acceptanceCriteria: ["Guide updated"],
+          },
+        ],
+      },
+      {
+        repoRoot: docsRepo.repoRoot,
+        worktreeManager: docsWm,
+        runner: docsRunner,
+        config: {
+          verifierPolicy: "adaptive",
+          finalAdversarialReview: true,
+        },
+      },
+    );
+    controllersToClose.push(docsCtrl);
+    const docsSettled = await docsCtrl.waitUntilSettled();
+    assert.equal(docsSettled.status, "completed");
+    assert.equal(docsVerifierSpawns.length, 0);
+
+    // 7c. Merge lane records the actual spawned attempt tier/model even if steering notes
+    //     or DAG fan-out mutate mid-flight (before the worker finishes)!
+    const midRepo = initTempGitRepo();
+    const midWm = await WorktreeManager.create(midRepo.repoRoot, {
+      cacheRoot: midRepo.cacheRoot,
+    });
+    let releaseWorker!: () => void;
+    const workerStarted = new Promise<void>((resolve) => {
+      releaseWorker = resolve;
+    });
+    let finishWorker!: () => void;
+    const waitFinish = new Promise<void>((resolve) => {
+      finishWorker = resolve;
+    });
+    const midRunner = new FakeRunnerAdapter({
+      onSpawn: async (req, handle) => {
+        if (req.agent === "troop-verifier") {
+          handle.complete({ structuredOutput: passVerdict() });
+          return;
+        }
+        const taskId = req.nodeId.split(":")[0];
+        if (taskId === "leaf") {
+          releaseWorker();
+          await waitFinish;
+          writeRelFile(req.cwd, "src/leaf.ts", "export const leaf = 1;\n");
+          handle.complete({ output: "Done leaf" });
+          return;
+        }
+        writeRelFile(req.cwd, `src/${taskId}.ts`, `export const ${taskId.replace(/-/g, "_")} = 1;\n`);
+        handle.complete({ output: `Done ${taskId}` });
+      },
+    });
+
+    const midCtrl = await TroopController.createFromPlan(
+      {
+        goal: "Preserve spawned routing across mid-flight mutations",
+        contractsMarkdown: "# Contracts\nExport leaf.\n",
+        tasks: [
+          {
+            id: "leaf",
+            title: "Leaf helper",
+            description: "Add leaf helper",
+            dependsOn: [],
+            ownedPaths: ["src/leaf.ts"],
+            acceptanceCriteria: ["Exports leaf"],
+            difficulty: "easy",
+            risk: "low",
+          },
+        ],
+      },
+      {
+        repoRoot: midRepo.repoRoot,
+        worktreeManager: midWm,
+        runner: midRunner,
+        config: {
+          verifierPolicy: "adaptive",
+          finalAdversarialReview: false,
+          workerTierModels: {
+            easy: { model: "fast/haiku" },
+            medium: { model: "mid/sonnet" },
+            hard: { model: "deep/opus", thinking: "high" },
+          },
+        },
+      },
+    );
+    controllersToClose.push(midCtrl);
+
+    await workerStarted;
+    // Mutate DAG mid-flight (add 3 downstream tasks depending on "leaf" -> fan-out >= 3
+    // would classify "leaf" as medium/hard if recomputed in merge lane!)
+    const mutRes = await midCtrl.mutateDag({
+      addTasks: [
+        {
+          id: "dep-1",
+          title: "Dep 1",
+          description: "Dep 1",
+          dependsOn: ["leaf"],
+          ownedPaths: ["src/dep-1.ts"],
+          acceptanceCriteria: ["ok"],
+        },
+        {
+          id: "dep-2",
+          title: "Dep 2",
+          description: "Dep 2",
+          dependsOn: ["leaf"],
+          ownedPaths: ["src/dep-2.ts"],
+          acceptanceCriteria: ["ok"],
+        },
+        {
+          id: "dep-3",
+          title: "Dep 3",
+          description: "Dep 3",
+          dependsOn: ["leaf"],
+          ownedPaths: ["src/dep-3.ts"],
+          acceptanceCriteria: ["ok"],
+        },
+      ],
+    });
+    assert.equal(mutRes.ok, true);
+    finishWorker();
+
+    const midSettled = await midCtrl.waitUntilSettled();
+    assert.equal(midSettled.status, "completed");
+    const leafTask = midCtrl.store.getTask("leaf")!;
+    assert.equal(leafTask.attempts.length, 1);
+    assert.equal(leafTask.attempts[0]!.difficulty, "easy");
+    assert.equal(leafTask.attempts[0]!.modelUsed, "fast/haiku");
   });
 });

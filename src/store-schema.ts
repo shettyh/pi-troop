@@ -1,5 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
-import { resolveRunConfig } from "./config.ts";
+import {
+  normalizeWorkerDifficulty,
+  resolveRunConfig,
+} from "./config.ts";
 import type {
   AttemptOutcome,
   BlackboardEntry,
@@ -16,6 +19,7 @@ import type {
   TaskNode,
   TaskStatus,
   VerifierVerdict,
+  WorkerDifficulty,
 } from "./types.ts";
 
 export const SCHEMA_SQL = `
@@ -56,6 +60,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   skip_per_merge_verify INTEGER NOT NULL DEFAULT 0,
   skip_verifier INTEGER NOT NULL DEFAULT 0,
   complexity TEXT,
+  difficulty TEXT,
   risk TEXT,
   proposal_depth INTEGER NOT NULL DEFAULT 0,
   lease_held INTEGER NOT NULL DEFAULT 0,
@@ -86,6 +91,9 @@ CREATE TABLE IF NOT EXISTS attempts (
   outcome TEXT NOT NULL,
   summary TEXT NOT NULL,
   verdict_json TEXT,
+  difficulty TEXT,
+  model_used TEXT,
+  thinking_used TEXT,
   started_at TEXT NOT NULL,
   ended_at TEXT NOT NULL,
   PRIMARY KEY (task_id, attempt)
@@ -190,6 +198,7 @@ export interface TaskRow {
   skip_per_merge_verify: number;
   skip_verifier: number;
   complexity?: string | null;
+  difficulty?: string | null;
   risk?: string | null;
   proposal_depth: number;
   lease_held: number;
@@ -219,6 +228,9 @@ export interface AttemptRow {
   outcome: string;
   summary: string;
   verdict_json: string | null;
+  difficulty?: string | null;
+  model_used?: string | null;
+  thinking_used?: string | null;
   started_at: string;
   ended_at: string;
 }
@@ -280,8 +292,12 @@ export function ensureAdditiveColumns(db: DatabaseSync): void {
   ensureColumn("tasks", "retry_context_json", "TEXT");
   ensureColumn("tasks", "steering_notes_json", "TEXT");
   ensureColumn("tasks", "complexity", "TEXT");
+  ensureColumn("tasks", "difficulty", "TEXT");
   ensureColumn("tasks", "risk", "TEXT");
   ensureColumn("tasks", "phase", "TEXT");
+  ensureColumn("attempts", "difficulty", "TEXT");
+  ensureColumn("attempts", "model_used", "TEXT");
+  ensureColumn("attempts", "thinking_used", "TEXT");
 }
 
 export function rowToSwarmRun(row: RunRow): SwarmRun {
@@ -361,6 +377,16 @@ export function rowToAttempt(row: AttemptRow): TaskAttempt {
   if (row.verdict_json !== null) {
     attempt.verdict = JSON.parse(row.verdict_json) as VerifierVerdict;
   }
+  const normalizedDifficulty = normalizeWorkerDifficulty(row.difficulty);
+  if (normalizedDifficulty) {
+    attempt.difficulty = normalizedDifficulty;
+  }
+  if (typeof row.model_used === "string" && row.model_used.length > 0) {
+    attempt.modelUsed = row.model_used;
+  }
+  if (typeof row.thinking_used === "string" && row.thinking_used.length > 0) {
+    attempt.thinkingUsed = row.thinking_used;
+  }
   return attempt;
 }
 
@@ -391,6 +417,10 @@ export function rowToTaskNode(row: TaskRow, attempts: TaskAttempt[]): TaskNode {
     row.complexity === "high"
   ) {
     node.complexity = row.complexity;
+  }
+  const normalizedTaskDifficulty = normalizeWorkerDifficulty(row.difficulty);
+  if (normalizedTaskDifficulty) {
+    node.difficulty = normalizedTaskDifficulty;
   }
   if (row.risk === "low" || row.risk === "medium" || row.risk === "high") {
     node.risk = row.risk;
