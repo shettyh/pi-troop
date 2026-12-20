@@ -471,8 +471,8 @@ describe("resolveRunConfig balanced defaults & verifierPolicy resolution", () =>
     assert.equal(DEFAULT_RUN_CONFIG.finalAdversarialReview, true);
     assert.equal(DEFAULT_RUN_CONFIG.requireFreshVerifier, true);
     assert.equal(DEFAULT_RUN_CONFIG.proposalPolicy, "auto_admit");
-    assert.equal(DEFAULT_RUN_CONFIG.maxAutoRemediations, 2);
-    assert.equal(DEFAULT_RUN_CONFIG.maxAutoAmendments, 1);
+    assert.equal(DEFAULT_RUN_CONFIG.maxAutoRemediations, 5);
+    assert.equal(DEFAULT_RUN_CONFIG.maxAutoAmendments, 3);
     assert.equal(DEFAULT_RUN_CONFIG.maxConcurrency, 4);
     assert.equal(DEFAULT_RUN_CONFIG.autoApply, true);
     assert.equal(DEFAULT_RUN_CONFIG.maxBudgetUsd, undefined);

@@ -481,13 +481,21 @@ describe("RFC-0004 Phase 1: Main-Window Engine & Store Foundation", () => {
 
     await waitForCondition(() => workerHandles.has("t1"));
 
-    // 1. updateTasks rejects running task with steerTasks guidance
+    // 1. updateTasks on a running task gracefully updates description & auto-steers the worker,
+    //    while structural ownedPaths/dependsOn changes on an in-flight task are still rejected.
+    const smoothUpdate = await controller.mutateDag({
+      updateTasks: [{ taskId: "t1", appendDescription: "Use clean helper exports" }],
+    });
+    assert.equal(smoothUpdate.ok, true);
+    assert.deepEqual(smoothUpdate.updatedTaskIds, ["t1"]);
+    assert.equal(smoothUpdate.steeredResults?.[0]?.taskId, "t1");
+    assert.equal(smoothUpdate.steeredResults?.[0]?.mode, "live");
     await assert.rejects(
       () =>
         controller.mutateDag({
-          updateTasks: [{ taskId: "t1", appendDescription: "nope" }],
+          updateTasks: [{ taskId: "t1", ownedPaths: ["src/other.ts"] }],
         }),
-      /Cannot edit task "t1" via updateTasks.*running.*steerTasks/,
+      /Cannot change ownedPaths or dependsOn on task "t1".*running/,
     );
 
     // 2. Partial validation failure rolls back cleanly (contracts.md & DB untouched)
@@ -600,14 +608,20 @@ describe("RFC-0004 Phase 1: Main-Window Engine & Store Foundation", () => {
     assert.equal(controller.store.getTask("flow_b")?.leaseHeld, true);
     assert.equal(paused.status === "paused" || controller.store.getRun()?.status === "paused", true);
 
-    // updateTasks must reject ready && leaseHeld!
+    // updateTasks rejects structural ownedPaths/dependsOn edits on leased ready tasks,
+    // while allowing non-structural guidance edits cleanly.
     await assert.rejects(
       () =>
         controller.mutateDag({
-          updateTasks: [{ taskId: "flow_b", title: "Cannot edit leased ready" }],
+          updateTasks: [{ taskId: "flow_b", ownedPaths: ["src/other.ts"] }],
         }),
-      /Cannot edit task "flow_b".*lease held.*steerTasks/,
+      /Cannot change ownedPaths or dependsOn on task "flow_b".*lease held/,
     );
+    const leasedGuidance = await controller.mutateDag({
+      updateTasks: [{ taskId: "flow_b", appendDescription: "Extra leased note" }],
+    });
+    assert.equal(leasedGuidance.ok, true);
+    assert.equal(leasedGuidance.steeredResults?.[0]?.mode, "queued_note");
 
     // beforeTaskIds lease deadlock guard: reject splicing overlapping ownedPaths before leased flow_b!
     await assert.rejects(
@@ -1183,20 +1197,33 @@ describe("RFC-0004 Engine P0/P1/P2 Hardening Regressions", () => {
     assert.equal(paused.pauseReason, "contract_amendment");
     assert.equal(controller.store.getTask("t1")?.status, "integrated");
 
-    // 1. Autonomous breaking contract amendment MUST be blocked EVEN IF allowBreaking: true!
-    const breakAuto = await controller.mutateDag({
+    // 1a. Breaking contract amendment WITHOUT allowBreaking still returns preview + diff
+    const breakPreview = await controller.mutateDag({
       amendContracts: {
         contracts: "# Contracts\n- Rule A MODIFIED\n- Rule B\n",
-        summary: "Breaking autonomous edit",
-        allowBreaking: true,
+        summary: "Breaking preview",
       },
       resume: true,
       isAutonomousTurn: true,
     });
-    assert.equal(breakAuto.ok, false);
-    assert.equal(breakAuto.requiresConfirmation, true);
-    assert.equal(breakAuto.humanDecisionRequired, true);
+    assert.equal(breakPreview.ok, false);
+    assert.equal(breakPreview.requiresConfirmation, true);
     assert.equal(controller.store.getRun()?.contractVersion, 1);
+
+    // 1b. Autonomous breaking contract amendment WITH allowBreaking: true is permitted
+    //     when within maxAutoAmendments and non-stagnated (so internal contract reconciliations
+    //     self-heal without pausing for human approval).
+    const breakAuto = await controller.mutateDag({
+      amendContracts: {
+        contracts: "# Contracts\n- Rule A MODIFIED\n- Rule B\n",
+        summary: "Autonomous internal contract reconciliation",
+        allowBreaking: true,
+      },
+      resume: false,
+      isAutonomousTurn: true,
+    });
+    assert.equal(breakAuto.ok, true);
+    assert.equal(controller.store.getRun()?.contractVersion, 2);
 
     // 2. Autonomous resume() rejects raising/clearing maxBudgetUsd or maxTotalSpawns
     await assert.rejects(
@@ -1216,7 +1243,7 @@ describe("RFC-0004 Engine P0/P1/P2 Hardening Regressions", () => {
       /humanDecisionRequired/i,
     );
 
-    // 3. Exhaust autoAmendmentsUsed -> triage.humanDecisionRequired becomes true for contract_amendment
+    // 3. Exhaust autoAmendmentsUsed (already 1 from step 1b) -> triage.humanDecisionRequired becomes true for contract_amendment
     controller.store.updateRun({
       autoAmendmentsUsed: 1,
       lastFailureSignature: "sig-preserve-me",
@@ -1241,18 +1268,33 @@ describe("RFC-0004 Engine P0/P1/P2 Hardening Regressions", () => {
       /humanDecisionRequired/i,
     );
 
-    // 4. resume({ isAutonomousTurn: true }) MUST reject all human checkpoints
+    // 4. resume({ isAutonomousTurn: true }) MUST reject true hard human checkpoints,
+    //    while proposal_review and verifier_error are now autonomously triageable!
     for (const cp of [
       "budget_exceeded",
       "spawn_ceiling",
       "setup_required",
-      "proposal_review",
       "integrity_error",
     ] as const) {
       controller.store.updateRun({ pauseReason: cp });
       await assert.rejects(
         () => controller.resume({ isAutonomousTurn: true }),
         /humanDecisionRequired|integrity_error/i,
+      );
+    }
+
+    for (const autoCp of ["proposal_review", "verifier_error"] as const) {
+      controller.store.updateRun({
+        pauseReason: autoCp,
+        autoAmendmentsUsed: 0,
+        autoRemediationsUsed: 0,
+        lastFailureSignature: null,
+      });
+      const cpTriage = controller.getSnapshot().triageContext!;
+      assert.equal(
+        cpTriage.humanDecisionRequired,
+        false,
+        `${autoCp} should be autonomously triageable when within limits`,
       );
     }
 
@@ -2216,5 +2258,172 @@ describe("RFC-0004 Engine P0/P1/P2 Hardening Regressions", () => {
     assert.deepEqual(order, ["cleanup:runDirExists=true"]);
     assert.deepEqual(listTroopRunDirs(repoRoot), []);
     assert.deepEqual(listTroopBranches(repoRoot), []);
+  });
+
+  it("15. steers verifying and queued_for_merge tasks seamlessly without rejecting or merging stale code", async () => {
+    const { repoRoot, cacheRoot } = initTempGitRepo();
+    const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+    let workerCalls = 0;
+    let verifierHandle: FakeRunHandle | undefined;
+    let sawSteeredPromptOnSecondAttempt = false;
+    const runner = new FakeRunnerAdapter({
+      onSpawn: async (req, handle) => {
+        if (req.agent === "troop-worker") {
+          workerCalls++;
+          if (workerCalls === 2) {
+            sawSteeredPromptOnSecondAttempt = req.task.includes("Switch to v2 helper");
+          }
+          writeRelFile(
+            req.cwd,
+            "src/t1.ts",
+            `export const version = ${workerCalls};\n`,
+          );
+          handle.complete({ output: `worker attempt ${workerCalls}` });
+          return;
+        }
+        if (req.agent === "troop-verifier") {
+          if (!verifierHandle) {
+            // Hold the first verification open so we can steer while status === "verifying"!
+            verifierHandle = handle;
+            return;
+          }
+          handle.complete({
+            structuredOutput: {
+              pass: true,
+              blockers: [],
+              nonBlockingNotes: [],
+            },
+          });
+        }
+      },
+    });
+
+    const controller = await TroopController.createFromPlan(
+      {
+        goal: "Mid-verify steering test",
+        contractsMarkdown: "# Contracts\n",
+        tasks: [
+          {
+            id: "t1",
+            title: "Task 1",
+            description: "Write src/t1.ts",
+            ownedPaths: ["src/t1.ts"],
+            acceptanceCriteria: ["src/t1.ts exists"],
+          },
+        ],
+      },
+      {
+        repoRoot,
+        worktreeManager: wm,
+        runner,
+        config: {
+          verifierPolicy: "always",
+          finalAdversarialReview: false,
+        },
+      },
+    );
+    controllersToClose.push(controller);
+
+    // Wait until t1 enters verifying with the verifier held open
+    await waitForCondition(
+      () =>
+        controller.store.getTask("t1")?.status === "verifying" &&
+        verifierHandle !== undefined,
+    );
+
+    // Steer t1 WHILE it is verifying — must succeed (queued_note), NOT reject!
+    const steerRes = await controller.mutateDag({
+      steerTasks: [{ taskId: "t1", message: "Switch to v2 helper" }],
+    });
+    assert.equal(steerRes.ok, true);
+    assert.equal(steerRes.steeredResults?.[0]?.mode, "queued_note");
+
+    // Now let the first verifier pass: Step 5 MUST see the new steering note and
+    // re-queue t1 cleanly instead of integrating stale attempt #1!
+    verifierHandle!.complete({
+      structuredOutput: {
+        pass: true,
+        blockers: [],
+        nonBlockingNotes: [],
+      },
+    });
+
+    const completed = await controller.waitUntilSettled();
+    assert.equal(completed.status, "completed");
+    assert.equal(workerCalls, 2);
+    assert.equal(sawSteeredPromptOnSecondAttempt, true);
+    const diffOut = await controller.diff("t1");
+    assert.match(diffOut.patch, /export const version = 2;/);
+  });
+
+  it("16. steers a queued_for_merge task cleanly while paused and re-runs with the steering note", async () => {
+    const { repoRoot, cacheRoot } = initTempGitRepo();
+    const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+    let t1Calls = 0;
+    let sawNoteOnRerun = false;
+    let t1FirstHandle: FakeRunHandle | undefined;
+    const runner = new FakeRunnerAdapter({
+      onSpawn: async (req, handle) => {
+        if (req.agent === "troop-worker") {
+          t1Calls++;
+          if (t1Calls === 1) {
+            t1FirstHandle = handle;
+            writeRelFile(req.cwd, "src/t1.ts", "export const v = 1;\n");
+            return;
+          }
+          sawNoteOnRerun = req.task.includes("Use strict mode");
+          writeRelFile(req.cwd, "src/t1.ts", "export const v = 2;\n");
+          handle.complete({ output: "attempt 2" });
+        }
+      },
+    });
+
+    const controller = await TroopController.createFromPlan(
+      {
+        goal: "Steer queued_for_merge",
+        contractsMarkdown: "# Contracts\n",
+        tasks: [
+          {
+            id: "t1",
+            title: "Task 1",
+            description: "Write src/t1.ts",
+            ownedPaths: ["src/t1.ts"],
+            acceptanceCriteria: ["ok"],
+          },
+        ],
+      },
+      {
+        repoRoot,
+        worktreeManager: wm,
+        runner,
+        config: { verifierPolicy: "off", finalAdversarialReview: false },
+      },
+    );
+    controllersToClose.push(controller);
+
+    await waitForCondition(() => t1FirstHandle !== undefined);
+    // Pause gracefully (drain) so t1 lands in queued_for_merge when it completes
+    const pausePromise = controller.pause({ stopActive: false });
+    t1FirstHandle!.complete({ output: "attempt 1" });
+    await pausePromise;
+    await waitForCondition(
+      () =>
+        controller.store.getRun()?.status === "paused" &&
+        controller.store.getTask("t1")?.status === "queued_for_merge",
+    );
+
+    const steerQueued = await controller.mutateDag({
+      steerTasks: [{ taskId: "t1", message: "Use strict mode" }],
+      resume: true,
+    });
+    assert.equal(steerQueued.ok, true);
+    assert.equal(steerQueued.steeredResults?.[0]?.mode, "retry_with_note");
+
+    const done = await controller.waitUntilSettled();
+    assert.equal(done.status, "completed");
+    assert.equal(t1Calls, 2);
+    assert.equal(sawNoteOnRerun, true);
   });
 });

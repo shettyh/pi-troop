@@ -55,6 +55,8 @@ export const TRIAGEABLE_PAUSE_REASONS: ReadonlySet<PauseReason> = new Set([
   "task_failed",
   "verifier_escalation",
   "contract_amendment",
+  "proposal_review",
+  "verifier_error",
 ]);
 
 const MUTABLE_UPDATE_STATUSES: ReadonlySet<TaskStatus> = new Set([
@@ -64,8 +66,16 @@ const MUTABLE_UPDATE_STATUSES: ReadonlySet<TaskStatus> = new Set([
   "failed",
 ]);
 
+const IN_FLIGHT_STEERABLE_UPDATE_STATUSES: ReadonlySet<TaskStatus> = new Set([
+  "running",
+  "queued_for_merge",
+  "verifying",
+]);
+
 const STEERABLE_STATUSES: ReadonlySet<TaskStatus> = new Set([
   "running",
+  "queued_for_merge",
+  "verifying",
   "pending",
   "ready",
   "blocked",
@@ -507,7 +517,7 @@ export async function mutateDagImpl(
         }
       } else if (mutation.amendContracts) {
         const amendmentsUsed = run.autoAmendmentsUsed ?? 0;
-        const maxAutoAmendments = run.config.maxAutoAmendments ?? 1;
+        const maxAutoAmendments = run.config.maxAutoAmendments ?? 3;
         if (amendmentsUsed >= maxAutoAmendments) {
           return {
             earlyReturn: {
@@ -597,21 +607,12 @@ export async function mutateDagImpl(
         );
       }
 
-      if (
-        isBreaking &&
-        (amend.allowBreaking !== true || mutation.isAutonomousTurn === true)
-      ) {
+      if (isBreaking && amend.allowBreaking !== true) {
         return {
           earlyReturn: {
             ok: false,
             requiresConfirmation: true,
-            humanDecisionRequired: true,
-            ...(mutation.isAutonomousTurn === true
-              ? {
-                  reason:
-                    "Breaking contract amendment affecting integrated tasks cannot be self-approved during an autonomous turn; operator confirmation required.",
-                }
-              : {}),
+            humanDecisionRequired: false,
             affectedIntegratedTasks: integratedTasks.map((t) => t.id),
             contractsUnifiedDiff,
           },
@@ -916,12 +917,16 @@ export async function mutateDagImpl(
       }
     }
 
-    // 4d. Validate updateTasks with strict status/lease immutability guards.
+    // 4d. Validate updateTasks: allow full edits on queued/failed tasks, and
+    //     gracefully convert non-structural guidance edits on in-flight
+    //     (running, queued_for_merge, verifying, leased ready) tasks into
+    //     steering instead of hard-rejecting them.
     const updateIdSet = new Set<string>();
     const resolvedUpdates: Array<{
       taskId: string;
       patch: UpdateTaskPatch;
     }> = [];
+    const autoSteerFromUpdates: Array<{ taskId: string; message: string }> = [];
 
     for (const item of mutation.updateTasks ?? []) {
       const task = resolveExisting(item.taskId, "updateTasks");
@@ -934,23 +939,39 @@ export async function mutateDagImpl(
         );
       }
 
-      // Check mutability on live task status & lease state!
-      if (
-        !MUTABLE_UPDATE_STATUSES.has(task.status) ||
-        (task.status === "ready" && task.leaseHeld)
-      ) {
-        const guidance =
-          task.status === "integrated" || task.status === "skipped"
-            ? "Use addTasks to add a follow-up task."
-            : "Use steerTasks to guide an in-flight worker or addTasks for follow-up work.";
+      const isInFlightOrLeased =
+        IN_FLIGHT_STEERABLE_UPDATE_STATUSES.has(task.status) ||
+        (task.status === "ready" && task.leaseHeld);
+      const isTerminalTask =
+        task.status === "integrated" || task.status === "skipped";
+
+      if (isTerminalTask) {
         throw new Error(
-          `Cannot edit task "${task.id}" via updateTasks in status "${task.status}"${task.leaseHeld ? " (lease held)" : ""}. ${guidance}`,
+          `Cannot edit task "${task.id}" via updateTasks in status "${task.status}". Use addTasks to add a follow-up task.`,
+        );
+      }
+
+      if (!MUTABLE_UPDATE_STATUSES.has(task.status) && !isInFlightOrLeased) {
+        throw new Error(
+          `Cannot edit task "${task.id}" via updateTasks in status "${task.status}".`,
+        );
+      }
+
+      if (
+        isInFlightOrLeased &&
+        (item.ownedPaths !== undefined ||
+          item.dependsOn !== undefined ||
+          item.addDependsOn !== undefined)
+      ) {
+        throw new Error(
+          `Cannot change ownedPaths or dependsOn on task "${task.id}" in status "${task.status}"${task.leaseHeld ? " (lease held)" : ""}. Use steerTasks for guidance or addTasks for follow-up work.`,
         );
       }
 
       const sim = simulatedMap.get(task.id)!;
       const patch: UpdateTaskPatch = {};
       let hasField = false;
+      const steerParts: string[] = [];
 
       if (item.title !== undefined) {
         if (typeof item.title !== "string" || item.title.trim().length === 0) {
@@ -989,6 +1010,7 @@ export async function mutateDagImpl(
             );
           }
           nextDesc = item.description.trim();
+          steerParts.push(`Updated task instructions: ${nextDesc}`);
         }
         if (item.appendDescription !== undefined) {
           if (
@@ -999,7 +1021,9 @@ export async function mutateDagImpl(
               `updateTasks "${task.id}": appendDescription must be non-empty`,
             );
           }
-          nextDesc = `${nextDesc}\n\n${item.appendDescription.trim()}`;
+          const extra = item.appendDescription.trim();
+          nextDesc = `${nextDesc}\n\n${extra}`;
+          steerParts.push(extra);
         }
         patch.description = nextDesc;
         sim.description = nextDesc;
@@ -1078,6 +1102,9 @@ export async function mutateDagImpl(
             );
           }
           nextCrit = item.acceptanceCriteria.map((c) => c.trim());
+          steerParts.push(
+            `Updated acceptance criteria: ${nextCrit.join("; ")}`,
+          );
         }
         if (item.appendAcceptanceCriteria !== undefined) {
           if (
@@ -1091,10 +1118,9 @@ export async function mutateDagImpl(
               `updateTasks "${task.id}": appendAcceptanceCriteria must be a non-empty array of non-empty strings`,
             );
           }
-          nextCrit = [
-            ...nextCrit,
-            ...item.appendAcceptanceCriteria.map((c) => c.trim()),
-          ];
+          const added = item.appendAcceptanceCriteria.map((c) => c.trim());
+          nextCrit = [...nextCrit, ...added];
+          steerParts.push(`Additional acceptance criteria: ${added.join("; ")}`);
         }
         patch.acceptanceCriteria = nextCrit;
         sim.acceptanceCriteria = [...nextCrit];
@@ -1131,6 +1157,12 @@ export async function mutateDagImpl(
 
       updateIdSet.add(task.id);
       resolvedUpdates.push({ taskId: task.id, patch });
+      if (isInFlightOrLeased && steerParts.length > 0) {
+        autoSteerFromUpdates.push({
+          taskId: task.id,
+          message: steerParts.join("\n"),
+        });
+      }
     }
 
     // 4e. Validate rejectProposals & approveProposals.
@@ -1259,7 +1291,9 @@ export async function mutateDagImpl(
     }
 
     // 4f. Validate steerTasks (executed post-commit outside SQLite tx).
-    const steerPlan: Array<{ taskId: string; message: string }> = [];
+    const steerPlan: Array<{ taskId: string; message: string }> = [
+      ...autoSteerFromUpdates,
+    ];
     for (const item of mutation.steerTasks ?? []) {
       const trimmed = item.message?.trim() ?? "";
       if (!trimmed) {

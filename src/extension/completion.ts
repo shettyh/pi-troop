@@ -161,19 +161,19 @@ export function buildWakeupContent(
       const branch = landing.targetBranch ?? "current branch";
       const range = `${shortSha(landing.preApplyHeadSha ?? snapshot.run.baseCommit)}..${shortSha(landing.appliedHeadSha)}`;
       lines.push(
-        `Landing: APPLIED on ${branch} via ${landing.strategyUsed ?? "ff"} (${range}). User can run /troop undo (or ask you to undo) to safely revert this wave.`,
+        `Landing: APPLIED on ${branch} via ${landing.strategyUsed ?? "ff"} (${range}). User can ask you to undo to safely revert this wave.`,
       );
     } else if (landing.status === "fallback_branch") {
       lines.push(
-        `Landing: SAVED ON REVIEW BRANCH ${landing.branchName ?? snapshot.run.integrationBranch}${landing.fallbackReason ? ` (reason: ${landing.fallbackReason})` : ""}. User can review with /troop diff, apply via troop_control(action="apply"), or stack Wave 2 via troop_dispatch(baseRef="${landing.branchName ?? snapshot.run.integrationBranch}").`,
+        `Landing: SAVED ON REVIEW BRANCH ${landing.branchName ?? snapshot.run.integrationBranch}${landing.fallbackReason ? ` (reason: ${landing.fallbackReason})` : ""}. User can ask you to show the diff, apply via troop_control(action="apply"), or stack Wave 2 via troop_dispatch(baseRef="${landing.branchName ?? snapshot.run.integrationBranch}").`,
       );
     } else if (landing.status === "failed") {
       lines.push(
-        `Landing: AUTO-APPLY FAILED (${landing.error ?? "unknown error"}). Changes remain safe on ${snapshot.run.integrationBranch}. User can inspect with /troop diff or apply via troop_control(action="apply").`,
+        `Landing: AUTO-APPLY FAILED (${landing.error ?? "unknown error"}). Changes remain safe on ${snapshot.run.integrationBranch}. User can ask you to show the diff or apply via troop_control(action="apply").`,
       );
     } else if (landing.status === "skipped") {
       lines.push(
-        `Landing: NOT AUTO-APPLIED (autoApply=false). Changes remain on ${snapshot.run.integrationBranch}. User can inspect with /troop diff or apply via troop_control(action="apply").`,
+        `Landing: NOT AUTO-APPLIED (autoApply=false). Changes remain on ${snapshot.run.integrationBranch}. User can ask you to show the diff or apply via troop_control(action="apply").`,
       );
     }
   }
@@ -258,22 +258,22 @@ export function buildWakeupContent(
   lines.push("");
   if (snapshot.run.status === "completed") {
     lines.push(
-      "INSTRUCTION: Deliver a concise, human-readable summary directly to the user covering what changed, key files/verification results, and how it landed (mention `/troop undo` if applied, or the review branch and `/troop diff` / `troop_control(action=\"apply\")` if unapplied). Direct tools (edit, bash, git) remain unlocked — the session is immediately ready for direct follow-up edits, Git/shell commands (e.g. inspect status, merge, commit, push), or another wave via `troop_dispatch`.",
+      "INSTRUCTION: Deliver a concise, plain-English summary directly to the user covering what changed, key files/verification results, and how it landed (mention they can ask you to undo if applied, or ask to review/apply the branch if unapplied; avoid citing internal tool names). Direct tools (edit, bash, git) remain unlocked — the session is immediately ready for direct follow-up edits, Git/shell commands, or another wave.",
     );
   } else if (snapshot.run.status === "paused") {
     const tc = snapshot.triageContext;
     if (tc && !tc.humanDecisionRequired) {
       lines.push(
-        "INSTRUCTION (AUTONOMOUS TRIAGE): Inspect the failure/blocker with `troop_inspect` (`task`, `logs`, `contracts`, or `blackboard` as needed), autonomously remediate via `troop_update` (add remediation task(s), expand non-protected `ownedPaths` & retry, or amend contracts with `resume: true`), and post a brief 1–2 line chat note explaining what you fixed.",
+        "INSTRUCTION (AUTONOMOUS TRIAGE): Inspect the failure, pending proposals, verifier error, or contract blocker with `troop_inspect` as needed, autonomously resolve via `troop_update` (approve/reject proposals, add remediation task(s), expand non-protected `ownedPaths` & retry, or amend contracts with `allowBreaking: true` + reconciliation tasks when needed) or `troop_control(action=\"resume\")` for transient verifier errors, and post a brief 1–2 line plain-English chat note explaining what you fixed.",
       );
     } else {
       lines.push(
-        "INSTRUCTION (HUMAN DECISION REQUIRED — humanDecisionRequired: true): Present the 1-sentence root cause and concrete options to the user (e.g. raise budget via `troop_control(action=\"resume\", maxBudgetUsd=...)`, confirm breaking contract amendment with `allowBreaking: true`, retry/skip via `troop_update`, resolve worktree dependency setup and resume, or `/troop stop`) and wait for their reply.",
+        "INSTRUCTION (HUMAN DECISION REQUIRED — humanDecisionRequired: true): Present the 1-sentence root cause and concrete plain-English options to the user (without internal tool/flag jargon) and wait for their reply.",
       );
     }
   } else {
     lines.push(
-      `INSTRUCTION: Briefly explain to the user why the wave failed, highlight the failing task/diagnostic, note that partial work is preserved on \`${snapshot.run.integrationBranch}\`, and suggest clear next steps (inspect with \`troop_inspect\` / \`/troop diff\`, dispatch a fresh wave via \`troop_dispatch\`, or edit directly).`,
+      `INSTRUCTION: Briefly explain in plain English why the wave failed, highlight the failing task/diagnostic, note that partial work is preserved on \`${snapshot.run.integrationBranch}\`, and suggest clear next steps (inspect the diff, start a new wave, or edit directly).`,
     );
   }
 
@@ -592,22 +592,18 @@ export class TroopLifecycleCoordinator {
       }
     }
 
-    // 3. Pending task proposals (only notify when human review is actually needed:
-    // human_gate policy or paused on proposal_review — never for transient
-    // auto_admit deferrals waiting on an in-flight sibling to settle)
+    // 3. Pending task proposals (emit scrollback milestone only; no toast spam)
     const needsHumanProposalReview =
       snapshot.run.config.proposalPolicy !== "auto_admit" ||
       (snapshot.run.status === "paused" &&
         snapshot.run.pauseReason === "proposal_review");
     if (nextPending > prevPending && needsHumanProposalReview) {
-      const msg = `${nextPending} pending task proposal${nextPending === 1 ? "" : "s"} — review in chat via troop_update.`;
       emitTroopMilestone(this.host.pi, {
         runId: snapshot.run.id,
         kind: "proposal_pending",
         title: `${nextPending} pending task proposal${nextPending === 1 ? "" : "s"}`,
-        detail: "Review in chat via troop_update",
+        detail: "Reviewing in chat",
       });
-      ctx?.ui.notify(msg, "info");
     }
 
     // 4. Final verification started
@@ -651,10 +647,17 @@ export class TroopLifecycleCoordinator {
         totalTasks: counts.total,
       });
 
+      const willWakeup =
+        Boolean(ctx?.hasUI) &&
+        !this.isWakeupSuppressed(snapshot.run.id) &&
+        isHumanCheckpointPause(snapshot.run.pauseReason) &&
+        Boolean(ctrl);
+
       if (
-        snapshot.run.pauseReason === "proposal_review" ||
-        snapshot.run.pauseReason === "contract_amendment" ||
-        snapshot.run.pauseReason === "setup_required"
+        !willWakeup &&
+        (snapshot.run.pauseReason === "proposal_review" ||
+          snapshot.run.pauseReason === "contract_amendment" ||
+          snapshot.run.pauseReason === "setup_required")
       ) {
         ctx?.ui.notify(pauseSummary, "warning");
       }
@@ -811,6 +814,9 @@ export class TroopLifecycleCoordinator {
     this.host.refreshWidget(ctx, snapshot);
     const counts = countTasks(snapshot);
 
+    const willEmitWakeup =
+      Boolean(ctx?.hasUI) && !this.isWakeupSuppressed(snapshot.run.id);
+
     if (snapshot.run.status === "failed") {
       const diag = snapshot.lastDiagnostic?.trim();
       emitTroopMilestone(this.host.pi, {
@@ -821,9 +827,11 @@ export class TroopLifecycleCoordinator {
         integratedCount: counts.integrated,
         totalTasks: counts.total,
       });
-      ctx?.ui.notify(formatStatusReport(snapshot), "warning");
+      if (!willEmitWakeup) {
+        ctx?.ui.notify(formatStatusReport(snapshot), "warning");
+      }
 
-      if (ctx?.hasUI && !this.isWakeupSuppressed(snapshot.run.id)) {
+      if (willEmitWakeup && ctx) {
         const summary = await safeGetCompletionSummary(ctrl, snapshot);
         if (this.generation !== gen || this.isWakeupSuppressed(snapshot.run.id)) {
           return undefined;
@@ -900,14 +908,16 @@ export class TroopLifecycleCoordinator {
           runId: snapshot.run.id,
           kind: "completed_landed",
           title: `Completed & landed${branchLabel} (${baseShort}..${headShort})`,
-          detail: `Strategy: ${strategy} · run /troop undo to revert`,
+          detail: `Strategy: ${strategy} · ask Pi to undo to revert`,
           integratedCount: counts.integrated,
           totalTasks: counts.total,
         });
-        ctx?.ui.notify(
-          `Applied swarm changes to your current branch (${baseShort}..${headShort}). Run \`git diff ${baseShort}..HEAD\` to review or /troop undo to revert.`,
-          "info",
-        );
+        if (!willEmitWakeup) {
+          ctx?.ui.notify(
+            `Applied swarm changes to your current branch (${baseShort}..${headShort}).`,
+            "info",
+          );
+        }
       } else if (landedOnFallbackBranch) {
         const fallbackBranch =
           applyRes.branchName ?? snapshot.run.integrationBranch;
@@ -929,15 +939,17 @@ export class TroopLifecycleCoordinator {
           kind: "completed_branch",
           title: `Completed — saved on ${fallbackBranch}`,
           detail: applyRes.fallbackReason
-            ? `${applyRes.fallbackReason} · run /troop diff or ask Pi to apply`
-            : "Run /troop diff or ask Pi to apply when ready",
+            ? `${applyRes.fallbackReason} · ask Pi to review or apply`
+            : "Ask Pi to review or apply when ready",
           integratedCount: counts.integrated,
           totalTasks: counts.total,
         });
-        ctx?.ui.notify(
-          `Swarm completed; could not auto-apply directly to your current branch${applyRes.fallbackReason ? ` (${applyRes.fallbackReason})` : ""}. Changes were saved on ${fallbackBranch} — run /troop diff or ask Pi to apply via troop_control.`,
-          "warning",
-        );
+        if (!willEmitWakeup) {
+          ctx?.ui.notify(
+            `Swarm completed; saved on ${fallbackBranch}${applyRes.fallbackReason ? ` (${applyRes.fallbackReason})` : ""}.`,
+            "warning",
+          );
+        }
       } else {
         const errText = applyRes.error ?? "fast-forward failed";
         landing = {
@@ -954,10 +966,12 @@ export class TroopLifecycleCoordinator {
           integratedCount: counts.integrated,
           totalTasks: counts.total,
         });
-        ctx?.ui.notify(
-          `Swarm completed, but could not auto-apply to your current branch: ${errText}. Changes remain safe on ${snapshot.run.integrationBranch} — run /troop diff or ask Pi to apply via troop_control.`,
-          "warning",
-        );
+        if (!willEmitWakeup) {
+          ctx?.ui.notify(
+            `Swarm completed, but could not auto-apply: ${errText}. Changes remain safe on ${snapshot.run.integrationBranch}.`,
+            "warning",
+          );
+        }
       }
     } else {
       landing = {
@@ -969,11 +983,13 @@ export class TroopLifecycleCoordinator {
         runId: snapshot.run.id,
         kind: "completed_not_applied",
         title: `Completed (${counts.integrated}/${counts.total}) — ready on ${snapshot.run.integrationBranch}`,
-        detail: "Run /troop diff or ask Pi to apply when ready",
+        detail: "Ask Pi to review or apply when ready",
         integratedCount: counts.integrated,
         totalTasks: counts.total,
       });
-      ctx?.ui.notify(formatStatusReport(snapshot), "info");
+      if (!willEmitWakeup) {
+        ctx?.ui.notify(formatStatusReport(snapshot), "info");
+      }
     }
 
     if (this.generation !== gen) {

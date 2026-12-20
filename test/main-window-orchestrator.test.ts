@@ -17,7 +17,9 @@ import {
 import { formatStatusReport } from "../src/cli-format.ts";
 import { resolveRunConfig } from "../src/config.ts";
 import { TroopController } from "../src/controller.ts";
+import { evaluateSwarmWorthiness } from "../src/dag.ts";
 import { buildWakeupContent } from "../src/extension/completion.ts";
+import { isPromptRelatedToRecentWave } from "../src/extension/orchestrator-tools.ts";
 import {
   TROOP_MILESTONE_ENTRY_TYPE,
   TROOP_WAKEUP_MESSAGE_TYPE,
@@ -505,9 +507,16 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
       tasks: [
         {
           id: "t0",
-          title: "Task",
-          description: "Do work",
+          title: "Task A",
+          description: "Do work A",
           ownedPaths: ["src/a.ts"],
+          acceptanceCriteria: ["Done"],
+        },
+        {
+          id: "t1",
+          title: "Task B",
+          description: "Do work B",
+          ownedPaths: ["src/b.ts"],
           acceptanceCriteria: ["Done"],
         },
       ],
@@ -613,6 +622,13 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
           ownedPaths: ["src/core.ts"],
           acceptanceCriteria: ["Passes"],
         },
+        {
+          id: "adapter",
+          title: "Adapter",
+          description: "Implement adapter",
+          ownedPaths: ["src/adapter.ts"],
+          acceptanceCriteria: ["Passes"],
+        },
       ],
     };
 
@@ -696,7 +712,7 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
     };
     assert.equal(drDetails.ok, true);
     assert.equal(drDetails.dryRun, true);
-    assert.equal(drDetails.taskCount, 1);
+    assert.equal(drDetails.taskCount, 2);
     const written = JSON.parse(fs.readFileSync(drDetails.planPath, "utf8"));
     assert.equal(written.goal, "Security test");
     assert.equal(written.contractsMarkdown, "# Contract v1");
@@ -783,9 +799,16 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
         tasks: [
           {
             id: "t0",
-            title: "Long",
-            description: "Long work",
+            title: "Long A",
+            description: "Long work A",
             ownedPaths: ["src/a.ts"],
+            acceptanceCriteria: ["Done"],
+          },
+          {
+            id: "t1",
+            title: "Long B",
+            description: "Long work B",
+            ownedPaths: ["src/b.ts"],
             acceptanceCriteria: ["Done"],
           },
         ],
@@ -808,6 +831,9 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
           if (req.nodeId.startsWith("t1:")) {
             fs.writeFileSync(path.join(req.cwd, "src", "a.ts"), "export const a = 1;\n");
             handle.complete({ output: "Implemented a.ts" });
+          } else if (req.nodeId.startsWith("t2:")) {
+            fs.writeFileSync(path.join(req.cwd, "src", "b.ts"), "export const b = 2;\n");
+            handle.complete({ output: "Implemented b.ts" });
           } else if (req.nodeId.startsWith("remedy-wrong:")) {
             fs.writeFileSync(path.join(req.cwd, "src", "other.ts"), "export const x = 1;\n");
             handle.complete({ output: "Tried wrong file" });
@@ -870,11 +896,19 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
         tasks: [
           {
             id: "t1",
-            title: "Initial task",
+            title: "Initial task A",
             phase: "Phase 1",
             description: "Write src/a.ts",
             ownedPaths: ["src/a.ts"],
             acceptanceCriteria: ["a.ts exists"],
+          },
+          {
+            id: "t2",
+            title: "Initial task B",
+            phase: "Phase 1",
+            description: "Write src/b.ts",
+            ownedPaths: ["src/b.ts"],
+            acceptanceCriteria: ["b.ts exists"],
           },
         ],
       },
@@ -1119,7 +1153,7 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
     );
     assert.match(autoTriageWakeup, /AUTONOMOUS TRIAGE/);
     assert.match(autoTriageWakeup, /troop_update/);
-    assert.match(autoTriageWakeup, /brief 1–2 line chat note/);
+    assert.match(autoTriageWakeup, /brief 1–2 line plain-English chat note/);
 
     const humanWakeup = buildWakeupContent(
       {
@@ -2006,8 +2040,15 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
             {
               id: "t1",
               title: "Task 1",
-              description: "Do work",
+              description: "Do work 1",
               ownedPaths: ["src/a.ts"],
+              acceptanceCriteria: ["Done"],
+            },
+            {
+              id: "t2",
+              title: "Task 2",
+              description: "Do work 2",
+              ownedPaths: ["src/b.ts"],
               acceptanceCriteria: ["Done"],
             },
           ],
@@ -2149,5 +2190,319 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
     assert.deepEqual(capturedMutation?.steerTasks, [
       { taskId: "new-helper", message: "Watch out for edge cases" },
     ]);
+  });
+
+  it("enforces anti-swarm fast path for single-task and tiny sequential plans while allowing parallel and stacked waves", async () => {
+    const single = evaluateSwarmWorthiness([
+      { id: "t1", dependsOn: [], ownedPaths: ["src/a.ts"] },
+    ]);
+    assert.equal(single.worthy, false);
+
+    const tinySeq = evaluateSwarmWorthiness([
+      { id: "t1", dependsOn: [], ownedPaths: ["src/a.ts"] },
+      { id: "t2", dependsOn: ["t1"], ownedPaths: ["src/b.ts"] },
+    ]);
+    assert.equal(tinySeq.worthy, false);
+    assert.equal(tinySeq.parallelismRatio, 1);
+    assert.equal(tinySeq.estimatedOwnedFileCount, 2);
+
+    const parallel = evaluateSwarmWorthiness([
+      { id: "t1", dependsOn: [], ownedPaths: ["src/a.ts"] },
+      { id: "t2", dependsOn: [], ownedPaths: ["src/b.ts"] },
+    ]);
+    assert.equal(parallel.worthy, true);
+    assert.equal(parallel.parallelismRatio, 2);
+
+    const repoRoot = makeTempDir("pi-troop-fastpath-");
+    initGitRepo(repoRoot);
+    let createCalled = 0;
+    const fakePi = makeFakePi();
+    const ext = createPiTroopExtension({
+      resolveRepoRoot: () => repoRoot,
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (id) => new FleetRunsPublisher(id),
+      createRunner: () => new FakeRunnerAdapter(),
+      createFromPlan: async () => {
+        createCalled++;
+        throw new Error("should not be called for fast-path plan");
+      },
+      openActive: async () => null,
+      openLatestRun: async () => null,
+    });
+    ext(fakePi.pi);
+
+    const { ctx } = makeFakeCtx({ cwd: repoRoot, hasUI: true });
+    await fakePi.emitEvent("session_start", {}, ctx);
+    const fastRes = await fakePi.callTool(
+      "troop_dispatch",
+      {
+        goal: "Fix typo",
+        contracts: "# C",
+        tasks: [
+          {
+            id: "fix",
+            title: "Fix typo",
+            description: "Fix one line",
+            ownedPaths: ["src/a.ts"],
+            acceptanceCriteria: ["Fixed"],
+          },
+        ],
+      },
+      ctx,
+    );
+    assert.equal(createCalled, 0);
+    assert.equal((fastRes.details as { ok: boolean }).ok, false);
+    assert.equal(
+      (fastRes.details as { fastPathRecommended?: boolean }).fastPathRecommended,
+      true,
+    );
+    assert.match(fastRes.text, /Fast path recommended/);
+  });
+
+  it("clears sticky warmSnapshot and widget when unrelated user chat starts while suppressing redundant completion toasts", async () => {
+    const repoRoot = makeTempDir("pi-troop-warm-clear-");
+    initGitRepo(repoRoot);
+    const completedRun: SwarmRun = {
+      schemaVersion: 1,
+      id: "run-warm-1",
+      goal: "Refactor auth",
+      baseCommit: "11111111",
+      integrationBranch: "troop/run-warm-1/integration",
+      expectedIntegrationSha: "22222222",
+      contractVersion: 1,
+      contractSha256: "abc",
+      status: "completed",
+      targetBranch: "main",
+      preApplyHeadSha: "11111111",
+      appliedHeadSha: "22222222",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      config: resolveRunConfig(),
+      budget: { spawnsUsed: 2, inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0.02 },
+    };
+    const completedSnap: TroopStatusSnapshot = {
+      run: completedRun,
+      tasks: [
+        {
+          id: "t1",
+          title: "Auth",
+          description: "Auth",
+          dependsOn: [],
+          ownedPaths: ["src/auth.ts"],
+          acceptanceCriteria: ["ok"],
+          leaseHeld: false,
+          status: "integrated",
+          attempts: [],
+        },
+      ],
+      blackboardCount: 0,
+      contractsMarkdown: "# C",
+      activeWorkers: 0,
+      mergeQueueDepth: 0,
+    };
+
+    assert.equal(
+      isPromptRelatedToRecentWave("undo that last change", completedSnap, null),
+      true,
+    );
+    assert.equal(
+      isPromptRelatedToRecentWave("explain how Promise.race works", completedSnap, null),
+      false,
+    );
+
+    const fakePi = makeFakePi();
+    let onStateChangeCb: ((snap: TroopStatusSnapshot) => void) | undefined;
+    let currentSnap: TroopStatusSnapshot = {
+      ...completedSnap,
+      run: { ...completedRun, status: "running" },
+    };
+    const ext = createPiTroopExtension({
+      resolveRepoRoot: () => repoRoot,
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (id) => new FleetRunsPublisher(id),
+      createRunner: () => new FakeRunnerAdapter(),
+      createFromPlan: async (_plan, opts) => {
+        onStateChangeCb = opts.onStateChange;
+        return {
+          waitUntilSettled: async () => currentSnap.run,
+          pause: async () => {},
+          resume: async () => {},
+          diff: async () => ({ stat: "", patch: "", truncated: false }),
+          apply: async () => ({
+            ok: true,
+            mode: "auto",
+            strategyUsed: "ff",
+            targetBranch: "main",
+            preApplyHeadSha: "11111111",
+            appliedHeadSha: "22222222",
+          }),
+          abort: async () => {},
+          clean: async () => {},
+          getSnapshot: () => currentSnap,
+          inspectTask: () => {
+            throw new Error("none");
+          },
+          getRecentAuditEvents: () => [],
+          shutdown: async () => {},
+        } as TroopControllerLike;
+      },
+      openActive: async () => null,
+      openLatestRun: async () => null,
+    });
+    ext(fakePi.pi);
+
+    const { ctx, notifications } = makeFakeCtx({ cwd: repoRoot, hasUI: true });
+    const widgetHistory: Array<unknown> = [];
+    ctx.ui.setWidget = (_key: string, factory: unknown) => {
+      widgetHistory.push(factory);
+    };
+    await fakePi.emitEvent("session_start", {}, ctx);
+    await fakePi.callTool(
+      "troop_dispatch",
+      {
+        goal: "Refactor auth",
+        contracts: "# C",
+        tasks: [
+          {
+            id: "t1",
+            title: "A",
+            description: "A",
+            ownedPaths: ["src/a.ts"],
+            acceptanceCriteria: ["ok"],
+          },
+          {
+            id: "t2",
+            title: "B",
+            description: "B",
+            ownedPaths: ["src/b.ts"],
+            acceptanceCriteria: ["ok"],
+          },
+        ],
+      },
+      ctx,
+    );
+
+    // Transition to completed: wakeup fires, redundant completion toast is NOT emitted
+    currentSnap = completedSnap;
+    onStateChangeCb?.(completedSnap);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(fakePi.sentMessages.length, 1);
+    assert.equal(
+      notifications.some((n) => /Applied swarm changes/.test(n.message)),
+      false,
+    );
+
+    // Wave-related prompt preserves warm context
+    const related = await fakePi.emitEvent(
+      "before_agent_start",
+      { systemPrompt: "BASE", messageType: "user", prompt: "can you undo the wave?" },
+      ctx,
+    );
+    assert.ok(related && typeof related === "object");
+
+    // Unrelated prompt immediately clears warm snapshot and dismisses the widget
+    const unrelated = await fakePi.emitEvent(
+      "before_agent_start",
+      {
+        systemPrompt: "BASE",
+        messageType: "user",
+        prompt: "explain how JavaScript closures work",
+      },
+      ctx,
+    );
+    assert.equal(unrelated, undefined);
+    assert.equal(widgetHistory[widgetHistory.length - 1], undefined);
+  });
+
+  it("resets turn origin on agent_end so a finished autonomous wakeup never leaks into the next operator turn", async () => {
+    const repoRoot = makeTempDir("pi-troop-turn-origin-");
+    initGitRepo(repoRoot);
+    const capturedAutonomous: boolean[] = [];
+    const pausedRun: SwarmRun = {
+      schemaVersion: 1,
+      id: "run-origin",
+      goal: "Origin test",
+      baseCommit: "11111111",
+      integrationBranch: "troop/run-origin/integration",
+      expectedIntegrationSha: "11111111",
+      contractVersion: 1,
+      contractSha256: "abc",
+      status: "paused",
+      pauseReason: "task_failed",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      config: resolveRunConfig(),
+      budget: { spawnsUsed: 1, inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 },
+    };
+
+    const fakePi = makeFakePi();
+    const ext = createPiTroopExtension({
+      resolveRepoRoot: () => repoRoot,
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (id) => new FleetRunsPublisher(id),
+      createRunner: () => new FakeRunnerAdapter(),
+      createFromPlan: async () => {
+        throw new Error("unused");
+      },
+      openActive: async () => ({
+        waitUntilSettled: async () => pausedRun,
+        pause: async () => {},
+        resume: async () => {},
+        mutateDag: async (mut) => {
+          capturedAutonomous.push(Boolean(mut.isAutonomousTurn));
+          return { ok: true, resumed: true };
+        },
+        diff: async () => ({ stat: "", patch: "", truncated: false }),
+        apply: async () => ({ ok: true, mode: "auto" }),
+        abort: async () => {},
+        clean: async () => {},
+        getSnapshot: () => ({
+          run: pausedRun,
+          tasks: [
+            {
+              id: "t1",
+              title: "T1",
+              description: "T1",
+              dependsOn: [],
+              ownedPaths: ["src/a.ts"],
+              acceptanceCriteria: ["ok"],
+              leaseHeld: false,
+              status: "failed",
+              attempts: [],
+            },
+          ],
+          blackboardCount: 0,
+          contractsMarkdown: "# C",
+          activeWorkers: 0,
+          mergeQueueDepth: 0,
+        }),
+        inspectTask: () => {
+          throw new Error("none");
+        },
+        getRecentAuditEvents: () => [],
+        shutdown: async () => {},
+      }),
+      openLatestRun: async () => null,
+    });
+    ext(fakePi.pi);
+
+    const { ctx } = makeFakeCtx({ cwd: repoRoot, hasUI: true });
+    await fakePi.emitEvent("session_start", {}, ctx);
+
+    await fakePi.emitEvent(
+      "before_agent_start",
+      {
+        systemPrompt: "BASE",
+        messageType: "custom",
+        message: { customType: TROOP_WAKEUP_MESSAGE_TYPE },
+      },
+      ctx,
+    );
+    await fakePi.callTool("troop_update", { retryTasks: [{ taskId: "t1" }] }, ctx);
+    assert.equal(capturedAutonomous[0], true);
+
+    await fakePi.emitEvent("agent_end", { messages: [] }, ctx);
+    await fakePi.callTool("troop_update", { retryTasks: [{ taskId: "t1" }] }, ctx);
+    assert.equal(capturedAutonomous[1], false);
   });
 });

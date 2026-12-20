@@ -9,7 +9,9 @@ import { DEFAULT_PROTECTED_PATHS, resolveRunConfig } from "../src/config.ts";
 import { buildCleanGitEnv } from "../src/io.ts";
 import {
   LOCKFILE_OFFLINE_SETUP_TABLE,
+  LOCKFILE_STANDARD_SETUP_TABLE,
   detectOfflineLockfileSetupCommand,
+  detectStandardLockfileSetupCommand,
 } from "../src/worktree/deps.ts";
 import {
   WorktreeManager,
@@ -1277,9 +1279,10 @@ describe("Dependency provisioning, traps & applyIntegration", () => {
           "module.exports = 'orig';\n",
         );
       } else {
-        // Non-CoW filesystems (e.g., Linux ext4) block cleanly with actionable guidance
-        assert.equal(cowRes.strategy, "blocked");
-        assert.match(cowRes.error ?? "", /Copy-on-Write clone unavailable/);
+        // Non-CoW filesystems (e.g., Linux ext4) fall back seamlessly to symlink in auto mode
+        assert.equal(cowRes.strategy, "symlink");
+        assert.ok(cowRes.syntheticPaths.includes("sync-server/node_modules"));
+        assert.match(cowRes.warning ?? "", /Copy-on-Write unavailable/);
       }
 
       // Unconditionally verify sub-package discovery + provisioning via symlink mode across all OSes/filesystems
@@ -2384,6 +2387,52 @@ describe("Dependency provisioning, traps & applyIntegration", () => {
       await wmFail.cleanupRunWorktrees("r-lock-fail", true);
     } finally {
       await failRepo.cleanup();
+    }
+  });
+
+  it("auto-falls back from offline lockfile to standard install and CoW to symlink in auto mode", async () => {
+    // 1. Standard install fallback table covers all lockfiles
+    assert.ok(LOCKFILE_STANDARD_SETUP_TABLE.length >= 5);
+    const stdDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-troop-std-lock-"));
+    try {
+      assert.equal(await detectStandardLockfileSetupCommand(stdDir), undefined);
+      await fs.writeFile(path.join(stdDir, "package-lock.json"), "{}");
+      const detected = await detectStandardLockfileSetupCommand(stdDir);
+      assert.equal(detected?.lockfile, "package-lock.json");
+      assert.match(detected?.command ?? "", /^npm ci/);
+    } finally {
+      await fs.rm(stdDir, { recursive: true, force: true });
+    }
+
+    // 2. In auto mode with no traps, if CoW clone fails on a locked/non-CoW path,
+    //    auto-fallback switches seamlessly to symlink instead of blocking on setup_required!
+    const repo = await createTempRepo({
+      ".gitignore": "node_modules/\n",
+      "package.json": JSON.stringify({ name: "cow-sym-fallback", version: "1.0.0" }),
+    });
+    const lockedDir = path.join(repo.root, "node_modules/locked-dir");
+    try {
+      await fs.mkdir(lockedDir, { recursive: true });
+      await fs.writeFile(path.join(lockedDir, "file.js"), "module.exports = 1;\n");
+      const wm = await WorktreeManager.create(repo.root, { cacheRoot: repo.cacheRoot });
+      const wt = await wm.ensureWorkerWorktree("r-sym-fb", "t1", repo.baseCommit);
+
+      if (process.getuid?.() !== 0) {
+        await fs.chmod(lockedDir, 0o000);
+        const res = await wm.provisionWorktreeDeps(wt, {
+          worktreeNodeModulesMode: "auto",
+        });
+        assert.equal(res.strategy, "symlink");
+        assert.equal(
+          (await fs.lstat(path.join(wt, "node_modules"))).isSymbolicLink(),
+          true,
+        );
+      }
+
+      await wm.cleanupRunWorktrees("r-sym-fb", true);
+    } finally {
+      await fs.chmod(lockedDir, 0o755).catch(() => undefined);
+      await repo.cleanup();
     }
   });
 });

@@ -74,8 +74,8 @@ export const DEFAULT_RUN_CONFIG: Readonly<RunConfig> = Object.freeze({
   maxRetriesPerTask: 2,
   maxInterruptionsPerTask: 3,
   maxVerifierRetries: 1,
-  maxAutoRemediations: 2,
-  maxAutoAmendments: 1,
+  maxAutoRemediations: 5,
+  maxAutoAmendments: 3,
   stallTimeoutMs: 300_000,
   perMergeVerifyCommands: Object.freeze([]) as unknown as string[],
   finalVerifyCommands: Object.freeze([]) as unknown as string[],
@@ -278,11 +278,11 @@ export function resolveRunConfig(partial?: Partial<RunConfig>): RunConfig {
   }
 
   const maxAutoRemediations = assertNonNegativeInteger(
-    partial?.maxAutoRemediations ?? DEFAULT_RUN_CONFIG.maxAutoRemediations ?? 2,
+    partial?.maxAutoRemediations ?? DEFAULT_RUN_CONFIG.maxAutoRemediations ?? 5,
     "maxAutoRemediations",
   );
   const maxAutoAmendments = assertNonNegativeInteger(
-    partial?.maxAutoAmendments ?? DEFAULT_RUN_CONFIG.maxAutoAmendments ?? 1,
+    partial?.maxAutoAmendments ?? DEFAULT_RUN_CONFIG.maxAutoAmendments ?? 3,
     "maxAutoAmendments",
   );
   const maxProposedTasksPerRun = assertNonNegativeInteger(

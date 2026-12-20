@@ -465,6 +465,10 @@ export async function runMergeLane(
     });
   };
 
+  // Record steering note count at verification entry so mid-verify steering
+  // re-queues cleanly at Step 5 instead of integrating stale code.
+  const initialSteeringNotesCount = task.steeringNotes?.length ?? 0;
+
   // Stale-contract defense-in-depth check before Step 0.
   if (
     task.activeContractVersion !== undefined &&
@@ -843,7 +847,7 @@ export async function runMergeLane(
 
   // ---- Step 5: Atomic CAS Integration ----
   const step5Check = await host.withLock<{
-    disposition: "proceed" | "aborted" | "stale_contract" | "skip";
+    disposition: "proceed" | "aborted" | "stale_contract" | "steered" | "skip";
     effectiveContractVersion?: number;
     liveContractVersion?: number;
   }>(async () => {
@@ -857,6 +861,9 @@ export async function runMergeLane(
     }
     if (verifySignal.aborted || isRunTerminal(liveRun.status)) {
       return { disposition: "aborted" };
+    }
+    if ((live.steeringNotes?.length ?? 0) > initialSteeringNotesCount) {
+      return { disposition: "steered" };
     }
     const effectiveContractVersion =
       live.activeContractVersion ?? meta.contractVersion;
@@ -874,6 +881,45 @@ export async function runMergeLane(
   if (step5Check.disposition !== "proceed") {
     if (!host.isClosed()) {
       await resetVerifyClean();
+    }
+    if (step5Check.disposition === "steered") {
+      await host.worktree.rollbackWorkerWorktree(
+        host.runId,
+        task.id,
+        attemptBaseSha,
+      );
+      await host.withLock(async () => {
+        if (host.isClosed()) return;
+        const liveRun = host.requireRun();
+        const live = host.store.getTask(task.id);
+        if (!live || live.status !== "verifying") return;
+        if (isRunTerminal(liveRun.status)) return;
+        host.store.transaction(() => {
+          host.store.discardAttemptBlackboard(task.id, attemptNum, false);
+          host.store.discardAttemptProposals(
+            task.id,
+            attemptNum,
+            "Steered during verification",
+          );
+          host.store.updateTask(task.id, {
+            status: "ready",
+            candidateCommitSha: null,
+            activeRunId: null,
+            pendingSpawnRequestId: null,
+            leaseHeld: false,
+          });
+          host.applyRecomputedStates();
+        });
+        host.appendAudit({
+          type: "task_status_changed",
+          taskId: task.id,
+          from: "verifying",
+          to: "ready",
+          reason: "Operator steering arrived during verification; re-queued cleanly",
+        });
+        host.emitStateChange();
+      });
+      return;
     }
     if (step5Check.disposition === "stale_contract") {
       await host.withLock(async () => {
