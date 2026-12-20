@@ -16,6 +16,7 @@ import {
   buildSoloDecisionScoutDraft,
   classifyAttemptFailure,
   computeCriticalPathLength,
+  computeTroopSingleAgentFastPath,
   detectVerifierFalsePositives,
   extractAdaptiveReviewMetrics,
   formatCompareMarkdown,
@@ -758,5 +759,98 @@ describe("head-to-head A/B compare runner", () => {
     assert.ok(md.includes("1.50x"));
     assert.ok(md.includes("fast-path"));
     assert.ok(md.includes("modular-commerce"));
+  });
+
+  it("does not misclassify provider errors, timeouts, or empty crashes as single-agent fast-path", () => {
+    // Real fast-path pass
+    assert.equal(
+      computeTroopSingleAgentFastPath({
+        hasTroopRun: false,
+        hasError: false,
+        passed: true,
+        hasRepoChanges: true,
+        inputTokens: 18_000,
+        outputTokens: 4_000,
+      }),
+      true,
+    );
+
+    // Real fast-path attempt that edited files but failed a hidden test
+    assert.equal(
+      computeTroopSingleAgentFastPath({
+        hasTroopRun: false,
+        hasError: false,
+        passed: false,
+        hasRepoChanges: true,
+        inputTokens: 12_000,
+        outputTokens: 2_000,
+      }),
+      true,
+    );
+
+    // Provider error / quota / OAuth crash before doing work
+    assert.equal(
+      computeTroopSingleAgentFastPath({
+        hasTroopRun: false,
+        hasError: true,
+        passed: false,
+        hasRepoChanges: false,
+        inputTokens: 0,
+        outputTokens: 0,
+      }),
+      false,
+    );
+
+    // Silent zero-token no-op crash without repo edits
+    assert.equal(
+      computeTroopSingleAgentFastPath({
+        hasTroopRun: false,
+        hasError: false,
+        passed: false,
+        hasRepoChanges: false,
+        inputTokens: 0,
+        outputTokens: 0,
+      }),
+      false,
+    );
+
+    // Dispatched troop swarm wave
+    assert.equal(
+      computeTroopSingleAgentFastPath({
+        hasTroopRun: true,
+        hasError: false,
+        passed: true,
+        hasRepoChanges: true,
+        inputTokens: 100_000,
+        outputTokens: 20_000,
+      }),
+      false,
+    );
+  });
+
+  it("classifies missing verify binaries (exit 127 / command not found) as infra_or_runtime", () => {
+    const task = makeTask("types", [
+      makeAttempt("verify_cmd_failed", {
+        attempt: 1,
+        summary: 'Command "tsc --noEmit" failed (exit 127):\nsh: tsc: command not found',
+      }),
+      makeAttempt("verify_cmd_failed", {
+        attempt: 2,
+        summary: 'Command "node --test" failed (exit 1): AssertionError',
+      }),
+    ]);
+
+    const first = classifyAttemptFailure(task, task.attempts[0]!);
+    const second = classifyAttemptFailure(task, task.attempts[1]!);
+    assert.equal(first?.bucket, "infra_or_runtime");
+    assert.equal(second?.bucket, "worker_impl_bug");
+  });
+
+  it("specifies wave-fanout return values checked by hidden acceptance tests", () => {
+    assert.match(waveFanoutScenario.goal, /inc\(delta\?\).*returning the updated total/i);
+    assert.match(
+      waveFanoutScenario.goal,
+      /registerCollector\(collector\)\s+returning the registered collector/i,
+    );
   });
 });
