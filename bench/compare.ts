@@ -86,6 +86,30 @@ export function buildArmGlobalConfig(
 }
 
 /**
+ * Determines whether a `troop` compare arm genuinely used the main-window
+ * single-agent fast path rather than crashing before doing work (e.g., on
+ * provider quota/OAuth errors or timeouts).
+ */
+export function computeTroopSingleAgentFastPath(params: {
+  hasTroopRun: boolean;
+  hasError: boolean;
+  passed: boolean;
+  hasRepoChanges: boolean;
+  inputTokens: number;
+  outputTokens: number;
+}): boolean {
+  if (params.hasTroopRun || params.hasError) {
+    return false;
+  }
+  return (
+    params.passed ||
+    params.hasRepoChanges ||
+    params.inputTokens > 0 ||
+    params.outputTokens > 0
+  );
+}
+
+/**
  * Builds the natural user prompt passed to `pi -p --mode json` for a `pi-troop`
  * compare arm under RFC-0004 (no `/troop run` bypass).
  */
@@ -290,6 +314,7 @@ export async function executeLiveCompareArm(
     // 3. Otherwise capture any dirty working tree and grade HEAD.
     const headSha = await gitQuiet(repoRoot, ["rev-parse", "HEAD"]);
     let gradeRef = "HEAD";
+    let committedDirtyTree = false;
     if (headSha !== baseCommit) {
       gradeRef = "HEAD";
     } else if (
@@ -298,7 +323,7 @@ export async function executeLiveCompareArm(
     ) {
       gradeRef = `troop/${latestRunId}/integration`;
     } else {
-      await commitDirtyWorkingTreeIfNeeded(repoRoot, arm);
+      committedDirtyTree = await commitDirtyWorkingTreeIfNeeded(repoRoot, arm);
       gradeRef = "HEAD";
     }
 
@@ -314,7 +339,21 @@ export async function executeLiveCompareArm(
       ).toFixed(6),
     );
     const humanInterventions = metrics?.status === "paused" ? 1 : 0;
-    const singleAgentFastPath = !latestRunId;
+    const error = res.timedOut
+      ? `Timed out after ${opts.timeoutMs ?? 900_000}ms`
+      : res.parsed.errorMessage && !grade.passed
+        ? `Provider error: ${res.parsed.errorMessage.slice(0, 300)}`
+        : !metrics && !grade.passed && res.exitCode !== 0
+          ? res.stderr.trim().slice(0, 300) || `pi exited ${res.exitCode}`
+          : undefined;
+    const singleAgentFastPath = computeTroopSingleAgentFastPath({
+      hasTroopRun: Boolean(latestRunId),
+      hasError: error !== undefined,
+      passed: grade.passed,
+      hasRepoChanges: headSha !== baseCommit || committedDirtyTree,
+      inputTokens,
+      outputTokens,
+    });
 
     return {
       scenarioId: scenario.id,
@@ -330,13 +369,7 @@ export async function executeLiveCompareArm(
       ...(metrics ? { metrics } : {}),
       humanInterventions,
       singleAgentFastPath,
-      ...(res.timedOut
-        ? { error: `Timed out after ${opts.timeoutMs ?? 900_000}ms` }
-        : res.parsed.errorMessage && !grade.passed
-          ? { error: `Provider error: ${res.parsed.errorMessage.slice(0, 300)}` }
-          : !metrics && !grade.passed && res.exitCode !== 0
-            ? { error: res.stderr.trim().slice(0, 300) || `pi exited ${res.exitCode}` }
-            : {}),
+      ...(error !== undefined ? { error } : {}),
     };
   } finally {
     if (!opts.keepRepos) {

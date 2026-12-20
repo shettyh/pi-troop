@@ -14,6 +14,9 @@ import type {
   MastFailureBucket,
 } from "./types.ts";
 
+const VERIFY_ENV_INFRA_ERROR_RE =
+  /\b(?:exit\s+127|command not found|not recognized as an internal or external command)\b/i;
+
 export const MAST_FAILURE_BUCKETS: readonly MastFailureBucket[] = Object.freeze(
   [
     "scout_bad_split",
@@ -119,12 +122,20 @@ export function classifyAttemptFailure(
       };
     }
 
-    case "verify_cmd_failed":
+    case "verify_cmd_failed": {
+      if (attempt.summary && VERIFY_ENV_INFRA_ERROR_RE.test(attempt.summary)) {
+        return {
+          ...base,
+          bucket: "infra_or_runtime",
+          reason: `Verification command missing or unavailable in environment (${attempt.summary})`,
+        };
+      }
       return {
         ...base,
         bucket: "worker_impl_bug",
         reason: `Verification command failed inside valid scope (${attempt.summary || "verify_cmd_failed"})`,
       };
+    }
 
     case "worker_error":
     case "interrupted":

@@ -695,10 +695,10 @@ export const waveFanoutScenario: DogfoodScenario = {
   goal: [
     "Build a zero-dependency TypeScript metrics pipeline on top of the existing MetricsRegistry.",
     "1. Define shared types in src/types.ts: MetricLabels, MetricKind, CounterOptions, HistogramOptions, CounterSnapshot, HistogramBucket, HistogramSnapshot, MetricSnapshot, and MetricCollector.",
-    "2. Implement src/collectors/counter.ts exporting createCounter(options) with inc(delta?), value(), snapshot(), reset(), rejecting negative or non-finite deltas with RangeError.",
-    "3. Implement src/collectors/histogram.ts exporting createHistogram(options) with observe(value), snapshot(), reset(), sorted deduplicated cumulative buckets, sum, and count, rejecting non-finite observations with RangeError.",
-    "4. Implement src/formatters/prom.ts exporting formatPrometheus(snapshots) rendering standard Prometheus text exposition format with sorted escaped labels, histogram _bucket (including +Inf), _sum, and _count lines.",
-    "5. Update src/registry.ts (preserving existing register/has/listNames/size/clear behavior while adding registerCollector, getCollector, collectAll, and toPrometheus) and export createCounter, createHistogram, formatPrometheus, MetricsRegistry, and shared types from src/index.ts.",
+    "2. Implement src/collectors/counter.ts exporting createCounter(options) with inc(delta?) (defaulting delta to 1 and returning the updated total), value(), snapshot(), reset(), rejecting negative or non-finite deltas with RangeError.",
+    "3. Implement src/collectors/histogram.ts exporting createHistogram(options) with observe(value), snapshot(), reset(), sorted deduplicated cumulative buckets ({ le, count }), sum, and count, rejecting non-finite observations with RangeError.",
+    "4. Implement src/formatters/prom.ts exporting formatPrometheus(snapshots) rendering standard Prometheus text exposition format (returning \"\" for an empty array) with sorted escaped labels, histogram _bucket (including +Inf), _sum, and _count lines.",
+    "5. Update src/registry.ts (preserving existing register/has/listNames/size/clear behavior while adding registerCollector(collector) returning the registered collector, getCollector(name), collectAll(), and toPrometheus()) and export createCounter, createHistogram, formatPrometheus, MetricsRegistry, and shared types from src/index.ts.",
   ].join("\n"),
   files: {
     "package.json": PACKAGE_JSON,
