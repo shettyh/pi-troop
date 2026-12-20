@@ -1279,9 +1279,10 @@ describe("Dependency provisioning, traps & applyIntegration", () => {
           "module.exports = 'orig';\n",
         );
       } else {
-        // Non-CoW filesystems (e.g., Linux ext4) block cleanly with actionable guidance
-        assert.equal(cowRes.strategy, "blocked");
-        assert.match(cowRes.error ?? "", /Copy-on-Write clone unavailable/);
+        // Non-CoW filesystems (e.g., Linux ext4) fall back seamlessly to symlink in auto mode
+        assert.equal(cowRes.strategy, "symlink");
+        assert.ok(cowRes.syntheticPaths.includes("sync-server/node_modules"));
+        assert.match(cowRes.warning ?? "", /Copy-on-Write unavailable/);
       }
 
       // Unconditionally verify sub-package discovery + provisioning via symlink mode across all OSes/filesystems
