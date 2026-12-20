@@ -48,7 +48,7 @@ While scouts or a wave are active, `pi-troop` mounts a persistent, focusable tre
 
 ### Tree Hierarchy
 
-- **Root:** `● Troop(<goal>)  ████░░░░ done/total · N active · M verifying · $cost   ↓ tree`
+- **Root:** `● Troop(<goal>)  ████░░░░ done/total · N active · M verifying · $cost   Alt+T tree`
 - **Scouts:** Live `⌕ scout · <topic>` rows while scouting; automatically collapses to `▸ ✓ scouts (N/N)` once a wave dispatches (still expandable to inspect scout streams).
 - **Phase groups:** Collapsible `▾ Phase N (done/total)` headers shown only when tasks carry `phase`; otherwise tasks appear flat directly under the root.
 - **Worker tasks:** Status glyph (`●` running, `◆` verifying, `⧗` queued for merge, `✓` integrated, `○` pending, `⚠` stalled/blocked, `✗` failed), task ID & title, optional `[easy]`/`[med]`/`[hard]` badge (shown only when tiered worker models are configured or a task escalated), attempt `#N` (when `> 1`), live current action, and elapsed time.
@@ -58,7 +58,7 @@ While scouts or a wave are active, `pi-troop` mounts a persistent, focusable tre
 
 | Action | Keys / Mouse |
 | --- | --- |
-| Enter tree from main editor | `↓` when editor is empty, `Alt+T` anytime (even with draft text), or click any row |
+| Enter tree from main editor | `Alt+T` anytime (even with draft text), `Alt+↓` (or `↓` when editor is empty), or click any row |
 | Move selection in tree | `↑` / `↓` (or `j` / `k`) |
 | Fold / unfold scouts or phase groups | `←` / `→` (or `Enter` on group header) |
 | Open agent's full-pane live stream | `Enter` on an agent row, or left-click any agent row |

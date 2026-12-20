@@ -9,6 +9,7 @@ import { AgentStreamStore } from "../src/extension/agent-stream-store.ts";
 import {
   TroopTreeController,
   shouldEnterTreeOnDownArrow,
+  shouldEnterTreeOnTerminalInput,
 } from "../src/extension/tree-controller.ts";
 import type { TroopLandingState } from "../src/extension/types.ts";
 import {
@@ -219,8 +220,8 @@ describe("below-editor Troop widget renderer", () => {
     assert.equal(lines.length, 7);
     assert.match(lines[1], /^ ├─ ⚠ t1.*\[stalled\?\] 2m00s$/);
     assert.ok(lines.some((l) => /… \+4 more active/.test(l)));
-    assert.ok(lines.some((l) => /⚠ 1 contract blocker — review via troop_update/.test(l)));
-    assert.ok(lines.some((l) => /└─ ⚠ 2 pending proposals — review via troop_update/.test(l)));
+    assert.ok(lines.some((l) => /⚠ 1 contract blocker — ask Pi to review in chat/.test(l)));
+    assert.ok(lines.some((l) => /└─ ⚠ 2 pending proposals — ask Pi to review in chat/.test(l)));
   });
 
   it("auto-collapses to 1 calm warm/ready line across all completed landing states", () => {
@@ -241,7 +242,7 @@ describe("below-editor Troop widget renderer", () => {
           strategyUsed: "ff",
           targetBranch: "android",
         },
-        expected: /2\/2 landed · \/troop undo/,
+        expected: /2\/2 landed · ask Pi to undo/,
       },
       {
         landing: {
@@ -250,7 +251,7 @@ describe("below-editor Troop widget renderer", () => {
           strategyUsed: "branch",
           branchName: "troop/review-1",
         },
-        expected: /2\/2 on troop\/review-1 · \/troop diff or ask in chat/,
+        expected: /2\/2 on troop\/review-1 · ask Pi for diff or apply/,
       },
       {
         landing: {
@@ -258,7 +259,7 @@ describe("below-editor Troop widget renderer", () => {
           status: "failed",
           error: "merge conflict",
         },
-        expected: /2\/2 auto-apply failed · \/troop diff or ask in chat/,
+        expected: /2\/2 auto-apply failed · ask Pi for diff or apply/,
       },
       {
         landing: {
@@ -266,7 +267,7 @@ describe("below-editor Troop widget renderer", () => {
           status: "skipped",
           branchName: "troop/run-1",
         },
-        expected: /2\/2 ready on troop\/run-1 · \/troop diff or ask in chat/,
+        expected: /2\/2 ready on troop\/run-1 · ask Pi for diff or apply/,
       },
       {
         landing: {
@@ -278,7 +279,7 @@ describe("below-editor Troop widget renderer", () => {
       },
       {
         landing: null,
-        expected: /2\/2 done · \/troop diff/,
+        expected: /2\/2 done · ask Pi for diff/,
       },
     ];
 
@@ -316,8 +317,8 @@ describe("below-editor Troop widget renderer", () => {
     );
     assert.equal(paused.length, 4); // root + pause hint + diag + divider
     assert.match(paused[0], /paused: task failed/);
-    assert.match(paused[1], /^ ├─ ⚠ task failed/);
-    assert.match(paused[2], /^ └─ ✗ t7 — gradle test exited 1 \(\/troop status t7\)/);
+    assert.match(paused[1], /^ ├─ ⚠ task failed — ask Pi to retry or fix/);
+    assert.match(paused[2], /^ └─ ✗ t7 — gradle test exited 1$/);
 
     const failed = renderTroopWidgetLines(
       makeSnapshot({
@@ -330,7 +331,7 @@ describe("below-editor Troop widget renderer", () => {
     );
     assert.equal(failed.length, 3); // root + failure row + divider
     assert.match(failed[0], /failed · 0\/1 · 1 failed/);
-    assert.match(failed[1], /^ └─ ✗ t7 · Tests — fatal merge error/);
+    assert.match(failed[1], /^ └─ ✗ t7 · Tests — fatal merge error$/);
   });
 
   it("strictly clamps visible width across narrow and wide terminals and applies theme tokens safely", () => {
@@ -900,7 +901,7 @@ describe("below-editor Troop widget renderer", () => {
     assert.match(lines[0], /paused: integrity error/);
     assert.match(
       lines[1],
-      /^ ├─ ⚠ integration branch diverged externally — \/troop status or \/troop diff to inspect$/,
+      /^ ├─ ⚠ integration branch diverged externally — ask Pi to inspect diff$/,
     );
     // Run-level pauseReason -> must not prefix unrelated failed task ID
     assert.match(
@@ -1083,7 +1084,7 @@ describe("Interactive Focusable TroopTreeWidget, AgentStreamOverlay, and 5-condi
       ],
     });
     const preDispatchLines = widget.render(100);
-    assert.match(preDispatchLines[0]!, /Troop\(Scouting codebase…\).*1 scouting.*↓ tree/);
+    assert.match(preDispatchLines[0]!, /Troop\(Scouting codebase…\).*1 scouting.*Alt\+T tree/);
     assert.match(preDispatchLines[1]!, /⌕ scout Auth flow.*grep verifyToken src\/.*30s/);
 
     // Mouse click directly on the scout row opens its stream immediately
@@ -1265,6 +1266,8 @@ describe("Interactive Focusable TroopTreeWidget, AgentStreamOverlay, and 5-condi
 
     const initialLines = overlay.render(100);
     assert.match(initialLines[0]!, /t1 · Queue.*worker \[med: anthropic\/claude-sonnet-4\].*1\/2/);
+    assert.equal(measureVisibleWidth(initialLines[0]!), 100);
+    assert.ok(initialLines[0]!.endsWith("┐"), `expected top border to end with ┐, got: ${initialLines[0]}`);
     assert.equal(overlay.isFollowingEnd(), true);
     assert.ok(initialLines.some((l) => l.includes("log line 30")));
 
@@ -1712,5 +1715,324 @@ describe("Interactive Focusable TroopTreeWidget, AgentStreamOverlay, and 5-condi
     ctrl.dispose(ctx2);
     await openPromise;
     assert.equal(overlayPromiseResolved, true);
+  });
+
+  it("distinguishes autonomous triage pauses from human checkpoints and emits zero stale /troop status|diff|undo or troop_update strings", () => {
+    const autoTriageSnap = makeSnapshot({
+      run: makeRun({ status: "paused", pauseReason: "final_verify_failed" }),
+      tasks: [makeTask({ id: "t1", status: "integrated" })],
+      activeWorkers: 0,
+      lastDiagnostic: "npm test failed (exit 1)",
+      triageContext: {
+        pauseReason: "final_verify_failed",
+        remediationsUsed: 0,
+        maxAutoRemediations: 5,
+        remediationsRemaining: 5,
+        amendmentsUsed: 0,
+        maxAutoAmendments: 3,
+        amendmentsRemaining: 3,
+        stagnated: false,
+        humanDecisionRequired: false,
+        failedTasks: [],
+        pendingContractBlockers: [],
+      },
+    });
+
+    const autoThemed = renderTroopWidgetLines(autoTriageSnap, {
+      width: 120,
+      theme: mockTheme,
+    });
+    assert.ok(autoThemed[0]!.includes("<accent>●"));
+    assert.ok(autoThemed[0]!.includes("<accent>auto-triaging: final verify failed"));
+    assert.ok(autoThemed[1]!.includes("<accent>◆"));
+    assert.ok(autoThemed[1]!.includes("auto-triaging final verify failed…"));
+    assert.ok(autoThemed[2]!.includes("npm test failed (exit 1)"));
+
+    const humanCheckpointSnap = makeSnapshot({
+      run: makeRun({ status: "paused", pauseReason: "final_verify_failed" }),
+      tasks: [makeTask({ id: "t1", status: "integrated" })],
+      activeWorkers: 0,
+      lastDiagnostic: "npm test failed (exit 1)",
+      triageContext: {
+        ...autoTriageSnap.triageContext!,
+        humanDecisionRequired: true,
+        stagnated: true,
+      },
+    });
+
+    const humanThemed = renderTroopWidgetLines(humanCheckpointSnap, {
+      width: 120,
+      theme: mockTheme,
+    });
+    assert.ok(humanThemed[0]!.includes("<warning>●"));
+    assert.ok(humanThemed[0]!.includes("<warning>paused: final verify failed"));
+    assert.ok(humanThemed[1]!.includes("<warning>⚠"));
+    assert.ok(humanThemed[1]!.includes("ask Pi to retry or fix"));
+
+    // Verify ZERO stale removed command references across all pause reasons, failed states, and landing states
+    const stalePattern = /\/troop (?:status|diff|undo)\b|troop_update/;
+    const pauseReasons = [
+      "budget_exceeded",
+      "spawn_ceiling",
+      "setup_required",
+      "proposal_review",
+      "contract_amendment",
+      "task_failed",
+      "verifier_error",
+      "verifier_escalation",
+      "final_verify_failed",
+      "integrity_error",
+      "recovered",
+      "user",
+    ] as const;
+
+    for (const reason of pauseReasons) {
+      const lines = renderTroopWidgetLines(
+        makeSnapshot({
+          run: makeRun({ status: "paused", pauseReason: reason }),
+          tasks: [makeTask({ id: "t1", status: "failed" })],
+          activeWorkers: 0,
+          pendingProposalsCount: 1,
+          pendingContractBlockersCount: 1,
+          lastDiagnostic: "sample diag",
+        }),
+        { width: 120 },
+      );
+      assert.doesNotMatch(lines.join("\n"), stalePattern, `stale string in pauseReason=${reason}`);
+    }
+
+    for (const failedSnap of [
+      makeSnapshot({
+        run: makeRun({ status: "failed" }),
+        tasks: [makeTask({ id: "t1", title: "Alpha", status: "failed" })],
+        activeWorkers: 0,
+        lastDiagnostic: "boom",
+      }),
+      makeSnapshot({
+        run: makeRun({ status: "failed" }),
+        tasks: [makeTask({ id: "t1", title: "Alpha", status: "failed" })],
+        activeWorkers: 0,
+      }),
+      makeSnapshot({
+        run: makeRun({ status: "failed" }),
+        tasks: [],
+        activeWorkers: 0,
+      }),
+    ]) {
+      const lines = renderTroopWidgetLines(failedSnap, { width: 120 });
+      assert.doesNotMatch(lines.join("\n"), stalePattern);
+    }
+
+    for (const landing of [
+      null,
+      { runId: "r", status: "applied" as const, strategyUsed: "ff" as const },
+      { runId: "r", status: "fallback_branch" as const, branchName: "troop/x" },
+      { runId: "r", status: "failed" as const, error: "conflict" },
+      { runId: "r", status: "skipped" as const, branchName: "troop/x" },
+      { runId: "r", status: "undone" as const },
+    ]) {
+      const lines = renderTroopWidgetLines(
+        makeSnapshot({
+          run: makeRun({ status: "completed" }),
+          tasks: [makeTask({ id: "t1", status: "integrated" })],
+          activeWorkers: 0,
+        }),
+        { width: 120, landing },
+      );
+      assert.doesNotMatch(lines.join("\n"), stalePattern);
+    }
+  });
+
+  it("shows collision-free Alt+T hint when agents are live, ↓ / Alt+T when idle, and supports attachTerminalInput + Alt+Down / Option+T entry", () => {
+    const widget = new TroopTreeWidget({
+      getNowMs: () => Date.parse("2026-12-19T10:05:30Z"),
+    });
+
+    // Active worker -> shows Alt+T tree (collision-free when pi-subagents is live)
+    widget.update({
+      snapshot: makeSnapshot({
+        tasks: [makeTask({ id: "t1", status: "running" })],
+        activeWorkers: 1,
+      }),
+    });
+    const activeRoot = widget.render(100)[0]!;
+    assert.match(activeRoot, /Alt\+T tree$/);
+    assert.doesNotMatch(activeRoot, /↓ \/ Alt\+T tree/);
+
+    // Idle / completed run -> shows ↓ / Alt+T tree
+    widget.update({
+      snapshot: makeSnapshot({
+        run: makeRun({ status: "completed" }),
+        tasks: [makeTask({ id: "t1", status: "integrated" })],
+        activeWorkers: 0,
+      }),
+    });
+    const idleRoot = widget.render(110)[0]!;
+    assert.match(idleRoot, /↓ \/ Alt\+T tree$/);
+
+    // shouldEnterTreeOnTerminalInput accepts ↓, Alt+Down (\x1b[1;3B), and macOS Option+T (†)
+    const fakeEditorObj = {
+      text: "",
+      getText() {
+        return fakeEditorObj.text;
+      },
+      setText(t: string) {
+        fakeEditorObj.text = t;
+      },
+      render: () => [] as string[],
+      invalidate: () => {},
+    };
+    const fakeEditor = fakeEditorObj as unknown as Component;
+    const base = {
+      data: "\x1b[B",
+      widgetMounted: true,
+      hasSelectableRows: true,
+      hasOverlay: false,
+      treeFocused: false,
+      editorText: "",
+      focusedComponent: fakeEditor,
+    };
+    assert.equal(shouldEnterTreeOnTerminalInput(base), true);
+    assert.equal(
+      shouldEnterTreeOnTerminalInput({ ...base, data: "\x1b[1;3B" }),
+      true,
+    );
+    assert.equal(shouldEnterTreeOnTerminalInput({ ...base, data: "†" }), true);
+    // Rejects Alt+Down and † when editor has text or overlay is open
+    assert.equal(
+      shouldEnterTreeOnTerminalInput({
+        ...base,
+        data: "\x1b[1;3B",
+        editorText: "typing",
+      }),
+      false,
+    );
+    assert.equal(
+      shouldEnterTreeOnTerminalInput({
+        ...base,
+        data: "†",
+        hasOverlay: true,
+      }),
+      false,
+    );
+
+    // attachTerminalInput hooks eagerly before widget mount, and handles Alt+Down / † once mounted
+    let listener: ((data: string) => { consume?: boolean } | undefined) | null =
+      null;
+    let hookRegistrations = 0;
+    let focusedComp: Component | null = fakeEditor;
+    let mountedWidget: Component | null = null;
+    const fakeTui = {
+      terminal: { rows: 24 },
+      getFocusedComponent: () => focusedComp,
+      setFocus(c: Component | null) {
+        focusedComp = c;
+      },
+      hasOverlay: () => false,
+      requestRender() {},
+    } as unknown as TUI;
+    const fakeCtx = {
+      hasUI: true,
+      mode: "tui",
+      ui: {
+        setWidget(_key: string, content: unknown) {
+          mountedWidget =
+            typeof content === "function" ? content(fakeTui, undefined) : null;
+        },
+        setStatus() {},
+        getEditorText: () => "",
+        onTerminalInput(
+          handler: (data: string) => { consume?: boolean } | undefined,
+        ) {
+          hookRegistrations++;
+          listener = handler;
+          return () => {
+            listener = null;
+          };
+        },
+      },
+    } as unknown as ExtensionContext;
+
+    const ctrl = new TroopTreeController({ widgetKey: "pi-troop" });
+    ctrl.attachTerminalInput(fakeCtx);
+    assert.equal(hookRegistrations, 1);
+    const activeListener = listener as
+      | ((data: string) => { consume?: boolean } | undefined)
+      | null;
+    assert.ok(activeListener);
+    // Before mount, listener is a safe no-op
+    assert.equal(activeListener("\x1b[1;3B"), undefined);
+
+    // Mounting widget reuses the eagerly registered hook without re-registering
+    ctrl.refresh(fakeCtx, makeSnapshot(), null);
+    assert.equal(hookRegistrations, 1);
+    assert.ok(mountedWidget);
+
+    // Alt+Down enters tree
+    assert.equal(activeListener("\x1b[1;3B")?.consume, true);
+    assert.equal(focusedComp, mountedWidget);
+
+    // Return to editor, then macOS Option+T (†) enters tree
+    (mountedWidget as TroopTreeWidget).handleInput("\x1b");
+    assert.equal(focusedComp, fakeEditor);
+    assert.equal(activeListener("†")?.consume, true);
+    assert.equal(focusedComp, mountedWidget);
+
+    ctrl.dispose(fakeCtx);
+  });
+
+  it("preserves explicit newlines, capped indentation, and ANSI sanitization in AgentStreamOverlayComponent", () => {
+    const store = new AgentStreamStore();
+    store.upsertAgent("worker:t1", {
+      role: "worker",
+      label: "t1 · Verify",
+      taskId: "t1",
+      status: "running",
+    });
+    store.appendEntry("worker:t1", {
+      kind: "verify",
+      ts: "2026-12-19T10:15:30Z",
+      text: [
+        "\x1b[31mFAIL test/sync.test.ts\x1b[0m",
+        "  AssertionError: expected 1 to equal 2",
+        "    at runCheck (src/sync.ts:42:7)",
+        "                deeply indented line beyond 8 spaces",
+      ].join("\n"),
+    });
+
+    const overlay = new AgentStreamOverlayComponent({
+      store,
+      initialAgentNodeId: "worker:t1",
+      getAgentIds: () => ["worker:t1"],
+      tui: { terminal: { rows: 24 }, requestRender() {} } as unknown as TUI,
+      onClose: () => {},
+    });
+
+    const lines = overlay.render(90);
+    const bodyLines = lines.slice(1, -4).map((l) => stripAnsi(l));
+    const failIdx = bodyLines.findIndex((l) => l.includes("FAIL test/sync.test.ts"));
+    assert.ok(failIdx >= 0, "expected FAIL header line");
+
+    // First visual line carries timestamp + glyph
+    assert.match(bodyLines[failIdx]!, /^│ 10:15:30 {2}✓ FAIL test\/sync\.test\.ts\s+│$/);
+    // Subsequent logical lines stay on separate lines with "│ " + 12-space prefix alignment + preserved leading indentation
+    assert.match(
+      bodyLines[failIdx + 1]!,
+      /^│ {13}  AssertionError: expected 1 to equal 2\s+│$/,
+    );
+    assert.match(
+      bodyLines[failIdx + 2]!,
+      /^│ {13}    at runCheck \(src\/sync\.ts:42:7\)\s+│$/,
+    );
+    // 16 leading spaces capped to 8 leading spaces (1 border pad + 12 alignment + 8 indent = 21 spaces)
+    assert.match(
+      bodyLines[failIdx + 3]!,
+      /^│ {21}deeply indented line beyond 8 spaces\s+│$/,
+    );
+
+    // Ensure ANSI escapes were stripped from entry content
+    for (const line of bodyLines) {
+      assert.equal(line.includes("\x1b"), false);
+    }
   });
 });

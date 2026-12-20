@@ -5,6 +5,7 @@ import { formatUsd } from "../format-utils.ts";
 import { buildCleanGitEnv } from "../io.ts";
 import { buildScoutResearchPrompt } from "../prompts/builders.ts";
 import {
+  SLOW_PER_MERGE_COMMAND_MS,
   formatRepoMemoryForScoutPrompt,
   readRepoMemory,
 } from "../repo-memory.ts";
@@ -17,7 +18,7 @@ import type {
   SpawnRequest,
 } from "../types.ts";
 import {
-  detectSuggestedFinalVerifyCommands,
+  detectSuggestedVerifyCommands,
   loadEffectiveConfig,
   type EffectiveConfigResult,
   type UserConfigOptions,
@@ -129,22 +130,60 @@ function readGitDirtyStatus(repoRoot: string): {
   }
 }
 
+export function resolveAutoVerifyCommandsForRepo(repoRoot: string): {
+  perMerge: string[];
+  final: string[];
+} {
+  const detected = detectSuggestedVerifyCommands(repoRoot);
+  const repoMemory = readRepoMemory(repoRoot);
+  const slowSet = new Set(repoMemory?.verifiedCommands.slowCommands ?? []);
+  const durations = repoMemory?.verifiedCommands.commandDurationsMs ?? {};
+  const isSlow = (cmd: string): boolean =>
+    slowSet.has(cmd) ||
+    (typeof durations[cmd] === "number" &&
+      durations[cmd] > SLOW_PER_MERGE_COMMAND_MS);
+
+  const allPerMergeCandidates = Array.from(
+    new Set([
+      ...detected.perMerge,
+      ...(repoMemory?.verifiedCommands.perMerge ?? []),
+    ]),
+  );
+  let perMerge = allPerMergeCandidates.filter((cmd) => !isSlow(cmd));
+  if (perMerge.length === 0) {
+    perMerge = detected.final.filter((cmd) => !isSlow(cmd));
+  }
+  const demotedFromPerMerge = allPerMergeCandidates.filter(isSlow);
+  const final = Array.from(
+    new Set([
+      ...detected.final,
+      ...demotedFromPerMerge,
+      ...(repoMemory?.verifiedCommands.final ?? []),
+    ]),
+  );
+  return { perMerge, final };
+}
+
 export function buildTroopRepoContextFooter(
   repoRoot: string,
   effective: EffectiveConfigResult,
 ): string {
   const cfg = effective.config;
-  const detected = detectSuggestedFinalVerifyCommands(repoRoot);
+  const autoVerify = resolveAutoVerifyCommandsForRepo(repoRoot);
+  const perMergeLabel =
+    autoVerify.perMerge.length > 0
+      ? `${autoVerify.perMerge.join(" ; ")} (auto-detected)`
+      : "(none detected)";
   const finalLabel =
-    detected.length > 0
-      ? `${detected.join(" ; ")} (auto-detected)`
+    autoVerify.final.length > 0
+      ? `${autoVerify.final.join(" ; ")} (auto-detected)`
       : "(none detected)";
 
   const lines: string[] = [
     "[TROOP REPO CONTEXT]",
     `Defaults: maxConcurrency=${cfg.maxConcurrency} | autoApply=${cfg.autoApply}`,
     `Protected paths: ${cfg.protectedPaths.join(", ")}`,
-    `Verify commands: final=${finalLabel}`,
+    `Verify commands: perMerge=${perMergeLabel} | final=${finalLabel}`,
   ];
 
   // Working-tree cleanliness status

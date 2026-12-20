@@ -1036,4 +1036,99 @@ describe("Live Pi Orchestrator UX & Controller-Level Completion (RFC-0004)", () 
     assert.equal(formatAuditLogs([]), "No audit events recorded.");
     assert.match(formatStatusReport(makeSnapshot()), /pi-troop run/);
   });
+
+  it("emits Plan started milestone exactly once even when createFromPlan fires onStateChange(running) before returning", async () => {
+    const rich = makeRichFakePi();
+    const ext = createPiTroopExtension({
+      resolveRepoRoot: () => tmpDir!,
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createRunner: () => new FakeRunnerAdapter(),
+      createFromPlan: async (_plan, opts) => {
+        const runningSnap = makeSnapshot({
+          run: makeRun({ id: "20261220-sync-plan-01", status: "running" }),
+        });
+        const fake = makeFakeController(runningSnap, {
+          onStateChange: opts.onStateChange,
+        });
+        // Simulate real TroopController.createFromPlan emitting running before returning
+        opts.onStateChange?.(runningSnap);
+        return fake.ctrl;
+      },
+      openActive: async () => null,
+      openLatestRun: async () => null,
+    });
+    ext(rich.pi);
+
+    const { ctx } = makeRichFakeCtx({ hasUI: true, cwd: tmpDir! });
+    await rich.emitEvent("session_start", {}, ctx);
+
+    await rich.callTool(
+      "troop_dispatch",
+      {
+        goal: "Verify single plan_started milestone",
+        contracts: "# Contract v1",
+        tasks: [
+          {
+            id: "mod-a",
+            title: "Module A",
+            description: "Implement A",
+            ownedPaths: ["src/a.ts"],
+            acceptanceCriteria: ["Compiles"],
+          },
+          {
+            id: "mod-b",
+            title: "Module B",
+            description: "Implement B",
+            ownedPaths: ["src/b.ts"],
+            acceptanceCriteria: ["Compiles"],
+          },
+        ],
+      },
+      ctx,
+    );
+
+    const planStartedMilestones = rich.appendedEntries.filter(
+      (e) =>
+        e.customType === TROOP_MILESTONE_ENTRY_TYPE &&
+        (e.data as TroopMilestoneData).kind === "plan_started",
+    );
+    assert.equal(planStartedMilestones.length, 1);
+  });
+
+  it("omits default fleetPublisher unless createFleetPublisher is explicitly overridden", async () => {
+    const observedFleetPublishers: Array<unknown> = [];
+
+    const defaultPi = makeRichFakePi();
+    const defaultExt = createPiTroopExtension({
+      resolveRepoRoot: () => tmpDir!,
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createRunner: (_pi, opts) => {
+        observedFleetPublishers.push(opts.fleetPublisher);
+        return new FakeRunnerAdapter();
+      },
+      openActive: async () => null,
+      openLatestRun: async () => null,
+    });
+    defaultExt(defaultPi.pi);
+    const { ctx: ctx1 } = makeRichFakeCtx({ hasUI: true, cwd: tmpDir! });
+    await defaultPi.emitEvent("session_start", {}, ctx1);
+    assert.equal(observedFleetPublishers[0], undefined);
+
+    const customPi = makeRichFakePi();
+    const customExt = createPiTroopExtension({
+      resolveRepoRoot: () => tmpDir!,
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (id) => new FleetRunsPublisher(id),
+      createRunner: (_pi, opts) => {
+        observedFleetPublishers.push(opts.fleetPublisher);
+        return new FakeRunnerAdapter();
+      },
+      openActive: async () => null,
+      openLatestRun: async () => null,
+    });
+    customExt(customPi.pi);
+    const { ctx: ctx2 } = makeRichFakeCtx({ hasUI: true, cwd: tmpDir! });
+    await customPi.emitEvent("session_start", {}, ctx2);
+    assert.ok(observedFleetPublishers[1] instanceof FleetRunsPublisher);
+  });
 });

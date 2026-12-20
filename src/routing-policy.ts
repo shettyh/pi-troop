@@ -89,7 +89,9 @@ function isCoreContractPath(filePath: string): boolean {
     .replace(/\\/g, "/")
     .replace(/^\.\//, "")
     .replace(/\/?\*\*?$/, "");
-  if (!cleaned || isDocsOnlyPath(cleaned)) return false;
+  if (!cleaned || isDocsOnlyPath(cleaned) || isTestFilePath(cleaned)) {
+    return false;
+  }
   return CORE_CONTRACT_PATH_RE.test(cleaned);
 }
 
@@ -198,7 +200,10 @@ export function classifyTaskDifficulty(
   const touchesContractPath = ownedPaths.some((p) => isContractPath(p));
   const touchesCoreContractPath = ownedPaths.some((p) => isCoreContractPath(p));
   const touchesContractReferenced = ownedPaths.some(
-    (p) => !isDocsOnlyPath(p) && isFileReferencedInContracts(p, contractsMarkdown),
+    (p) =>
+      !isDocsOnlyPath(p) &&
+      !isTestFilePath(p) &&
+      isFileReferencedInContracts(p, contractsMarkdown),
   );
   const hasRecursiveProdGlob = ownedPaths.some(
     (p) => !isDocsOnlyPath(p) && !isTestFilePath(p) && p.includes("**"),
@@ -258,7 +263,7 @@ export function classifyTaskDifficulty(
   if (touchesCoreContractPath) {
     raiseFloor(2, "contract_schema_path");
   } else if (touchesContractReferenced) {
-    if (fanOut >= 3 || task.risk === "medium") {
+    if (fanOut >= 3 || (task.risk === "medium" && explicitPrior !== "easy")) {
       raiseFloor(2, "contract_surface_high_impact");
     } else if (explicitPrior !== "easy" || task.risk !== "low") {
       raiseFloor(1, "contract_referenced_path");

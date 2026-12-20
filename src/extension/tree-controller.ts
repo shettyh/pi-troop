@@ -72,6 +72,30 @@ export function shouldEnterTreeOnDownArrow(input: DownArrowGuardInput): boolean 
   return true;
 }
 
+/**
+ * Terminal-input guard for entering the below-editor swarm tree on `↓`,
+ * collision-free `Alt+Down`, or macOS Option+T (`†`) when the editor is empty
+ * and no overlay is open.
+ */
+export function shouldEnterTreeOnTerminalInput(
+  input: DownArrowGuardInput,
+): boolean {
+  if (!input.data || isKeyRelease(input.data)) return false;
+  const isTriggerKey =
+    matchesKey(input.data, "down") ||
+    matchesKey(input.data, "alt+down") ||
+    input.data === "\x1b\x1b[B" ||
+    input.data === "†";
+  if (!isTriggerKey) return false;
+  if (!input.widgetMounted || !input.hasSelectableRows) return false;
+  if (input.hasOverlay) return false;
+  if (input.treeFocused) return false;
+  if (input.editorText.length > 0) return false;
+  if (!isMainEditorComponent(input.focusedComponent)) return false;
+  if (input.focusedComponent.isShowingAutocomplete?.()) return false;
+  return true;
+}
+
 export interface TroopTreeControllerOptions {
   widgetKey: string;
   onSteerWorker?: (
@@ -134,6 +158,14 @@ export class TroopTreeController {
     return this.widget;
   }
 
+  /**
+   * Eagerly attaches the `onTerminalInput` listener (e.g. on `session_start`)
+   * so pi-troop registers ahead of sibling extensions that may also bind `↓`.
+   */
+  attachTerminalInput(ctx: ExtensionContext): void {
+    this.ensureTerminalInputHook(ctx);
+  }
+
   private ensureTerminalInputHook(ctx: ExtensionContext): void {
     if (!ctx.hasUI || typeof ctx.ui.onTerminalInput !== "function") return;
     if (this.unsubscribeTerminalInput && this.terminalInputCtx === ctx) return;
@@ -156,7 +188,7 @@ export class TroopTreeController {
         typeof activeUiCtx.ui.getEditorText === "function"
           ? activeUiCtx.ui.getEditorText()
           : "";
-      const shouldEnter = shouldEnterTreeOnDownArrow({
+      const shouldEnter = shouldEnterTreeOnTerminalInput({
         data,
         widgetMounted: Boolean(this.mountedCtx && widget && !widget.isEmpty()),
         hasSelectableRows: Boolean(widget?.hasSelectableRows()),

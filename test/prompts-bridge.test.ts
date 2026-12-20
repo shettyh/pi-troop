@@ -19,6 +19,7 @@ import {
   resolveRunConfig,
 } from "../src/config.ts";
 import { truncateAtWordBoundary } from "../src/controller/bridge-host.ts";
+import { summarizePassedVerifyCommands } from "../src/controller/merge-pipeline.ts";
 import { computeUnifiedDiff } from "../src/diff-util.ts";
 import {
   TROOP_SCOUT_SYSTEM_PROMPT,
@@ -197,8 +198,13 @@ describe("JSON schemas & system prompts", () => {
     assert.doesNotMatch(TROOP_SCOUT_SYSTEM_PROMPT, /ScoutDraft/);
     assert.match(TROOP_WORKER_SYSTEM_PROMPT, /ownedPaths/);
     assert.match(TROOP_WORKER_SYSTEM_PROMPT, /contract_blocker/);
+    assert.match(TROOP_WORKER_SYSTEM_PROMPT, /exported symbol name, signature, parameter order, return shape, and error type/i);
+    assert.match(TROOP_WORKER_SYSTEM_PROMPT, /1-line interface_note/i);
     assert.match(TROOP_VERIFIER_SYSTEM_PROMPT, /escalation/);
     assert.match(TROOP_VERIFIER_SYSTEM_PROMPT, /nonBlockingNotes/);
+    assert.match(TROOP_VERIFIER_SYSTEM_PROMPT, /Deterministic Verification Already Passed/);
+    assert.match(TROOP_VERIFIER_SYSTEM_PROMPT, /concrete, realistic, reproducible defects/i);
+    assert.match(TROOP_VERIFIER_SYSTEM_PROMPT, /speculative, adversarial-caller hypotheticals/i);
   });
 });
 
@@ -991,6 +997,309 @@ describe("Prompt builders & retry packet preservation", () => {
     });
 
     assert.doesNotMatch(prompt, /Pending Task Proposals/);
+  });
+
+  it("renders Deterministic Verification Already Passed in buildVerifierPrompt and buildFinalVerifierPrompt when passedVerifyCommands is non-empty", () => {
+    const run = makeSampleRun();
+    const task = makeSampleTask();
+    const passed = [
+      { command: "npm run typecheck", durationMs: 420, summary: "0 errors" },
+      { command: "npm test", durationMs: 1280, summary: "tests 18, pass 18, fail 0" },
+    ];
+
+    const perTask = buildVerifierPrompt({
+      run,
+      task,
+      contractsMarkdown: "# Contract v1",
+      allTasks: [task],
+      blackboardEntries: [],
+      diffText: "diff --git a/src/auth/parser.ts b/src/auth/parser.ts\n+export const ok = true;\n",
+      passedVerifyCommands: passed,
+    });
+    assert.match(
+      perTask,
+      /## Deterministic Verification Already Passed \(Controller-Executed\)/,
+    );
+    assert.match(perTask, /`npm run typecheck` — exit 0 \(420ms\) — 0 errors/);
+    assert.match(
+      perTask,
+      /`npm test` — exit 0 \(1280ms\) — tests 18, pass 18, fail 0/,
+    );
+
+    const perTaskWithout = buildVerifierPrompt({
+      run,
+      task,
+      contractsMarkdown: "# Contract v1",
+      allTasks: [task],
+      blackboardEntries: [],
+      diffText: "+ok\n",
+      passedVerifyCommands: [],
+    });
+    assert.doesNotMatch(
+      perTaskWithout,
+      /Deterministic Verification Already Passed/,
+    );
+
+    const finalPrompt = buildFinalVerifierPrompt({
+      run,
+      tasks: [task],
+      contractsMarkdown: "# Contract v1",
+      blackboardEntries: [],
+      diffText: "diff --git a/src/auth/parser.ts b/src/auth/parser.ts\n+export const ok = true;\n",
+      passedVerifyCommands: passed,
+    });
+    assert.match(
+      finalPrompt,
+      /## Deterministic Verification Already Passed \(Controller-Executed\)/,
+    );
+    assert.match(finalPrompt, /`npm test` — exit 0 \(1280ms\) — tests 18, pass 18, fail 0/);
+    assert.match(finalPrompt, /Do NOT block on speculative out-of-contract edge cases/i);
+    assert.match(finalPrompt, /nonBlockingNotes/);
+  });
+
+  it("keeps schemaFeedback AFTER # Frozen Contract and diff for KV prompt-cache prefix stability", () => {
+    const run = makeSampleRun();
+    const task = makeSampleTask();
+    const baseInput = {
+      run,
+      task,
+      contractsMarkdown: "# Contract v1\nStrict contract text.",
+      allTasks: [task],
+      blackboardEntries: [],
+      diffText: "diff --git a/src/auth/parser.ts b/src/auth/parser.ts\n+export const ok = true;\n",
+      passedVerifyCommands: [
+        { command: "npm test", durationMs: 250, summary: "pass 5" },
+      ],
+    };
+
+    const initialPerTask = buildVerifierPrompt(baseInput);
+    const retryPerTask = buildVerifierPrompt({
+      ...baseInput,
+      schemaFeedback: "blockers[0].path was outside task.ownedPaths",
+    });
+
+    const contractIdx = retryPerTask.indexOf("# Frozen Contract (v1)");
+    const diffIdx = retryPerTask.indexOf("## Candidate Diff");
+    const feedbackIdx = retryPerTask.indexOf("Schema / Scope Validation Retry");
+    const verdictIdx = retryPerTask.indexOf("## Verdict Requirements");
+
+    assert.equal(contractIdx, 0);
+    assert.ok(contractIdx < diffIdx);
+    assert.ok(diffIdx < feedbackIdx);
+    assert.ok(feedbackIdx < verdictIdx);
+    // Everything up to "## Verdict Requirements" in initial prompt must be an exact prefix of retry prompt
+    const stablePrefix = initialPerTask.slice(
+      0,
+      initialPerTask.indexOf("## Verdict Requirements"),
+    );
+    assert.equal(retryPerTask.startsWith(stablePrefix), true);
+
+    const baseFinalInput = {
+      run,
+      tasks: [task],
+      contractsMarkdown: "# Contract v1\nStrict contract text.",
+      blackboardEntries: [],
+      diffText: "diff --git a/src/auth/parser.ts b/src/auth/parser.ts\n+export const ok = true;\n",
+      passedVerifyCommands: [
+        { command: "npm test", durationMs: 250, summary: "pass 5" },
+      ],
+    };
+    const initialFinal = buildFinalVerifierPrompt(baseFinalInput);
+    const retryFinal = buildFinalVerifierPrompt({
+      ...baseFinalInput,
+      schemaFeedback: "blockers[0].path must be canonical",
+    });
+
+    const finalContractIdx = retryFinal.indexOf("# Frozen Contract (v1)");
+    const finalDiffIdx = retryFinal.indexOf("## Complete Integrated Diff");
+    const finalFeedbackIdx = retryFinal.indexOf("Schema Validation Retry");
+    const finalVerdictIdx = retryFinal.indexOf("## Verdict Requirements");
+
+    assert.ok(finalContractIdx > 0);
+    assert.ok(finalContractIdx < finalDiffIdx);
+    assert.ok(finalDiffIdx < finalFeedbackIdx);
+    assert.ok(finalFeedbackIdx < finalVerdictIdx);
+    const stableFinalPrefix = initialFinal.slice(
+      0,
+      initialFinal.indexOf("## Verdict Requirements"),
+    );
+    assert.equal(retryFinal.startsWith(stableFinalPrefix), true);
+  });
+
+  it("renders Upstream Dependency Handoffs right after Assigned Task for integrated deps with committed notes", () => {
+    const run = makeSampleRun();
+    const depIntegrated = makeSampleTask({
+      id: "t0",
+      title: "Shared types",
+      status: "integrated",
+      dependsOn: [],
+      ownedPaths: ["src/auth/types.ts"],
+    });
+    const depPending = makeSampleTask({
+      id: "t-pending",
+      title: "Not integrated yet",
+      status: "pending",
+      dependsOn: [],
+      ownedPaths: ["src/auth/pending.ts"],
+    });
+    const unrelatedIntegrated = makeSampleTask({
+      id: "t-other",
+      title: "Unrelated helper",
+      status: "integrated",
+      dependsOn: [],
+      ownedPaths: ["src/other.ts"],
+    });
+    const downstream = makeSampleTask({
+      id: "t1",
+      title: "Implement auth parser",
+      dependsOn: ["t0", "t-pending"],
+    });
+
+    const prompt = buildWorkerPrompt({
+      run,
+      task: downstream,
+      contractsMarkdown: "# Contract v1",
+      allTasks: [depIntegrated, depPending, unrelatedIntegrated, downstream],
+      blackboardEntries: [
+        {
+          id: "bb-1",
+          taskId: "t0",
+          status: "committed",
+          kind: "interface_note",
+          summary: "AuthToken.exp is Unix seconds",
+          paths: ["src/auth/types.ts"],
+          createdAt: "2026-12-10T12:01:00Z",
+        },
+        {
+          id: "bb-2",
+          taskId: "t0",
+          status: "committed",
+          kind: "decision",
+          summary: "Header alg defaults to HS256",
+          createdAt: "2026-12-10T12:01:30Z",
+        },
+        {
+          id: "bb-3",
+          taskId: "t0",
+          status: "provisional",
+          kind: "discovery",
+          summary: "PROVISIONAL_SHOULD_NOT_BE_IN_HANDOFF",
+          createdAt: "2026-12-10T12:02:00Z",
+        },
+        {
+          id: "bb-4",
+          taskId: "t0",
+          status: "committed",
+          kind: "warning",
+          summary: "WARNING_NOT_HANDOFF_KIND",
+          createdAt: "2026-12-10T12:02:30Z",
+        },
+      ],
+    });
+
+    const assignedIdx = prompt.indexOf("## Assigned Task: t1");
+    const handoffIdx = prompt.indexOf("## Upstream Dependency Handoffs");
+    const siblingIdx = prompt.indexOf("## Sibling Task Ownership Map");
+
+    assert.ok(assignedIdx > 0);
+    assert.ok(handoffIdx > assignedIdx);
+    assert.ok(siblingIdx > handoffIdx);
+
+    const handoffSection = prompt.slice(handoffIdx, siblingIdx);
+    assert.match(handoffSection, /\*\*t0\*\* — Shared types \| owned: `src\/auth\/types\.ts`/);
+    assert.match(handoffSection, /\(interface_note\) AuthToken\.exp is Unix seconds \[src\/auth\/types\.ts\]/);
+    assert.match(handoffSection, /\(decision\) Header alg defaults to HS256/);
+    assert.doesNotMatch(handoffSection, /t-pending/);
+    assert.doesNotMatch(handoffSection, /t-other/);
+    assert.doesNotMatch(handoffSection, /PROVISIONAL_SHOULD_NOT_BE_IN_HANDOFF/);
+    assert.doesNotMatch(handoffSection, /WARNING_NOT_HANDOFF_KIND/);
+
+    // No integrated dependencies -> section omitted
+    const noDepsPrompt = buildWorkerPrompt({
+      run,
+      task: makeSampleTask({ id: "root", dependsOn: [] }),
+      contractsMarkdown: "# Contract v1",
+      allTasks: [depIntegrated],
+      blackboardEntries: [],
+    });
+    assert.doesNotMatch(noDepsPrompt, /## Upstream Dependency Handoffs/);
+  });
+
+  it("summarizePassedVerifyCommands extracts compact 1-line summaries and ignores failed runs", () => {
+    assert.deepEqual(summarizePassedVerifyCommands(undefined), []);
+    assert.deepEqual(
+      summarizePassedVerifyCommands({
+        ok: false,
+        results: [
+          {
+            command: "npm test",
+            exitCode: 1,
+            durationMs: 100,
+            stdout: "fail 1",
+            stderr: "",
+            truncated: false,
+            aborted: false,
+          },
+        ],
+        dirtyPaths: [],
+      }),
+      [],
+    );
+
+    const summaries = summarizePassedVerifyCommands({
+      ok: true,
+      dirtyPaths: [],
+      results: [
+        {
+          command: "npm test",
+          exitCode: 0,
+          durationMs: 512,
+          stdout: [
+            "ok 1 - parses token",
+            "# tests 18",
+            "# suites 3",
+            "# pass 18",
+            "# fail 0",
+            "# duration_ms 42.1",
+          ].join("\n"),
+          stderr: "",
+          truncated: false,
+          aborted: false,
+        },
+        {
+          command: "npm run typecheck",
+          exitCode: 0,
+          durationMs: 310,
+          stdout: "\x1b[32m0 errors\x1b[0m\n",
+          stderr: "",
+          truncated: false,
+          aborted: false,
+        },
+        {
+          command: "npm run lint",
+          exitCode: 0,
+          durationMs: 90,
+          stdout: "x".repeat(200),
+          stderr: "",
+          truncated: false,
+          aborted: false,
+        },
+      ],
+    });
+
+    assert.equal(summaries.length, 3);
+    assert.deepEqual(summaries[0], {
+      command: "npm test",
+      durationMs: 512,
+      summary: "tests 18, pass 18, fail 0",
+    });
+    assert.deepEqual(summaries[1], {
+      command: "npm run typecheck",
+      durationMs: 310,
+      summary: "0 errors",
+    });
+    assert.equal(summaries[2]!.summary?.length, 140);
+    assert.ok(summaries[2]!.summary?.endsWith("..."));
   });
 });
 

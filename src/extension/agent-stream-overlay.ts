@@ -55,6 +55,33 @@ function sanitizeLine(raw: string): string {
     .trim();
 }
 
+function sanitizeMultilineEntry(raw: string): string[] {
+  const normalized = stripTerminalEscapes(raw)
+    .replace(/\r\n?/g, "\n")
+    .replace(/[\u2028\u2029]/g, "\n");
+  const cleanedLines = normalized.split("\n").map((line) => {
+    const expanded = line.replace(/\t/g, "  ");
+    const leadingMatch = /^ */.exec(expanded);
+    const leadingSpaces = Math.min(8, leadingMatch ? leadingMatch[0].length : 0);
+    const body = replaceControlCharacters(
+      expanded.slice(leadingMatch ? leadingMatch[0].length : 0),
+    ).trimEnd();
+    if (!body.trim()) return "";
+    return `${" ".repeat(leadingSpaces)}${body}`;
+  });
+
+  let start = 0;
+  while (start < cleanedLines.length && cleanedLines[start] === "") {
+    start++;
+  }
+  let end = cleanedLines.length;
+  while (end > start && cleanedLines[end - 1] === "") {
+    end--;
+  }
+  const sliced = cleanedLines.slice(start, end);
+  return sliced.length > 0 ? sliced : [""];
+}
+
 function formatClock(iso: string): string {
   const m = /T(\d{2}:\d{2}:\d{2})/.exec(iso);
   if (m) return m[1]!;
@@ -161,19 +188,23 @@ function renderStreamEntryLines(
   const prefixPlain = `${clock}  ${glyph} `;
   const prefixWidth = visibleWidth(prefixPlain);
   const textWidth = Math.max(8, innerWidth - prefixWidth);
-  const cleanText = sanitizeLine(entry.text);
-  const wrapped = wrapTextWithAnsi(cleanText || " ", textWidth);
+  const logicalLines = sanitizeMultilineEntry(entry.text);
   const indent = " ".repeat(prefixWidth);
   const out: string[] = [];
 
-  for (let i = 0; i < wrapped.length; i++) {
-    const chunk = wrapped[i] ?? "";
-    if (i === 0) {
-      out.push(
-        `${styleFg(theme, "dim", clock)}  ${styleFg(theme, tone, glyph)} ${styleFg(theme, tone, chunk)}`,
-      );
-    } else {
-      out.push(`${indent}${styleFg(theme, tone, chunk)}`);
+  for (const logicalLine of logicalLines) {
+    const wrapped =
+      logicalLine.length > 0
+        ? wrapTextWithAnsi(logicalLine, textWidth)
+        : [""];
+    for (const chunk of wrapped) {
+      if (out.length === 0) {
+        out.push(
+          `${styleFg(theme, "dim", clock)}  ${styleFg(theme, tone, glyph)} ${styleFg(theme, tone, chunk || " ")}`,
+        );
+      } else {
+        out.push(chunk ? `${indent}${styleFg(theme, tone, chunk)}` : indent);
+      }
     }
   }
   return out;
@@ -534,17 +565,15 @@ export class AgentStreamOverlayComponent implements Component, Focusable {
         : "";
 
     const headerPlain = `${glyph} ${label} ── ${roleBadge}${attemptPart}${statusPart}${elapsedPart}${costPart}`;
-    const headerMaxCols = Math.max(
-      10,
-      width - 4 - visibleWidth(counterText),
-    );
+    const counterWidth = visibleWidth(counterText);
+    const headerMaxCols = Math.max(10, width - 6 - counterWidth);
     const clippedHeader =
       visibleWidth(headerPlain) > headerMaxCols
         ? `${sliceByColumn(headerPlain, 0, Math.max(1, headerMaxCols - 1), true)}…`
         : headerPlain;
     const fillCount = Math.max(
       1,
-      width - 4 - visibleWidth(clippedHeader) - visibleWidth(counterText),
+      width - 5 - visibleWidth(clippedHeader) - counterWidth,
     );
 
     const topBorder =
