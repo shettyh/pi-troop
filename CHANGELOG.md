@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.14.0](https://github.com/shettyh/pi-troop/compare/v0.13.0...v0.14.0) (2026-12-20)
+
+
+### Features
+
+* add hierarchical worker model tiers, deterministic difficulty routing, and /troop models overlay ([e71778b](https://github.com/shettyh/pi-troop/commit/e71778be63d293d3a8d2e2c818a95e0df188ea51))
+* hierarchical easy/medium/hard worker model routing and /troop models UI ([1247c11](https://github.com/shettyh/pi-troop/commit/1247c115d1effaeeb35feff665ac2c51cb63d0d9))
+* interactive below-editor swarm tree TUI and live agent stream viewer ([a25f250](https://github.com/shettyh/pi-troop/commit/a25f25097f613386de9e0c14ec0316dbccdb99ee))
+* **tui:** interactive below-editor agent tree and full-pane live stream viewer ([7978e36](https://github.com/shettyh/pi-troop/commit/7978e3654c988fe2b7a722e9ef29c4303d710a39))
+* **ux:** prune command surface to 3 commands, enable autonomous permissions, and smooth live steering ([6a7d2f8](https://github.com/shettyh/pi-troop/commit/6a7d2f8630da78107c7474dd55cc0f3d29b96ee1))
+
+
+### Bug Fixes
+
+* address PR 2 verifier findings (mouse y offsets, demoted verify commands, spawned attempt routing, fallback cancel) ([b826b06](https://github.com/shettyh/pi-troop/commit/b826b06c2be7e39ae28ee79eaf597bfe007c1638))
+* **tui:** resolve mouse click double-fire, focus restore, overlay close, steer dedup, and retry telemetry ([cad7f65](https://github.com/shettyh/pi-troop/commit/cad7f6567e4a08a3a70c3d57ce6a46699f02c836))
+
 ## [0.13.0](https://github.com/shettyh/pi-troop/compare/v0.12.1...v0.13.0) (2026-12-13)
 
 
