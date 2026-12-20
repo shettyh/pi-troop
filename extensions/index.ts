@@ -34,7 +34,7 @@ import {
   type PiTroopExtensionDeps,
   type TroopControllerLike,
 } from "../src/extension/types.ts";
-import { createTroopWidgetFactory } from "../src/extension/widget.ts";
+import { TroopTreeController } from "../src/extension/tree-controller.ts";
 import { buildCleanGitEnv } from "../src/io.ts";
 import {
   FleetRunsPublisher,
@@ -262,7 +262,7 @@ export function createPiTroopExtension(
         }
       }
       lifecycle.clearWarmState();
-      refreshWidget(ctx, null);
+      treeController.clearAll(ctx);
     }
 
     async function shutdownAndClearController(
@@ -286,25 +286,45 @@ export function createPiTroopExtension(
       clearControllerRef(ctx, { alreadyShutDown: true, runId });
     }
 
+    const treeController = new TroopTreeController({
+      widgetKey: WIDGET_KEY,
+      onSteerWorker: async (taskId, message) => {
+        if (!controller) {
+          return { ok: false, detail: "No active wave" };
+        }
+        if (typeof controller.steerTask === "function") {
+          const res = await controller.steerTask(taskId, message);
+          return { ok: true, detail: res.mode };
+        }
+        if (typeof controller.mutateDag === "function") {
+          const res = await controller.mutateDag({
+            steerTasks: [{ taskId, message }],
+          });
+          if (!res.ok) {
+            return {
+              ok: false,
+              detail: res.reason ?? "Steer failed",
+            };
+          }
+          return { ok: true, detail: res.steeredResults?.[0]?.mode ?? "steered" };
+        }
+        return { ok: false, detail: "Steering unavailable" };
+      },
+    });
+
     function refreshWidget(
       ctx: ExtensionContext | null,
       snapshot: TroopStatusSnapshotLike | null,
     ): void {
       if (!ctx || !ctx.hasUI) return;
       if (!snapshot || snapshot.run.status === "aborted") {
-        ctx.ui.setWidget(WIDGET_KEY, undefined, { placement: "belowEditor" });
-        ctx.ui.setStatus(WIDGET_KEY, undefined);
+        treeController.refresh(ctx, null, null);
         return;
       }
       const landing = lifecycle.getLandingState();
       const effectiveLanding =
         landing && landing.runId === snapshot.run.id ? landing : null;
-      ctx.ui.setWidget(
-        WIDGET_KEY,
-        createTroopWidgetFactory(snapshot, { landing: effectiveLanding }),
-        { placement: "belowEditor" },
-      );
-      ctx.ui.setStatus(WIDGET_KEY, undefined);
+      treeController.refresh(ctx, snapshot, effectiveLanding);
     }
 
     const lifecycle = new TroopLifecycleCoordinator({
@@ -344,7 +364,7 @@ export function createPiTroopExtension(
 
     function makeControllerCallbacks(): Pick<
       TroopControllerOptions,
-      "onStateChange" | "onAlert"
+      "onStateChange" | "onAlert" | "onAgentTelemetry"
     > {
       return {
         onStateChange: (snapshot) => {
@@ -352,6 +372,9 @@ export function createPiTroopExtension(
         },
         onAlert: (message, level) => {
           activeCtx?.ui.notify(message, level);
+        },
+        onAgentTelemetry: (event) => {
+          treeController.handleTelemetry(activeCtx, event);
         },
       };
     }
@@ -407,10 +430,7 @@ export function createPiTroopExtension(
         }
         fleetPublisher = null;
       }
-      if (uiCtx?.hasUI) {
-        uiCtx.ui.setWidget(WIDGET_KEY, undefined, { placement: "belowEditor" });
-        uiCtx.ui.setStatus(WIDGET_KEY, undefined);
-      }
+      treeController.dispose(uiCtx);
       runAutoApplyOverrides.clear();
       preDispatchScoutBudget = null;
       activeTurnOrigin = undefined;
@@ -666,6 +686,7 @@ export function createPiTroopExtension(
       clearPendingStartupReconcile();
       controller = startedCtrl;
       const startedSnap = startedCtrl.getSnapshot();
+      treeController.beginNewRun();
       lifecycle.beginNewRun(startedSnap.run.id);
       runAutoApplyOverrides.set(
         startedSnap.run.id,
@@ -761,6 +782,9 @@ export function createPiTroopExtension(
           );
         }
       },
+      onScoutTelemetry: (ctx, event) => {
+        treeController.handleTelemetry(ctx, event);
+      },
       suppressWakeupForRunId: (runId) =>
         lifecycle.suppressWakeupForRunId(runId),
       handleTerminal: (ctrl, snapshot, ctx, opts) =>
@@ -794,7 +818,7 @@ export function createPiTroopExtension(
           }
         }
         lifecycle.clearWarmState();
-        refreshWidget(ctx, null);
+        treeController.clearAll(ctx);
       },
       refreshWidget: (ctx, snapshot) => refreshWidget(ctx, snapshot),
       syncAndRefresh: (ctx, snapshot) => {
@@ -838,6 +862,16 @@ export function createPiTroopExtension(
       }
       await teardownSession(ctx);
     });
+
+    if (typeof pi.registerShortcut === "function") {
+      pi.registerShortcut("alt+t", {
+        description: "Focus or toggle the pi-troop agent tree",
+        handler: (ctx: ExtensionContext) => {
+          activeCtx = ctx;
+          treeController.focusTreeFromShortcut(ctx);
+        },
+      });
+    }
 
     pi.registerCommand("troop", {
       description: "Start or steer a pi-troop swarm wave (/troop <goal>, /troop models, /troop stop)",

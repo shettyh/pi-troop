@@ -293,6 +293,8 @@ export interface ProposalSpliceDiagnostics {
   missingBlocks?: string[];
 }
 
+export type WorkerTier = WorkerDifficulty;
+
 export interface ActiveWorkerActivity {
   taskId: string;
   attempt: number;
@@ -303,10 +305,72 @@ export interface ActiveWorkerActivity {
   recentOutput?: string;
   stalled?: boolean;
   difficulty?: WorkerDifficulty;
+  tier?: WorkerDifficulty;
+  escalated?: boolean;
   escalatedFrom?: WorkerDifficulty;
   model?: string;
   thinking?: string;
 }
+
+export interface ActiveVerifierActivity {
+  agentNodeId: string;
+  taskId?: string;
+  isFinal?: boolean;
+  startedAt: string;
+  lastActivityAt: string;
+  currentAction?: string;
+  toolName?: string;
+  recentOutput?: string;
+  model?: string;
+  stalled?: boolean;
+}
+
+export type AgentTelemetryEvent =
+  | {
+      kind: "runner_event";
+      agentNodeId: string;
+      role: "scout" | "worker" | "verifier" | "final_verifier";
+      label?: string;
+      taskId?: string;
+      scoutId?: string;
+      attempt?: number;
+      model?: string;
+      thinking?: string;
+      tier?: WorkerTier;
+      escalatedFrom?: WorkerTier;
+      event: RunnerEvent;
+      timestamp: string;
+    }
+  | {
+      kind: "stalled";
+      agentNodeId: string;
+      stalled: boolean;
+      timestamp: string;
+    }
+  | {
+      kind: "verify_command";
+      agentNodeId: string;
+      command: string;
+      exitCode: number;
+      durationMs: number;
+      outputSnippet?: string;
+      dirtyPaths?: string[];
+      timestamp: string;
+    }
+  | {
+      kind: "verdict";
+      agentNodeId: string;
+      verdict: VerifierVerdict;
+      lenses?: ReviewLens[];
+      timestamp: string;
+    }
+  | {
+      kind: "steer";
+      agentNodeId: string;
+      message: string;
+      mode?: "live" | "retry_with_note" | "queued_note";
+      timestamp: string;
+    };
 
 export interface TaskInspection {
   runId: string;
@@ -348,6 +412,7 @@ export interface TroopStatusSnapshot {
   pendingProposalsCount?: number;
   pendingContractBlockersCount?: number;
   activeWorkerActivities?: Record<string, ActiveWorkerActivity>;
+  activeVerifierActivities?: Record<string, ActiveVerifierActivity>;
   lastDiagnostic?: string;
   activeVerifyingTaskId?: string;
   triageContext?: TroopTriageContext;

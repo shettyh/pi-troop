@@ -135,6 +135,7 @@ export class TroopController {
     message: string,
     level: "info" | "warning" | "error",
   ) => void;
+  private readonly onAgentTelemetry?: TroopControllerOptions["onAgentTelemetry"];
   private readonly verifierRetryBackoffMs: number;
   private readonly autoResumeOnRecover: boolean;
 
@@ -170,6 +171,7 @@ export class TroopController {
     this.runner = opts.runner;
     this.onStateChange = opts.onStateChange;
     this.onAlert = opts.onAlert;
+    this.onAgentTelemetry = opts.onAgentTelemetry;
     this.verifierRetryBackoffMs =
       typeof opts.verifierRetryBackoffMs === "number" &&
       Number.isFinite(opts.verifierRetryBackoffMs) &&
@@ -203,6 +205,9 @@ export class TroopController {
       },
       onActivityChange: () => {
         this.emitStateChange();
+      },
+      onAgentTelemetry: (event) => {
+        this.emitAgentTelemetry(event);
       },
       onStallDetected: (info) => {
         const idleSec = Math.max(1, Math.round(info.idleMs / 1000));
@@ -1684,6 +1689,8 @@ export class TroopController {
       ? readFileSync(this.store.contractsPath, "utf8")
       : "";
     const activeWorkerActivities = this.sessions.getActiveWorkerActivities();
+    const activeVerifierActivities =
+      this.sessions.getActiveVerifierActivities();
     const activeVerifyingTaskId = tasks.find(
       (t) => t.status === "verifying",
     )?.id;
@@ -1703,6 +1710,9 @@ export class TroopController {
       pendingProposalsCount,
       pendingContractBlockersCount,
       activeWorkerActivities,
+      ...(Object.keys(activeVerifierActivities).length > 0
+        ? { activeVerifierActivities }
+        : {}),
       ...(lastDiagnostic !== undefined ? { lastDiagnostic } : {}),
       ...(activeVerifyingTaskId !== undefined
         ? { activeVerifyingTaskId }
@@ -2496,6 +2506,68 @@ export class TroopController {
       ...payload,
     } as TroopEvent;
     this.store.appendEvent(event);
+    this.forwardAuditTelemetry(event);
+  }
+
+  private emitAgentTelemetry(
+    event: Parameters<NonNullable<TroopControllerOptions["onAgentTelemetry"]>>[0],
+  ): void {
+    if (this.closed || !this.onAgentTelemetry) return;
+    try {
+      this.onAgentTelemetry(event);
+    } catch {
+      // Telemetry listeners must never destabilize controller execution.
+    }
+  }
+
+  private forwardAuditTelemetry(event: TroopEvent): void {
+    if (!this.onAgentTelemetry) return;
+    if (event.type === "verify_command_finished") {
+      const agentNodeId =
+        event.phase === "final"
+          ? "verifier:final"
+          : event.taskId
+            ? `verifier:${event.taskId}`
+            : "verifier:final";
+      this.emitAgentTelemetry({
+        kind: "verify_command",
+        agentNodeId,
+        command: event.command,
+        exitCode: event.exitCode,
+        durationMs: event.durationMs,
+        ...(event.outputSnippet !== undefined
+          ? { outputSnippet: event.outputSnippet }
+          : {}),
+        ...(event.dirtyPaths !== undefined
+          ? { dirtyPaths: event.dirtyPaths }
+          : {}),
+        timestamp: event.timestamp,
+      });
+    } else if (event.type === "verifier_verdict") {
+      this.emitAgentTelemetry({
+        kind: "verdict",
+        agentNodeId: `verifier:${event.taskId}`,
+        verdict: event.verdict,
+        ...(event.lenses !== undefined ? { lenses: event.lenses } : {}),
+        timestamp: event.timestamp,
+      });
+    } else if (event.type === "final_verifier_verdict") {
+      this.emitAgentTelemetry({
+        kind: "verdict",
+        agentNodeId: "verifier:final",
+        verdict: event.verdict,
+        ...(event.lenses !== undefined ? { lenses: event.lenses } : {}),
+        timestamp: event.timestamp,
+      });
+    } else if (event.type === "worker_steered") {
+      this.emitAgentTelemetry({
+        kind: "steer",
+        agentNodeId: `worker:${event.taskId}`,
+        message: event.message,
+        ...(event.mode !== undefined ? { mode: event.mode } : {}),
+        timestamp: event.timestamp,
+      });
+    }
   }
 
   private emitStateChange(): void {
