@@ -27,9 +27,11 @@ import {
   TroopLifecycleCoordinator,
   buildWakeupContent,
 } from "../src/extension/completion.ts";
+import { isPromptRelatedToRecentWave } from "../src/extension/orchestrator-tools.ts";
 import {
   TROOP_MILESTONE_ENTRY_TYPE,
   TROOP_WAKEUP_MESSAGE_TYPE,
+  type TroopMilestoneData,
 } from "../src/extension/scrollback.ts";
 import { buildCleanGitEnv } from "../src/io.ts";
 import { FakeRunnerAdapter, type FakeRunHandle } from "../src/runner/fake.ts";
@@ -163,8 +165,16 @@ function makeFakePi() {
   return {
     pi,
     tools,
+    eventHandlers,
     appendedEntries,
     sentMessages,
+    async emitEvent(name: string, ev: unknown, ctx: ExtensionContext) {
+      const results: unknown[] = [];
+      for (const h of eventHandlers.get(name) ?? []) {
+        results.push(await h(ev, ctx));
+      }
+      return results;
+    },
     async callTool(
       name: string,
       params: Record<string, unknown>,
@@ -193,6 +203,7 @@ function makeFakeCtx(opts: {
   thinkingLevel?: string;
 }) {
   const notifications: Array<{ message: string; type?: string }> = [];
+  const widgetCalls: Array<{ key: string; mounted: boolean }> = [];
   const ctx = {
     cwd: opts.cwd,
     hasUI: opts.hasUI ?? true,
@@ -205,13 +216,15 @@ function makeFakeCtx(opts: {
       notify(message: string, type?: string) {
         notifications.push({ message, type });
       },
-      setWidget() {},
+      setWidget(key: string, value: unknown) {
+        widgetCalls.push({ key, mounted: value !== undefined });
+      },
       setStatus() {},
       confirm: async () => true,
       select: async () => undefined,
     },
   } as unknown as ExtensionContext;
-  return { ctx, notifications };
+  return { ctx, notifications, widgetCalls };
 }
 
 afterEach(async () => {
@@ -1711,5 +1724,242 @@ describe("PR 2 Wave 2B-Engine: Optional Stronger-Model Advisor", () => {
       assert.equal(req.model, undefined);
       assert.equal(req.thinking, undefined);
     }
+  });
+
+  it("clears pre-dispatch advisor-only widget on unrelated user turns, preserves live/related turns, and emits canonical scrollback milestones", async () => {
+    const { repoRoot, cacheRoot } = initTempGitRepo();
+    const homeDir = makeTempDir("pi-troop-adv-widget-home-");
+    saveGlobalConfig(
+      { models: { advisor: "anthropic/claude-opus-4-6:high" } },
+      { homeDir, env: {} },
+    );
+
+    let holdAdvisorHandle: FakeRunHandle | undefined;
+    let holdNextAdvisor = false;
+    const runner = new FakeRunnerAdapter({
+      onSpawn(req, handle) {
+        if (req.agent === "troop-advisor") {
+          if (holdNextAdvisor) {
+            holdAdvisorHandle = handle;
+            return;
+          }
+          handle.complete({
+            structuredOutput: {
+              mode: "plan_critique",
+              summary: "Add explicit return contract before parallelizing.",
+              recommendations: ["Document return shape in contracts.md"],
+              confidence: "high",
+            },
+            usage: {
+              inputTokens: 1_200,
+              outputTokens: 350,
+              cacheReadTokens: 4_000,
+              turns: 2,
+              costUsd: 0.09,
+            },
+          });
+          return;
+        }
+        const targetFile = req.nodeId === "t2" ? "src/b.ts" : "src/a.ts";
+        writeRelFile(req.cwd, targetFile, "export const v = 1;\n");
+        handle.complete();
+      },
+    });
+
+    let capturedInitialBudget: unknown;
+    const fakePi = makeFakePi();
+    const ext = createPiTroopExtension({
+      resolveRepoRoot: () => repoRoot,
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createRunner: () => Object.assign(runner, { dispose() {} }),
+      createFromPlan: async (plan, opts) => {
+        capturedInitialBudget = opts.initialBudget;
+        const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+        const ctrl = await TroopController.createFromPlan(plan, {
+          ...opts,
+          worktreeManager: wm,
+          config: {
+            ...opts.config,
+            verifierPolicy: "off",
+            finalAdversarialReview: false,
+          },
+        });
+        controllersToClose.push(ctrl);
+        return ctrl as never;
+      },
+      userConfigOpts: { homeDir, env: {} },
+    });
+    ext(fakePi.pi);
+
+    const { ctx, widgetCalls } = makeFakeCtx({
+      cwd: repoRoot,
+      hasUI: true,
+      model: { provider: "anthropic", id: "claude-sonnet-4" },
+    });
+
+    // 1. Pre-dispatch standalone troop_advise mounts below-editor widget & emits canonical scrollback milestones
+    await fakePi.callTool(
+      "troop_advise",
+      {
+        mode: "plan_critique",
+        goal: "Parallel refactor",
+        contractsMd: "# Contracts\n",
+      },
+      ctx,
+    );
+    assert.ok(
+      widgetCalls.some((w) => w.mounted),
+      "pre-dispatch troop_advise should mount the tree widget",
+    );
+
+    const advisorMilestones = fakePi.appendedEntries
+      .filter((e) => e.customType === TROOP_MILESTONE_ENTRY_TYPE)
+      .map((e) => e.data as TroopMilestoneData)
+      .filter((d) => d.kind.startsWith("advisor_"));
+    assert.equal(advisorMilestones.length, 2);
+    assert.equal(advisorMilestones[0]!.kind, "advisor_started");
+    assert.equal(advisorMilestones[0]!.advisorMode, "plan_critique");
+    assert.equal(advisorMilestones[0]!.model, "anthropic/claude-opus-4-6");
+    assert.equal(advisorMilestones[0]!.thinking, "high");
+    assert.equal(
+      advisorMilestones[0]!.title,
+      "advisor (plan critique) [anthropic/claude-opus-4-6:high] — consulting…",
+    );
+    assert.equal(advisorMilestones[1]!.kind, "advisor_completed");
+    assert.equal(
+      advisorMilestones[1]!.title,
+      "advisor (plan critique) [anthropic/claude-opus-4-6:high] — Add explicit return contract before parallelizing.",
+    );
+    assert.match(
+      advisorMilestones[1]!.detail ?? "",
+      /high confidence · 1 recommendation/,
+    );
+
+    // 2. Related follow-up user turn MUST NOT unmount the pre-dispatch advisor widget
+    const callsBeforeRelated = widgetCalls.length;
+    await fakePi.emitEvent(
+      "before_agent_start",
+      {
+        messageType: "user",
+        prompt: "What did the advisor recommend for the plan?",
+        systemPrompt: "base",
+      },
+      ctx,
+    );
+    assert.equal(
+      widgetCalls.slice(callsBeforeRelated).some((w) => !w.mounted),
+      false,
+      "related advisor follow-up must keep widget mounted",
+    );
+
+    // 3. New UNRELATED user turn (fast path without troop_dispatch) MUST unmount sticky advisor widget & reset abandoned pre-dispatch budget
+    const callsBeforeUnrelated = widgetCalls.length;
+    await fakePi.emitEvent(
+      "before_agent_start",
+      {
+        messageType: "user",
+        prompt: "How does Array.prototype.flatMap work in JavaScript?",
+        systemPrompt: "base",
+      },
+      ctx,
+    );
+    assert.equal(
+      widgetCalls.slice(callsBeforeUnrelated).some((w) => !w.mounted),
+      true,
+      "unrelated user turn must unmount stale pre-dispatch advisor widget",
+    );
+
+    // Dispatching an unrelated wave later must NOT inherit the abandoned fast-path advisor budget
+    await fakePi.callTool(
+      "troop_dispatch",
+      {
+        goal: "Unrelated later wave",
+        contracts: "# Contracts\nexport const a = 1;\n",
+        wait: true,
+        tasks: [
+          {
+            id: "t1",
+            title: "Task 1",
+            description: "Write src/a.ts",
+            ownedPaths: ["src/a.ts"],
+            acceptanceCriteria: ["ok"],
+          },
+          {
+            id: "t2",
+            title: "Task 2",
+            description: "Write src/b.ts",
+            ownedPaths: ["src/b.ts"],
+            acceptanceCriteria: ["ok"],
+          },
+        ],
+      },
+      ctx,
+    );
+    assert.equal(
+      capturedInitialBudget,
+      undefined,
+      "abandoned fast-path advisor spend must be cleared by clearWarmState",
+    );
+
+    // Warm completed wave follow-up recognizes advisor queries
+    const completedCtrl = controllersToClose[controllersToClose.length - 1]!;
+    assert.equal(
+      isPromptRelatedToRecentWave(
+        "What did the advisor say about this wave?",
+        completedCtrl.getSnapshot(),
+        null,
+      ),
+      true,
+    );
+
+    // 4. Live in-flight pre-dispatch troop_advise MUST NOT be cleared mid-flight by before_agent_start
+    await fakePi.emitEvent(
+      "before_agent_start",
+      {
+        messageType: "user",
+        prompt: "Completely unrelated topic to clear the completed wave first",
+        systemPrompt: "base",
+      },
+      ctx,
+    );
+    holdNextAdvisor = true;
+    const inFlightPromise = fakePi.callTool(
+      "troop_advise",
+      {
+        mode: "plan_critique",
+        goal: "In-flight critique",
+        contractsMd: "# Contracts\n",
+      },
+      ctx,
+    );
+    const deadline = Date.now() + 3_000;
+    while (!holdAdvisorHandle && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.ok(holdAdvisorHandle, "in-flight advisor should spawn");
+    const callsBeforeMidFlight = widgetCalls.length;
+    await fakePi.emitEvent(
+      "before_agent_start",
+      {
+        messageType: "user",
+        prompt: "Random unrelated prompt while advisor is still running",
+        systemPrompt: "base",
+      },
+      ctx,
+    );
+    assert.equal(
+      widgetCalls.slice(callsBeforeMidFlight).some((w) => !w.mounted),
+      false,
+      "live in-flight advisor must not be cleared mid-flight",
+    );
+    holdAdvisorHandle!.complete({
+      structuredOutput: {
+        mode: "plan_critique",
+        summary: "Looks solid.",
+        recommendations: [],
+        confidence: "medium",
+      },
+    });
+    await inFlightPromise;
   });
 });

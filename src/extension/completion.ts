@@ -15,19 +15,17 @@ import {
   shortSha,
 } from "../format-utils.ts";
 import type {
-  AdvisorConsultationMode,
   AdvisorRecord,
   AdvisorRecordStatus,
   PauseReason,
   TaskStatus,
-  TroopEvent,
 } from "../types.ts";
 import type { ApplyIntegrationStrategy } from "../worktree.ts";
 import {
+  emitAdvisorMilestone as emitAdvisorScrollbackMilestone,
   emitTroopMilestone,
   emitTroopWakeup,
-  type TroopMilestoneData,
-  type TroopMilestoneKind,
+  type AdvisorTroopEvent,
   type TroopWakeupDetails,
 } from "./scrollback.ts";
 import {
@@ -41,12 +39,6 @@ import {
 
 function countTasks(snapshot: TroopStatusSnapshotLike) {
   return countTasksByStatus(snapshot.tasks);
-}
-
-function formatAdvisorModeLabel(mode: AdvisorConsultationMode): string {
-  if (mode === "plan_critique") return "plan critique";
-  if (mode === "stuck_diagnosis") return "stuck diagnosis";
-  return "triage counsel";
 }
 
 function formatAdvisorModelLabel(
@@ -460,43 +452,8 @@ export class TroopLifecycleCoordinator {
     });
   }
 
-  emitAdvisorMilestone(
-    event: Extract<
-      TroopEvent,
-      { type: "advisor_started" | "advisor_completed" | "advisor_failed" }
-    >,
-  ): void {
-    const modeLabel = formatAdvisorModeLabel(event.mode);
-    const modelLabel = formatAdvisorModelLabel(event.model, event.thinking);
-    const modelTag = modelLabel ? ` [${modelLabel}]` : "";
-    const taskTag = event.taskId ? ` (${event.taskId})` : "";
-    let title: string;
-    let detail: string | undefined;
-    if (event.type === "advisor_started") {
-      title = `Advisor (${modeLabel})${taskTag}${modelTag}`;
-      detail =
-        event.attempt !== undefined
-          ? `Diagnosing retry attempt #${event.attempt}`
-          : "Consulting advisor…";
-    } else if (event.type === "advisor_completed") {
-      title = `Advisor (${modeLabel})${taskTag}${modelTag}`;
-      detail = event.summary?.trim() || "Consultation completed";
-    } else {
-      title = `Advisor (${modeLabel}) failed${taskTag}${modelTag}`;
-      detail = event.error?.trim() || "Consultation failed";
-    }
-    const payload = {
-      runId: event.runId,
-      kind: event.type as unknown as TroopMilestoneKind,
-      title,
-      ...(detail ? { detail } : {}),
-      ...(event.taskId ? { taskId: event.taskId } : {}),
-      advisorMode: event.mode,
-      ...(event.model ? { model: event.model } : {}),
-      ...(event.thinking ? { thinking: event.thinking } : {}),
-      timestamp: event.timestamp,
-    } as Omit<TroopMilestoneData, "timestamp"> & { timestamp?: string };
-    emitTroopMilestone(this.host.pi, payload);
+  emitAdvisorMilestone(event: AdvisorTroopEvent): void {
+    emitAdvisorScrollbackMilestone(this.host.pi, event);
   }
 
   clearWarmState(): void {

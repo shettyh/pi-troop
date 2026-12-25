@@ -176,7 +176,7 @@ const HUMAN_CHECKPOINT_PAUSE_REASONS: ReadonlySet<string> = new Set([
 ]);
 
 const RECENT_WAVE_FOLLOWUP_REGEX =
-  /\b(troop|wave|swarm|undo|revert|rollback|apply|land|merge|diff|review\s+(?:branch|feedback|notes?|comments?|findings?|issues?|blockers?)|non[- ]?blocking\s+notes?|verif(?:ier|ication)|final\s+verify|verify\s+(?:failed|error|output|commands?)|blockers?|blackboard|contract\s+blocker|follow[- ]?up|stack|next\s+phase|wave\s*2|(?:task|tasks|run)\s+(?:fail(?:ed|ure|ures)?|error(?:s)?|status|blocked|skipped|output|logs?)|(?:fail(?:ed|ure|ures)?|blocked|skipped)\s+tasks?|why\s+did\s+(?:it|that|this|the\s+(?:task|build|tests?|checks?|verify|verification|run))\s+fail|what\s+failed|retry\s+(?:it|that|this|the|failed|tasks?)|audit\s+log|diagnostic|remediat(?:e|ion)|escalat(?:ed|ion))\b|(?<!(?:web|service)\s)\bworkers?\b/i;
+  /\b(troop|wave|swarm|advis(?:or|e|ice)|undo|revert|rollback|apply|land|merge|diff|review\s+(?:branch|feedback|notes?|comments?|findings?|issues?|blockers?)|non[- ]?blocking\s+notes?|verif(?:ier|ication)|final\s+verify|verify\s+(?:failed|error|output|commands?)|blockers?|blackboard|contract\s+blocker|follow[- ]?up|stack|next\s+phase|wave\s*2|(?:task|tasks|run)\s+(?:fail(?:ed|ure|ures)?|error(?:s)?|status|blocked|skipped|output|logs?)|(?:fail(?:ed|ure|ures)?|blocked|skipped)\s+tasks?|why\s+did\s+(?:it|that|this|the\s+(?:task|build|tests?|checks?|verify|verification|run))\s+fail|what\s+failed|retry\s+(?:it|that|this|the|failed|tasks?)|audit\s+log|diagnostic|remediat(?:e|ion)|escalat(?:ed|ion))\b|(?<!(?:web|service)\s)\bworkers?\b/i;
 
 const RECENT_SCOUT_FOLLOWUP_REGEX =
   /\b(troop|wave|swarm|scout(?:s|ing)?|advis(?:or|e|ice)|dispatch|findings?|plan)\b/i;
@@ -2064,6 +2064,9 @@ export function registerTroopOrchestratorHooksAndTools(
         res.usageDelta.spawnsUsed > 0 ||
         res.usageDelta.inputTokens > 0 ||
         res.usageDelta.outputTokens > 0 ||
+        (res.usageDelta.cacheReadTokens ?? 0) > 0 ||
+        (res.usageDelta.cacheWriteTokens ?? 0) > 0 ||
+        (res.usageDelta.turns ?? 0) > 0 ||
         res.usageDelta.estimatedCostUsd > 0
       ) {
         if (host.recordAdvisorUsage) {

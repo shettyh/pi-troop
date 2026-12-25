@@ -924,6 +924,7 @@ export function createPiTroopExtension(
         return inferTurnOriginFromSessionBranch(ctx) === "autonomous";
       },
       clearWarmState: (ctx) => {
+        preDispatchScoutBudget = null;
         if (controller) {
           const st = controller.getSnapshot().run.status;
           if (st === "completed" || st === "failed" || st === "aborted") {
