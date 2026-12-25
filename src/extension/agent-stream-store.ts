@@ -1,10 +1,24 @@
 import { replaceControlCharacters } from "@earendil-works/pi-tui";
-import { formatAdvisorModeLabel } from "../cli/format.ts";
+import {
+  extractTaskFailureReason,
+  formatAdvisorModeLabel,
+  resolveTaskRoutingInfo,
+  type TroopStatusSnapshotLike,
+} from "../cli/format.ts";
 import type {
   AdvisorConsultationMode,
   AgentTelemetryEvent,
+  AttemptOutcome,
+  BlackboardEntry,
+  BlackboardEntryKind,
+  BlackboardEntryStatus,
   RunnerEvent,
+  TaskComplexity,
+  TaskInspection,
+  TaskNode,
+  TaskStatus,
   VerifierVerdict,
+  WorkerDifficulty,
 } from "../types.ts";
 import { stripTerminalEscapes } from "./widget.ts";
 
@@ -40,11 +54,68 @@ export interface AgentStreamEntry {
   toolName?: string;
 }
 
+export interface HydratedDependencyInfo {
+  id: string;
+  status?: TaskStatus;
+  title?: string;
+}
+
+export interface HydratedAttemptSummary {
+  attempt: number;
+  outcome: AttemptOutcome;
+  summary: string;
+  difficulty?: WorkerDifficulty;
+  modelUsed?: string;
+  thinkingUsed?: string;
+  startedAt: string;
+  endedAt: string;
+  verdict?: VerifierVerdict;
+}
+
+export interface HydratedBlackboardNote {
+  id: string;
+  taskId: string;
+  kind: BlackboardEntryKind;
+  status: BlackboardEntryStatus;
+  summary: string;
+  paths?: string[];
+  createdAt: string;
+}
+
+export interface HydratedTaskContext {
+  kind: "worker" | "verifier" | "final_verifier";
+  taskId?: string;
+  title: string;
+  phase?: string;
+  status: string;
+  description?: string;
+  ownedPaths: string[];
+  dependsOn: HydratedDependencyInfo[];
+  acceptanceCriteria: string[];
+  verifyCommands?: string[];
+  difficulty?: WorkerDifficulty;
+  complexity?: TaskComplexity;
+  escalatedFrom?: WorkerDifficulty;
+  modelUsed?: string;
+  thinkingUsed?: string;
+  failureReason?: string;
+  steeringNotes: string[];
+  attempts: HydratedAttemptSummary[];
+  blackboard: HydratedBlackboardNote[];
+  activeAction?: string;
+  activeToolName?: string;
+  activeRecentOutput?: string;
+  stalled?: boolean;
+  lastDiagnostic?: string;
+  hydratedAt: string;
+}
+
 export interface AgentStreamMeta {
   agentNodeId: string;
   role: AgentStreamRole;
   label: string;
   taskId?: string;
+  taskStatus?: TaskStatus;
   scoutId?: string;
   requestId?: string;
   advisorMode?: AdvisorConsultationMode;
@@ -67,6 +138,7 @@ export interface AgentStreamMeta {
 export interface AgentStreamSnapshot {
   meta: AgentStreamMeta;
   entries: readonly AgentStreamEntry[];
+  hydratedContext?: HydratedTaskContext;
   truncatedCount: number;
   totalBytes: number;
 }
@@ -236,6 +308,8 @@ interface AgentBuffer {
   entrySizes: number[];
   totalBytes: number;
   truncatedCount: number;
+  hydratedContext?: HydratedTaskContext;
+  hydratedContextSignature?: string;
   lastOutputSnapshot?: string;
   lastActionSignature?: string;
 }
@@ -303,6 +377,9 @@ export class AgentStreamStore {
         : inferred.taskId !== undefined
           ? { taskId: inferred.taskId }
           : {}),
+      ...(hint?.taskStatus !== undefined
+        ? { taskStatus: hint.taskStatus }
+        : {}),
       ...(hint?.scoutId !== undefined
         ? { scoutId: hint.scoutId }
         : inferred.scoutId !== undefined
@@ -364,6 +441,7 @@ export class AgentStreamStore {
       target.label = sanitizeSingleLineText(patch.label);
     }
     if (patch.taskId !== undefined) target.taskId = patch.taskId;
+    if (patch.taskStatus !== undefined) target.taskStatus = patch.taskStatus;
     if (patch.scoutId !== undefined) target.scoutId = patch.scoutId;
     if (patch.requestId !== undefined) target.requestId = patch.requestId;
     if (patch.advisorMode !== undefined) target.advisorMode = patch.advisorMode;
@@ -382,7 +460,7 @@ export class AgentStreamStore {
     }
     if (patch.status !== undefined) target.status = patch.status;
     if (patch.startedAt !== undefined) target.startedAt = patch.startedAt;
-    if (patch.endedAt !== undefined) target.endedAt = patch.endedAt;
+    if ("endedAt" in patch) target.endedAt = patch.endedAt;
     target.lastActivityAt = patch.lastActivityAt ?? fallbackTs;
     if (patch.currentAction !== undefined) {
       const clean = sanitizeSingleLineText(patch.currentAction);
@@ -839,6 +917,7 @@ export class AgentStreamStore {
             ev.agentNodeId,
             {
               ...metaHint,
+              ...(ev.role === "worker" ? { taskStatus: "running" as const } : {}),
               status: "running",
               startedAt: ev.timestamp,
               lastActivityAt: ev.timestamp,
@@ -902,12 +981,451 @@ export class AgentStreamStore {
     return buf ? [...buf.entries] : [];
   }
 
+  setHydratedContext(
+    agentNodeId: string,
+    context: HydratedTaskContext | undefined,
+    metaHint?: Partial<AgentStreamMeta>,
+  ): boolean {
+    const existing = this.buffers.get(agentNodeId);
+    const prevMetaSig = existing ? JSON.stringify(existing.meta) : "";
+    const prevCtxSig = existing?.hydratedContextSignature ?? "";
+
+    const buf = this.ensureBuffer(agentNodeId, metaHint);
+    const nextCtxSig = context
+      ? JSON.stringify({ ...context, hydratedAt: "" })
+      : "";
+    buf.hydratedContext = context ? cloneHydratedTaskContext(context) : undefined;
+    buf.hydratedContextSignature = nextCtxSig;
+
+    const nextMetaSig = JSON.stringify(buf.meta);
+    const changed = !existing || prevMetaSig !== nextMetaSig || prevCtxSig !== nextCtxSig;
+    if (changed) {
+      this.notify(agentNodeId);
+    }
+    return changed;
+  }
+
+  /**
+   * Hydrates agent metadata and persisted read-only task/verifier/advisor context
+   * from a controller snapshot (and optional full SQLite `TaskInspection`), so
+   * pending, queued, verifying, blocked, failed, completed, and post-`/reload`
+   * tasks show structured details instead of blank stream views without disturbing
+   * any live buffered stream entries.
+   */
+  hydrateFromSnapshot(
+    agentNodeId: string,
+    snapshot: TroopStatusSnapshotLike,
+    opts?: { taskInspection?: TaskInspection | null },
+  ): boolean {
+    const hydratedAt = new Date().toISOString();
+
+    if (agentNodeId.startsWith("worker:")) {
+      const taskId = agentNodeId.slice("worker:".length);
+      const task =
+        opts?.taskInspection?.task ??
+        snapshot.tasks.find((t) => t.id === taskId);
+      if (!task) return false;
+
+      const existing = this.buffers.get(agentNodeId);
+      const act =
+        opts?.taskInspection?.activeActivity ??
+        snapshot.activeWorkerActivities?.[taskId];
+      const lastAttempt =
+        task.attempts.length > 0
+          ? task.attempts[task.attempts.length - 1]
+          : undefined;
+      const routing = resolveTaskRoutingInfo(task, act);
+      const failureReason =
+        task.status === "failed" || task.status === "blocked"
+          ? extractTaskFailureReason(task, snapshot.tasks)
+          : undefined;
+      const streamStatus = mapTaskStatusToStreamStatus(task.status);
+
+      const startedAt =
+        act?.startedAt ??
+        (existing?.meta.startedAt ? existing.meta.startedAt : undefined) ??
+        lastAttempt?.startedAt ??
+        "";
+      const endedAt =
+        task.status === "running"
+          ? undefined
+          : (lastAttempt?.endedAt ?? existing?.meta.endedAt);
+
+      const taskById = new Map(snapshot.tasks.map((t) => [t.id, t]));
+      const dependsOn: HydratedDependencyInfo[] = task.dependsOn.map((depId) => {
+        const dep = taskById.get(depId);
+        return {
+          id: depId,
+          ...(dep ? { status: dep.status, title: sanitizeSingleLineText(dep.title) } : {}),
+        };
+      });
+
+      const relevantBlackboard = collectRelevantBlackboardEntries(
+        task,
+        opts?.taskInspection?.blackboard,
+        snapshot.recentBlackboard,
+      );
+
+      const context: HydratedTaskContext = {
+        kind: "worker",
+        taskId: task.id,
+        title: sanitizeSingleLineText(task.title),
+        ...(task.phase?.trim()
+          ? { phase: sanitizeSingleLineText(task.phase) }
+          : {}),
+        status: task.status,
+        ...(task.description?.trim()
+          ? { description: sanitizeMultilineText(task.description) }
+          : {}),
+        ownedPaths: [...task.ownedPaths],
+        dependsOn,
+        acceptanceCriteria: task.acceptanceCriteria
+          .map((c) => sanitizeSingleLineText(c))
+          .filter((c) => c.length > 0),
+        ...(task.verifyCommands && task.verifyCommands.length > 0
+          ? { verifyCommands: [...task.verifyCommands] }
+          : {}),
+        ...(routing.difficulty ? { difficulty: routing.difficulty } : {}),
+        ...(task.complexity ? { complexity: task.complexity } : {}),
+        ...(routing.escalatedFrom
+          ? { escalatedFrom: routing.escalatedFrom }
+          : {}),
+        ...(routing.modelUsed ? { modelUsed: routing.modelUsed } : {}),
+        ...(routing.thinkingUsed ? { thinkingUsed: routing.thinkingUsed } : {}),
+        ...(failureReason
+          ? { failureReason: sanitizeSingleLineText(failureReason) }
+          : {}),
+        steeringNotes: (task.steeringNotes ?? [])
+          .map((note) => sanitizeSingleLineText(note))
+          .filter((note) => note.length > 0),
+        attempts: task.attempts.map((att) => ({
+          attempt: att.attempt,
+          outcome: att.outcome,
+          summary: sanitizeMultilineText(att.summary),
+          ...(att.difficulty ? { difficulty: att.difficulty } : {}),
+          ...(att.modelUsed ? { modelUsed: att.modelUsed } : {}),
+          ...(att.thinkingUsed ? { thinkingUsed: att.thinkingUsed } : {}),
+          startedAt: att.startedAt,
+          endedAt: att.endedAt,
+          ...(att.verdict ? { verdict: att.verdict } : {}),
+        })),
+        blackboard: relevantBlackboard,
+        ...(act?.currentAction
+          ? { activeAction: sanitizeSingleLineText(act.currentAction) }
+          : {}),
+        ...(act?.toolName
+          ? { activeToolName: sanitizeSingleLineText(act.toolName) }
+          : {}),
+        ...(act?.recentOutput
+          ? { activeRecentOutput: sanitizeMultilineText(act.recentOutput) }
+          : {}),
+        ...(act?.stalled !== undefined ? { stalled: act.stalled } : {}),
+        ...(snapshot.lastDiagnostic?.trim() &&
+        (task.status === "failed" || task.status === "blocked")
+          ? { lastDiagnostic: sanitizeSingleLineText(snapshot.lastDiagnostic) }
+          : {}),
+        hydratedAt,
+      };
+
+      const metaPatch: Partial<AgentStreamMeta> = {
+        role: "worker",
+        label: task.title ? `${task.id} · ${task.title}` : task.id,
+        taskId: task.id,
+        taskStatus: task.status,
+        status: streamStatus,
+        startedAt,
+        endedAt,
+        lastActivityAt:
+          act?.lastActivityAt ??
+          existing?.meta.lastActivityAt ??
+          lastAttempt?.endedAt ??
+          snapshot.run.updatedAt,
+        ...(act?.attempt !== undefined
+          ? { attempt: act.attempt }
+          : lastAttempt?.attempt !== undefined
+            ? { attempt: lastAttempt.attempt }
+            : {}),
+        ...(routing.modelUsed ? { model: routing.modelUsed } : {}),
+        ...(routing.thinkingUsed ? { thinking: routing.thinkingUsed } : {}),
+        ...(routing.difficulty ? { tier: routing.difficulty } : {}),
+        ...(routing.escalatedFrom
+          ? { escalatedFrom: routing.escalatedFrom }
+          : {}),
+        ...(act?.currentAction
+          ? { currentAction: act.currentAction }
+          : {}),
+        ...(act?.toolName ? { toolName: act.toolName } : {}),
+        ...(act?.stalled !== undefined ? { stalled: act.stalled } : {}),
+        error: failureReason ?? "",
+      };
+
+      return this.setHydratedContext(agentNodeId, context, metaPatch);
+    }
+
+    if (agentNodeId.startsWith("verifier:")) {
+      const target = agentNodeId.slice("verifier:".length);
+      if (target === "final") {
+        const fv = snapshot.activeVerifierActivities?.final;
+        const existing = this.buffers.get(agentNodeId);
+        const status: AgentStreamStatus =
+          snapshot.run.status === "verifying_final" || fv
+            ? "running"
+            : snapshot.run.status === "failed"
+              ? "failed"
+              : "completed";
+        const context: HydratedTaskContext = {
+          kind: "final_verifier",
+          title: "Final verification",
+          status: snapshot.run.status,
+          ownedPaths: [],
+          dependsOn: [],
+          acceptanceCriteria: [],
+          ...(snapshot.run.config.finalVerifyCommands.length > 0
+            ? { verifyCommands: [...snapshot.run.config.finalVerifyCommands] }
+            : {}),
+          ...(fv?.model ? { modelUsed: fv.model } : {}),
+          steeringNotes: [],
+          attempts: [],
+          blackboard: [],
+          ...(fv?.currentAction
+            ? { activeAction: sanitizeSingleLineText(fv.currentAction) }
+            : {}),
+          ...(fv?.toolName
+            ? { activeToolName: sanitizeSingleLineText(fv.toolName) }
+            : {}),
+          ...(fv?.recentOutput
+            ? { activeRecentOutput: sanitizeMultilineText(fv.recentOutput) }
+            : {}),
+          ...(fv?.stalled !== undefined ? { stalled: fv.stalled } : {}),
+          ...(snapshot.lastDiagnostic?.trim()
+            ? { lastDiagnostic: sanitizeSingleLineText(snapshot.lastDiagnostic) }
+            : {}),
+          hydratedAt,
+        };
+        return this.setHydratedContext(agentNodeId, context, {
+          role: "final_verifier",
+          label: "final-verify",
+          status,
+          startedAt: fv?.startedAt ?? existing?.meta.startedAt ?? "",
+          lastActivityAt:
+            fv?.lastActivityAt ??
+            existing?.meta.lastActivityAt ??
+            snapshot.run.updatedAt,
+          ...(fv?.model ? { model: fv.model } : {}),
+          ...(fv?.currentAction ? { currentAction: fv.currentAction } : {}),
+          ...(fv?.toolName ? { toolName: fv.toolName } : {}),
+          ...(fv?.stalled !== undefined ? { stalled: fv.stalled } : {}),
+        });
+      }
+
+      const task =
+        opts?.taskInspection?.task ??
+        snapshot.tasks.find((t) => t.id === target);
+      const vAct = snapshot.activeVerifierActivities?.[target];
+      const existing = this.buffers.get(agentNodeId);
+      const lastAttempt =
+        task && task.attempts.length > 0
+          ? task.attempts[task.attempts.length - 1]
+          : undefined;
+      const status: AgentStreamStatus =
+        task?.status === "verifying" || vAct
+          ? "running"
+          : lastAttempt?.verdict?.pass === false
+            ? "failed"
+            : "completed";
+      const verifyCommands =
+        task?.verifyCommands && task.verifyCommands.length > 0
+          ? [...task.verifyCommands]
+          : [...snapshot.run.config.perMergeVerifyCommands];
+      const context: HydratedTaskContext = {
+        kind: "verifier",
+        taskId: target,
+        title: task?.title ? sanitizeSingleLineText(task.title) : target,
+        ...(task?.phase?.trim()
+          ? { phase: sanitizeSingleLineText(task.phase) }
+          : {}),
+        status: task?.status ?? status,
+        ownedPaths: task ? [...task.ownedPaths] : [],
+        dependsOn: [],
+        acceptanceCriteria: task
+          ? task.acceptanceCriteria
+              .map((c) => sanitizeSingleLineText(c))
+              .filter((c) => c.length > 0)
+          : [],
+        ...(verifyCommands.length > 0 ? { verifyCommands } : {}),
+        ...(vAct?.model ? { modelUsed: vAct.model } : {}),
+        steeringNotes: [],
+        attempts: (task?.attempts ?? [])
+          .filter((att) => att.verdict !== undefined || att.outcome === "verify_cmd_failed")
+          .map((att) => ({
+            attempt: att.attempt,
+            outcome: att.outcome,
+            summary: sanitizeMultilineText(att.summary),
+            ...(att.difficulty ? { difficulty: att.difficulty } : {}),
+            ...(att.modelUsed ? { modelUsed: att.modelUsed } : {}),
+            ...(att.thinkingUsed ? { thinkingUsed: att.thinkingUsed } : {}),
+            startedAt: att.startedAt,
+            endedAt: att.endedAt,
+            ...(att.verdict ? { verdict: att.verdict } : {}),
+          })),
+        blackboard: [],
+        ...(vAct?.currentAction
+          ? { activeAction: sanitizeSingleLineText(vAct.currentAction) }
+          : {}),
+        ...(vAct?.toolName
+          ? { activeToolName: sanitizeSingleLineText(vAct.toolName) }
+          : {}),
+        ...(vAct?.recentOutput
+          ? { activeRecentOutput: sanitizeMultilineText(vAct.recentOutput) }
+          : {}),
+        ...(vAct?.stalled !== undefined ? { stalled: vAct.stalled } : {}),
+        ...(snapshot.lastDiagnostic?.trim()
+          ? { lastDiagnostic: sanitizeSingleLineText(snapshot.lastDiagnostic) }
+          : {}),
+        hydratedAt,
+      };
+      return this.setHydratedContext(agentNodeId, context, {
+        role: "verifier",
+        label: task?.title
+          ? `verifier ${target} · ${task.title}`
+          : `verifier ${target}`,
+        taskId: target,
+        ...(task ? { taskStatus: task.status } : {}),
+        status,
+        startedAt:
+          vAct?.startedAt ??
+          existing?.meta.startedAt ??
+          lastAttempt?.startedAt ??
+          "",
+        ...(status !== "running" && lastAttempt?.endedAt
+          ? { endedAt: lastAttempt.endedAt }
+          : {}),
+        lastActivityAt:
+          vAct?.lastActivityAt ??
+          existing?.meta.lastActivityAt ??
+          lastAttempt?.endedAt ??
+          snapshot.run.updatedAt,
+        ...(vAct?.model ? { model: vAct.model } : {}),
+        ...(vAct?.currentAction ? { currentAction: vAct.currentAction } : {}),
+        ...(vAct?.toolName ? { toolName: vAct.toolName } : {}),
+        ...(vAct?.stalled !== undefined ? { stalled: vAct.stalled } : {}),
+      });
+    }
+
+    if (agentNodeId.startsWith("advisor:")) {
+      const rawId = agentNodeId.slice("advisor:".length);
+      const act =
+        snapshot.activeAdvisorActivities?.[agentNodeId] ??
+        snapshot.activeAdvisorActivities?.[rawId] ??
+        Object.values(snapshot.activeAdvisorActivities ?? {}).find(
+          (a) => a.agentNodeId === agentNodeId || a.requestId === rawId,
+        );
+      const rec = snapshot.recentAdvisorRecords?.find(
+        (r) =>
+          `advisor:${r.requestId}` === agentNodeId || r.requestId === rawId,
+      );
+      if (act) {
+        this.upsertAgent(agentNodeId, {
+          role: "advisor",
+          label:
+            act.label ||
+            (act.mode
+              ? `advisor (${formatAdvisorModeLabel(act.mode)})`
+              : "advisor"),
+          ...(act.mode ? { advisorMode: act.mode } : {}),
+          ...(act.requestId ? { requestId: act.requestId } : {}),
+          ...(act.taskId ? { taskId: act.taskId } : {}),
+          ...(act.model ? { model: act.model } : {}),
+          ...(act.thinking ? { thinking: act.thinking } : {}),
+          status: "running",
+          startedAt: act.startedAt,
+          lastActivityAt: act.lastActivityAt,
+          ...(act.currentAction ? { currentAction: act.currentAction } : {}),
+          ...(act.toolName ? { toolName: act.toolName } : {}),
+          ...(act.stalled !== undefined ? { stalled: act.stalled } : {}),
+        });
+        return true;
+      }
+      if (rec) {
+        const status: AgentStreamStatus =
+          rec.status === "running"
+            ? "running"
+            : rec.status === "completed"
+              ? "completed"
+              : "failed";
+        const hadEntries = this.getEntries(agentNodeId).length > 0;
+        this.upsertAgent(agentNodeId, {
+          role: "advisor",
+          label: `advisor (${formatAdvisorModeLabel(rec.mode)})`,
+          advisorMode: rec.mode,
+          requestId: rec.requestId,
+          ...(rec.taskId ? { taskId: rec.taskId } : {}),
+          ...(rec.attempt !== undefined ? { attempt: rec.attempt } : {}),
+          ...(rec.model ? { model: rec.model } : {}),
+          ...(rec.thinking ? { thinking: rec.thinking } : {}),
+          status,
+          startedAt: rec.startedAt,
+          ...(rec.endedAt ? { endedAt: rec.endedAt } : {}),
+          lastActivityAt: rec.endedAt ?? rec.startedAt,
+          ...(rec.error ? { error: rec.error } : {}),
+          ...(rec.usage?.costUsd !== undefined
+            ? { estimatedCostUsd: rec.usage.costUsd }
+            : {}),
+        });
+        if (!hadEntries) {
+          if (rec.advice) {
+            this.appendEntry(agentNodeId, {
+              ts: rec.endedAt ?? rec.startedAt,
+              kind: "output",
+              text: [
+                `Summary (${rec.advice.confidence} confidence): ${rec.advice.summary}`,
+                ...(rec.advice.rootCause
+                  ? [`Root cause: ${rec.advice.rootCause}`]
+                  : []),
+                ...rec.advice.recommendations.map((r, i) => `${i + 1}. ${r}`),
+              ].join("\n"),
+            });
+          } else if (rec.summary) {
+            this.appendEntry(agentNodeId, {
+              ts: rec.endedAt ?? rec.startedAt,
+              kind: "output",
+              text: rec.summary,
+            });
+          } else if (rec.error) {
+            this.appendEntry(agentNodeId, {
+              ts: rec.endedAt ?? rec.startedAt,
+              kind: "error",
+              text: rec.error,
+            });
+          }
+        }
+        return true;
+      }
+      if (!this.has(agentNodeId)) {
+        this.upsertAgent(agentNodeId, { role: "advisor" });
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  getHydratedContext(agentNodeId: string): HydratedTaskContext | undefined {
+    const buf = this.buffers.get(agentNodeId);
+    return buf?.hydratedContext
+      ? cloneHydratedTaskContext(buf.hydratedContext)
+      : undefined;
+  }
+
   getSnapshot(agentNodeId: string): AgentStreamSnapshot | undefined {
     const buf = this.buffers.get(agentNodeId);
     if (!buf) return undefined;
     return {
       meta: { ...buf.meta },
       entries: [...buf.entries],
+      ...(buf.hydratedContext
+        ? { hydratedContext: cloneHydratedTaskContext(buf.hydratedContext) }
+        : {}),
       truncatedCount: buf.truncatedCount,
       totalBytes: buf.totalBytes,
     };
@@ -946,6 +1464,103 @@ export class AgentStreamStore {
     }
     this.buffers.clear();
   }
+}
+
+function mapTaskStatusToStreamStatus(status: TaskStatus): AgentStreamStatus {
+  switch (status) {
+    case "running":
+      return "running";
+    case "integrated":
+      return "completed";
+    case "failed":
+      return "failed";
+    case "skipped":
+      return "stopped";
+    case "pending":
+    case "ready":
+    case "queued_for_merge":
+    case "verifying":
+    case "blocked":
+    default:
+      return "queued";
+  }
+}
+
+function collectRelevantBlackboardEntries(
+  task: TaskNode,
+  taskBlackboard: readonly BlackboardEntry[] | undefined,
+  recentBlackboard: readonly BlackboardEntry[] | undefined,
+): HydratedBlackboardNote[] {
+  const depSet = new Set(task.dependsOn);
+  const ownedSet = new Set(task.ownedPaths);
+  const byId = new Map<string, BlackboardEntry>();
+
+  const consider = (entry: BlackboardEntry, forceInclude: boolean): void => {
+    if (entry.status === "discarded") return;
+    const isOwn = entry.taskId === task.id;
+    const isDep = depSet.has(entry.taskId);
+    const touchesOwned =
+      entry.paths !== undefined &&
+      entry.paths.some((p) => ownedSet.has(p));
+    if (!forceInclude && !isOwn && !isDep && !touchesOwned) return;
+    byId.set(entry.id, entry);
+  };
+
+  if (taskBlackboard) {
+    for (const entry of taskBlackboard) {
+      consider(entry, true);
+    }
+  }
+  if (recentBlackboard) {
+    for (const entry of recentBlackboard) {
+      consider(entry, false);
+    }
+  }
+
+  return [...byId.values()]
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+    .slice(-8)
+    .map((entry) => ({
+      id: entry.id,
+      taskId: entry.taskId,
+      kind: entry.kind,
+      status: entry.status,
+      summary: sanitizeMultilineText(entry.summary),
+      ...(entry.paths && entry.paths.length > 0
+        ? { paths: [...entry.paths] }
+        : {}),
+      createdAt: entry.createdAt,
+    }));
+}
+
+function cloneHydratedTaskContext(ctx: HydratedTaskContext): HydratedTaskContext {
+  return {
+    ...ctx,
+    ownedPaths: [...ctx.ownedPaths],
+    dependsOn: ctx.dependsOn.map((d) => ({ ...d })),
+    acceptanceCriteria: [...ctx.acceptanceCriteria],
+    ...(ctx.verifyCommands ? { verifyCommands: [...ctx.verifyCommands] } : {}),
+    steeringNotes: [...ctx.steeringNotes],
+    attempts: ctx.attempts.map((a) => ({
+      ...a,
+      ...(a.verdict
+        ? {
+            verdict: {
+              ...a.verdict,
+              blockers: a.verdict.blockers.map((b) => ({ ...b })),
+              ...(a.verdict.escalation
+                ? { escalation: { ...a.verdict.escalation } }
+                : {}),
+              nonBlockingNotes: [...a.verdict.nonBlockingNotes],
+            },
+          }
+        : {}),
+    })),
+    blackboard: ctx.blackboard.map((b) => ({
+      ...b,
+      ...(b.paths ? { paths: [...b.paths] } : {}),
+    })),
+  };
 }
 
 function inferAdvisorModeFromId(

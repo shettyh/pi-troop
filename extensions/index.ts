@@ -345,27 +345,53 @@ export function createPiTroopExtension(
 
     const treeController = new TroopTreeController({
       widgetKey: WIDGET_KEY,
+      getSnapshot: () => {
+        try {
+          return controller?.getSnapshot() ?? lifecycle.getWarmSnapshot();
+        } catch {
+          return lifecycle.getWarmSnapshot();
+        }
+      },
+      getTaskInspection: (taskId) => {
+        if (!controller || typeof controller.inspectTask !== "function") {
+          return null;
+        }
+        try {
+          return controller.inspectTask(taskId);
+        } catch {
+          return null;
+        }
+      },
       onSteerWorker: async (taskId, message) => {
         if (!controller) {
           return { ok: false, detail: "No active wave" };
         }
-        if (typeof controller.steerTask === "function") {
-          const res = await controller.steerTask(taskId, message);
-          return { ok: true, detail: res.mode };
-        }
-        if (typeof controller.mutateDag === "function") {
-          const res = await controller.mutateDag({
-            steerTasks: [{ taskId, message }],
-          });
-          if (!res.ok) {
+        try {
+          if (typeof controller.steerTask === "function") {
+            const res = await controller.steerTask(taskId, message);
+            refreshWidget(activeCtx, controller.getSnapshot());
+            return { ok: true, detail: res.mode };
+          }
+          if (typeof controller.mutateDag === "function") {
+            const res = await controller.mutateDag({
+              steerTasks: [{ taskId, message }],
+            });
+            if (!res.ok) {
+              return {
+                ok: false,
+                detail: res.reason ?? "Steer failed",
+              };
+            }
+            refreshWidget(activeCtx, controller.getSnapshot());
             return {
-              ok: false,
-              detail: res.reason ?? "Steer failed",
+              ok: true,
+              detail: res.steeredResults?.[0]?.mode ?? "steered",
             };
           }
-          return { ok: true, detail: res.steeredResults?.[0]?.mode ?? "steered" };
+          return { ok: false, detail: "Steering unavailable" };
+        } catch (err) {
+          return { ok: false, detail: formatError(err) };
         }
-        return { ok: false, detail: "Steering unavailable" };
       },
     });
 

@@ -14,12 +14,14 @@ import {
 } from "@earendil-works/pi-tui";
 import {
   countTasksByStatus,
+  extractTaskFailureReason,
   pluralize,
   type TroopStatusSnapshotLike,
 } from "../cli-format.ts";
 import {
   formatAdvisorModeLabel,
   formatModelThinkingLabel,
+  resolveTaskRoutingInfo,
 } from "../cli/format.ts";
 import { formatDurationMs, formatUsd } from "../format-utils.ts";
 import { formatShortRoleLabel } from "../task-lookup.ts";
@@ -969,24 +971,53 @@ function hasConfiguredTierModels(snapshot: TroopStatusSnapshotLike): boolean {
 function formatTierBadge(
   tier: WorkerTier | undefined,
   showTier: boolean,
+  escalated = false,
 ): string | undefined {
   if (!showTier || !tier) return undefined;
-  if (tier === "easy") return "[easy]";
-  if (tier === "medium") return "[med]";
-  return "[hard]";
+  const short = tier === "easy" ? "easy" : tier === "medium" ? "med" : "hard";
+  return escalated ? `[↑${short}]` : `[${short}]`;
 }
 
-function resolveWorkerTier(
+function resolveWorkerTierAndEscalation(
   act: ActiveWorkerActivity | undefined,
   task: TaskNode | undefined,
-): WorkerTier | undefined {
-  const explicit = act?.difficulty ?? act?.tier;
-  if (explicit) return explicit;
-  if (task?.difficulty) return task.difficulty;
-  if (task?.complexity === "low") return "easy";
-  if (task?.complexity === "medium") return "medium";
-  if (task?.complexity === "high") return "hard";
-  return undefined;
+): {
+  tier: WorkerTier | undefined;
+  escalated: boolean;
+  hasExplicitDifficulty: boolean;
+} {
+  if (task) {
+    const routing = resolveTaskRoutingInfo(task, act);
+    const fallbackTier: WorkerTier | undefined =
+      routing.difficulty ??
+      (task.complexity === "low"
+        ? "easy"
+        : task.complexity === "medium"
+          ? "medium"
+          : task.complexity === "high"
+            ? "hard"
+            : undefined);
+    const escalated = Boolean(
+      act?.escalated || act?.escalatedFrom || routing.escalatedFrom,
+    );
+    const hasExplicitDifficulty = Boolean(
+      task.difficulty ||
+        act?.difficulty ||
+        task.attempts.some((a) => a.difficulty !== undefined),
+    );
+    return {
+      tier: fallbackTier,
+      escalated,
+      hasExplicitDifficulty,
+    };
+  }
+  const tier = act?.difficulty ?? act?.tier;
+  const escalated = Boolean(act?.escalated || act?.escalatedFrom);
+  return {
+    tier,
+    escalated,
+    hasExplicitDifficulty: Boolean(act?.difficulty),
+  };
 }
 
 function resolveActivePhaseSummary(tasks: readonly TaskNode[]): string | undefined {
@@ -1150,10 +1181,11 @@ function collectActiveAgentRows(
       : "";
     const cleanRecent = act.recentOutput ? sanitizeInline(act.recentOutput) : "";
     const action = cleanAction || cleanRecent || "working…";
-    const tier = resolveWorkerTier(act, task);
+    const { tier, escalated } = resolveWorkerTierAndEscalation(act, task);
     const tierBadge = formatTierBadge(
       tier,
-      tieredConfigured || Boolean(act.escalated || act.escalatedFrom),
+      tieredConfigured || escalated,
+      escalated,
     );
     workerRows.push({
       kind: "worker",
@@ -1189,7 +1221,7 @@ function collectActiveAgentRows(
     ) {
       seenWorkers.add(t.id);
       const lastAttempt = t.attempts[t.attempts.length - 1];
-      const tier = resolveWorkerTier(undefined, t);
+      const { tier, escalated } = resolveWorkerTierAndEscalation(undefined, t);
       workerRows.push({
         kind: "worker",
         agentNodeId: `worker:${t.id}`,
@@ -1201,7 +1233,11 @@ function collectActiveAgentRows(
         elapsed: lastAttempt?.startedAt
           ? formatElapsed(lastAttempt.startedAt, nowMs)
           : undefined,
-        tierBadge: formatTierBadge(tier, tieredConfigured),
+        tierBadge: formatTierBadge(
+          tier,
+          tieredConfigured || escalated,
+          escalated,
+        ),
       });
     }
   }
@@ -1229,10 +1265,9 @@ function collectActiveAgentRows(
   };
 }
 
-function buildTreeRows(
+function collectAttentionRows(
   snapshot: TroopStatusSnapshotLike,
-  activeAgents: readonly ActiveAgentRow[],
-): TreeRow[] {
+): AttentionRow[] {
   const { run, tasks } = snapshot;
 
   if (run.status === "running") {
@@ -1256,18 +1291,13 @@ function buildTreeRows(
         text: `${pluralize(pendingProposals, "pending proposal")} — ask Pi to review in chat`,
       });
     }
-
-    const cappedAttention = attention.slice(0, MAX_TREE_ROWS);
-    const agentBudget = Math.max(0, MAX_TREE_ROWS - cappedAttention.length);
-    const visibleAgents = sliceActiveAgentsForBudget(activeAgents, agentBudget);
-
-    return [...visibleAgents, ...cappedAttention];
+    return attention;
   }
 
   if (run.status === "paused") {
     const autoTriaging = isAutonomousTriagePause(snapshot);
     const pauseLabel = shortPauseLabel(run.pauseReason);
-    const rows: TreeRow[] = [
+    const rows: AttentionRow[] = [
       autoTriaging
         ? {
             kind: "attention",
@@ -1304,10 +1334,6 @@ function buildTreeRows(
         text: `${prefix}${diag}`,
       });
     }
-    if (activeAgents.length > 0) {
-      const agentBudget = Math.max(0, MAX_TREE_ROWS - rows.length);
-      rows.push(...sliceActiveAgentsForBudget(activeAgents, agentBudget));
-    }
     return rows;
   }
 
@@ -1335,7 +1361,7 @@ function buildTreeRows(
       ];
     }
     if (failedTasks.length > 0) {
-      const failureRows: TreeRow[] = failedTasks.slice(0, 2).map((t) => {
+      return failedTasks.slice(0, 2).map((t) => {
         const cleanId = sanitizeInline(t.id);
         const cleanTitle = t.title ? clipText(t.title, 28) : "";
         return {
@@ -1345,12 +1371,6 @@ function buildTreeRows(
           text: `${cleanId}${cleanTitle ? ` · ${cleanTitle}` : ""} failed — ask Pi to retry or fix`,
         };
       });
-      const advisorRows = activeAgents.filter((a) => a.kind === "advisor");
-      if (advisorRows.length > 0) {
-        const budget = Math.max(0, MAX_TREE_ROWS - failureRows.length);
-        failureRows.push(...sliceActiveAgentsForBudget(advisorRows, budget));
-      }
-      return failureRows;
     }
     return [
       {
@@ -1360,6 +1380,44 @@ function buildTreeRows(
         text: "Run failed — ask Pi for details",
       },
     ];
+  }
+
+  return [];
+}
+
+function buildTreeRows(
+  snapshot: TroopStatusSnapshotLike,
+  activeAgents: readonly ActiveAgentRow[],
+): TreeRow[] {
+  const { run } = snapshot;
+
+  if (run.status === "running") {
+    const attention = collectAttentionRows(snapshot);
+    const cappedAttention = attention.slice(0, MAX_TREE_ROWS);
+    const agentBudget = Math.max(0, MAX_TREE_ROWS - cappedAttention.length);
+    const visibleAgents = sliceActiveAgentsForBudget(activeAgents, agentBudget);
+
+    return [...visibleAgents, ...cappedAttention];
+  }
+
+  if (run.status === "paused") {
+    const rows: TreeRow[] = [...collectAttentionRows(snapshot)];
+    if (activeAgents.length > 0) {
+      const agentBudget = Math.max(0, MAX_TREE_ROWS - rows.length);
+      rows.push(...sliceActiveAgentsForBudget(activeAgents, agentBudget));
+    }
+    return rows;
+  }
+
+  if (run.status === "failed") {
+    const failureRows: TreeRow[] = [...collectAttentionRows(snapshot)];
+    const hasDiag = Boolean(snapshot.lastDiagnostic?.trim());
+    const advisorRows = activeAgents.filter((a) => a.kind === "advisor");
+    if (!hasDiag && advisorRows.length > 0 && failureRows.length < MAX_TREE_ROWS) {
+      const budget = Math.max(0, MAX_TREE_ROWS - failureRows.length);
+      failureRows.push(...sliceActiveAgentsForBudget(advisorRows, budget));
+    }
+    return failureRows;
   }
 
   if (run.status === "verifying_final") {
@@ -1414,7 +1472,8 @@ function renderActiveAgentTreeLine(
 
   const attemptText =
     row.attempt !== undefined && row.attempt > 1 ? ` #${row.attempt}` : "";
-  const tierText = row.tierBadge ? ` ${row.tierBadge}` : "";
+  const showTierBadge = row.kind === "advisor" || width >= 60;
+  const tierText = showTierBadge && row.tierBadge ? ` ${row.tierBadge}` : "";
 
   const cleanTaskId = sanitizeInline(row.taskId);
   const rolePrefix =
@@ -2237,6 +2296,7 @@ export class TroopTreeWidget implements Component, Focusable {
     }
 
     const tieredConfigured = hasConfiguredTierModels(snap);
+    const taskById = new Map(snap.tasks.map((t) => [t.id, t]));
     const hasPhases = snap.tasks.some(
       (t) => typeof t.phase === "string" && t.phase.trim().length > 0,
     );
@@ -2251,10 +2311,12 @@ export class TroopTreeWidget implements Component, Focusable {
       const act = snap.activeWorkerActivities?.[task.id];
       const vAct = snap.activeVerifierActivities?.[task.id];
       const { glyph, tone } = taskStatusGlyphAndTone(task, act?.stalled);
-      const tier = resolveWorkerTier(act, task);
+      const { tier, escalated, hasExplicitDifficulty } =
+        resolveWorkerTierAndEscalation(act, task);
       const tierBadge = formatTierBadge(
         tier,
-        tieredConfigured || Boolean(act?.escalated || act?.escalatedFrom),
+        tieredConfigured || escalated || hasExplicitDifficulty,
+        escalated,
       );
       const lastAttempt = task.attempts[task.attempts.length - 1];
       const attempt = act?.attempt ?? lastAttempt?.attempt;
@@ -2274,13 +2336,27 @@ export class TroopTreeWidget implements Component, Focusable {
       } else if (task.status === "integrated") {
         action = "integrated";
       } else if (task.status === "failed") {
-        action = lastAttempt?.summary
-          ? sanitizeInline(lastAttempt.summary)
-          : "failed";
+        const failureReason = extractTaskFailureReason(task, snap.tasks);
+        action = failureReason ? sanitizeInline(failureReason) : "failed";
       } else if (task.status === "blocked") {
-        action = "blocked";
+        const blockerReason = extractTaskFailureReason(task, snap.tasks);
+        action = blockerReason ? sanitizeInline(blockerReason) : "blocked";
       } else if (task.status === "skipped") {
         action = "skipped";
+      } else if (task.status === "pending" && task.dependsOn.length > 0) {
+        const unmet = task.dependsOn.filter((depId) => {
+          const dep = taskById.get(depId);
+          if (!dep) return true;
+          if (dep.status === "integrated") return false;
+          if (dep.status === "skipped" && dep.unblockDependentsOnSkip) {
+            return false;
+          }
+          return true;
+        });
+        const waitingIds = unmet.length > 0 ? unmet : task.dependsOn;
+        action = `waiting on ${waitingIds.map((id) => sanitizeInline(id)).join(", ")}`;
+      } else if (task.status === "ready") {
+        action = "ready";
       } else {
         action = "pending";
       }
@@ -2644,7 +2720,8 @@ export class TroopTreeWidget implements Component, Focusable {
     const prefixCols = 1 + visibleWidth(prefixBody) + 2; // cursor + prefixBody + glyph + space
     const contentWidth = Math.max(0, width - prefixCols);
 
-    const tierText = node.tierBadge ? ` ${node.tierBadge}` : "";
+    const showTierBadge = node.role === "advisor" || width >= 60;
+    const tierText = showTierBadge && node.tierBadge ? ` ${node.tierBadge}` : "";
     const attemptText =
       node.attempt !== undefined && node.attempt > 1 ? ` #${node.attempt}` : "";
 
@@ -2738,6 +2815,10 @@ export class TroopTreeWidget implements Component, Focusable {
     const lines: string[] = [];
 
     if (this.focused && this.cachedNodes.length > 0) {
+      const focusedSnap =
+        this.snapshot && this.snapshot.run.status !== "aborted"
+          ? this.snapshot
+          : null;
       lines.push(
         this.renderRootLine(width, nowMs, [
           "↑/↓ select · Enter stream · Esc editor",
@@ -2747,6 +2828,28 @@ export class TroopTreeWidget implements Component, Focusable {
         ]),
       );
       this.renderedRowTargets.push({ kind: "root" });
+
+      // Keep pause / diagnostic / attention banners visible while inspecting tasks in focused mode.
+      const bannerRows = focusedSnap
+        ? collectAttentionRows(focusedSnap).slice(0, 2)
+        : [];
+      for (const banner of bannerRows) {
+        const textBudget = Math.max(0, width - 5);
+        const clipped = clipText(banner.text, textBudget);
+        lines.push(
+          renderSegmentsClamped(
+            [
+              { text: " │ ", tone: "borderMuted" },
+              { text: banner.glyph, tone: banner.tone },
+              { text: " " },
+              { text: clipped, tone: banner.tone },
+            ],
+            width,
+            this.theme,
+          ),
+        );
+        this.renderedRowTargets.push(null);
+      }
 
       const start = this.scrollOffset;
       const end = Math.min(

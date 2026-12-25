@@ -1013,7 +1013,44 @@ describe("below-editor Troop widget renderer", () => {
     });
     assert.match(tieredLines[1]!, /t1.*\[hard\].*editing src\/core\.ts/);
 
-    // With PR 2's workerTierModels configured or escalatedFrom set: shows [hard] badge
+    // With PR 2's workerTierModels configured: non-escalated shows [easy]/[hard], escalated shows [↑hard]
+    const pr2NonEscalatedSnap = makeSnapshot({
+      run: makeRun({
+        config: {
+          ...DEFAULT_RUN_CONFIG,
+          workerTierModels: {
+            easy: { model: "anthropic/claude-haiku-4-5" },
+            hard: { model: "anthropic/claude-opus-4-6", thinking: "high" },
+          },
+        },
+      }),
+      tasks: [
+        makeTask({
+          id: "t1",
+          title: "Core",
+          status: "running",
+          difficulty: "easy",
+        }),
+      ],
+      activeWorkers: 1,
+      activeWorkerActivities: {
+        t1: {
+          taskId: "t1",
+          attempt: 1,
+          startedAt: "2026-12-12T10:05:00Z",
+          lastActivityAt: "2026-12-12T10:05:50Z",
+          currentAction: "editing src/core.ts",
+          difficulty: "easy",
+          model: "anthropic/claude-haiku-4-5",
+        },
+      },
+    });
+    const pr2NonEscalatedLines = renderTroopWidgetLines(pr2NonEscalatedSnap, {
+      width: 110,
+      nowMs,
+    });
+    assert.match(pr2NonEscalatedLines[1]!, /t1.*\[easy\].*editing src\/core\.ts/);
+
     const pr2TieredSnap = makeSnapshot({
       run: makeRun({
         config: {
@@ -1051,7 +1088,7 @@ describe("below-editor Troop widget renderer", () => {
       width: 110,
       nowMs,
     });
-    assert.match(pr2Lines[1]!, /t1.*\[hard\].*#2.*editing src\/core\.ts/);
+    assert.match(pr2Lines[1]!, /t1.*\[↑hard\].*#2.*editing src\/core\.ts/);
   });
 });
 

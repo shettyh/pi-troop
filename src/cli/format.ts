@@ -1,13 +1,16 @@
 import { formatDurationMs, formatUsd, shortSha } from "../format-utils.ts";
 import type {
+  ActiveWorkerActivity,
   AdvisorConsultationMode,
   BlackboardEntry,
   PauseReason,
   SwarmRun,
+  TaskComplexity,
   TaskInspection,
   TaskNode,
   TroopEvent,
   TroopStatusSnapshot,
+  WorkerDifficulty,
 } from "../types.ts";
 import {
   getWorkerDefaultModelSpec,
@@ -225,6 +228,105 @@ function buildNextCommandHints(snapshot: TroopStatusSnapshotLike): string[] {
   return hints;
 }
 
+export interface ResolvedTaskRoutingInfo {
+  difficulty?: WorkerDifficulty;
+  escalatedFrom?: WorkerDifficulty;
+  modelUsed?: string;
+  thinkingUsed?: string;
+}
+
+function difficultyRank(tier: WorkerDifficulty): 0 | 1 | 2 {
+  if (tier === "easy") return 0;
+  if (tier === "hard") return 2;
+  return 1;
+}
+
+function normalizeComplexityToDifficulty(
+  complexity: TaskComplexity | undefined,
+): WorkerDifficulty | undefined {
+  if (complexity === "low") return "easy";
+  if (complexity === "medium") return "medium";
+  if (complexity === "high") return "hard";
+  return undefined;
+}
+
+/**
+ * Resolves effective difficulty tier, escalation origin, and actual model/thinking
+ * spec from active worker activity, recorded attempts, and task metadata.
+ */
+export function resolveTaskRoutingInfo(
+  task: Pick<
+    TaskNode,
+    "difficulty" | "complexity" | "attempts" | "retryResetAttempt"
+  >,
+  activeActivity?: Pick<
+    ActiveWorkerActivity,
+    "difficulty" | "tier" | "escalatedFrom" | "model" | "thinking"
+  >,
+): ResolvedTaskRoutingInfo {
+  const lastAttempt =
+    task.attempts.length > 0
+      ? task.attempts[task.attempts.length - 1]
+      : undefined;
+  const activeDifficulty = activeActivity?.difficulty ?? activeActivity?.tier;
+  const explicitDifficulty =
+    activeDifficulty ?? lastAttempt?.difficulty ?? task.difficulty;
+  const complexityDifficulty = normalizeComplexityToDifficulty(task.complexity);
+  const effectiveDifficulty = explicitDifficulty ?? complexityDifficulty;
+
+  let escalatedFrom = activeActivity?.escalatedFrom;
+  if (!escalatedFrom && effectiveDifficulty) {
+    const resetAfter = task.retryResetAttempt ?? 0;
+    const postResetAttempts = task.attempts.filter(
+      (a) => a.attempt > resetAfter && a.difficulty !== undefined,
+    );
+    const attemptPool =
+      postResetAttempts.length > 0
+        ? postResetAttempts
+        : task.attempts.filter((a) => a.difficulty !== undefined);
+    const firstAttemptDiff = attemptPool[0]?.difficulty;
+    const baseDiff =
+      firstAttemptDiff ?? task.difficulty ?? complexityDifficulty;
+    if (
+      baseDiff &&
+      difficultyRank(effectiveDifficulty) > difficultyRank(baseDiff)
+    ) {
+      escalatedFrom = baseDiff;
+    }
+  }
+
+  const modelUsed = activeActivity?.model ?? lastAttempt?.modelUsed;
+  const thinkingUsed = activeActivity?.thinking ?? lastAttempt?.thinkingUsed;
+
+  return {
+    ...(explicitDifficulty !== undefined
+      ? { difficulty: explicitDifficulty }
+      : escalatedFrom !== undefined && effectiveDifficulty !== undefined
+        ? { difficulty: effectiveDifficulty }
+        : {}),
+    ...(escalatedFrom !== undefined ? { escalatedFrom } : {}),
+    ...(modelUsed ? { modelUsed } : {}),
+    ...(thinkingUsed ? { thinkingUsed } : {}),
+  };
+}
+
+export function formatDependenciesWithStatus(
+  dependsOn: readonly string[],
+  allTasks?: readonly TaskNode[],
+): string {
+  if (dependsOn.length === 0) return "(none)";
+  if (!allTasks || allTasks.length === 0) {
+    return dependsOn.join(", ");
+  }
+  const byId = new Map(allTasks.map((t) => [t.id, t]));
+  return dependsOn
+    .map((depId) => {
+      const dep = byId.get(depId);
+      return dep ? `${depId} (${dep.status})` : depId;
+    })
+    .join(", ");
+}
+
 export function extractTaskFailureReason(
   task: TaskNode,
   allTasks?: readonly TaskNode[],
@@ -266,6 +368,18 @@ export function extractTaskFailureReason(
     }
     for (let i = task.attempts.length - 1; i >= 0; i--) {
       const att = task.attempts[i];
+      if (att.outcome === "contract_blocked") {
+        const cleanSummary = att.summary?.trim()
+          ? truncateSingleLine(att.summary, 90)
+          : "";
+        if (!cleanSummary) return "contract blocker";
+        return /^contract blocker\b/i.test(cleanSummary)
+          ? cleanSummary
+          : `contract blocker: ${cleanSummary}`;
+      }
+      if (att.verdict?.escalation?.summary?.trim()) {
+        return truncateSingleLine(att.verdict.escalation.summary, 100);
+      }
       if (att.summary && att.summary.trim().length > 0) {
         return truncateSingleLine(att.summary, 100);
       }
@@ -415,6 +529,35 @@ export function formatStatusReport(
       task.status === "running"
         ? snapshot.activeWorkerActivities?.[task.id]
         : undefined;
+    const routing = resolveTaskRoutingInfo(task, act);
+    const modelSpec = formatModelThinkingLabel(
+      routing.modelUsed,
+      routing.thinkingUsed,
+    );
+    const tierPart = routing.difficulty
+      ? routing.escalatedFrom
+        ? `${routing.difficulty} (escalated from ${routing.escalatedFrom})`
+        : routing.difficulty
+      : undefined;
+    const modelOrThinkingPart =
+      modelSpec ??
+      (routing.thinkingUsed ? `thinking=${routing.thinkingUsed}` : undefined);
+    let routingSuffix = "";
+    if (tierPart && modelOrThinkingPart) {
+      routingSuffix = ` | ${tierPart} [${modelOrThinkingPart}]`;
+    } else if (tierPart) {
+      routingSuffix = ` | tier: ${tierPart}`;
+    } else if (modelOrThinkingPart) {
+      routingSuffix = ` | model: ${modelOrThinkingPart}`;
+    } else if (task.complexity) {
+      routingSuffix = ` | complexity: ${task.complexity}`;
+    }
+
+    const depsSuffix =
+      task.dependsOn.length > 0
+        ? ` | deps: ${formatDependenciesWithStatus(task.dependsOn, tasks)}`
+        : "";
+
     let liveSuffix = "";
     if (act) {
       const elapsed = formatActivityElapsed(act.startedAt, nowMs);
@@ -435,7 +578,7 @@ export function formatStatusReport(
         reasonSuffix = ` | reason: ${failureReason}`;
       }
     }
-    return `${indent}- ${task.id} [${task.status}] ${task.title} | ${attemptsStr}${lastOutcome} | ${pathsStr}${liveSuffix}${reasonSuffix}`;
+    return `${indent}- ${task.id} [${task.status}] ${task.title} | ${attemptsStr}${lastOutcome}${routingSuffix}${depsSuffix} | ${pathsStr}${liveSuffix}${reasonSuffix}`;
   };
 
   if (tasks.length > 0) {
@@ -559,20 +702,54 @@ function formatAttemptDuration(startedAt: string, endedAt: string): string {
   return formatDurationMs(Math.max(0, endMs - startMs));
 }
 
+export interface FormatTaskInspectionOptions {
+  allTasks?: readonly TaskNode[];
+}
+
 export function formatTaskInspection(
   inspection: TaskInspection,
   nowMs = Date.now(),
+  opts?: FormatTaskInspectionOptions,
 ): string {
   const { runId, task, blackboard, proposals, activeActivity } = inspection;
+  const routing = resolveTaskRoutingInfo(task, activeActivity);
+  const failureReason =
+    task.status === "failed" || task.status === "blocked"
+      ? extractTaskFailureReason(task, opts?.allTasks)
+      : undefined;
+
   const lines: string[] = [
     `Task ${task.id} [${task.status}] — ${task.title}`,
     `Run: ${runId}`,
     ...(task.phase?.trim() ? [`Phase: ${task.phase.trim()}`] : []),
     `Description: ${task.description}`,
-    `Dependencies: ${task.dependsOn.length > 0 ? task.dependsOn.join(", ") : "(none)"}`,
+    `Dependencies: ${formatDependenciesWithStatus(task.dependsOn, opts?.allTasks)}`,
+    ...(failureReason ? [`Reason: ${failureReason}`] : []),
   ];
 
+  const routingParts: string[] = [];
+  if (routing.difficulty) {
+    routingParts.push(
+      routing.escalatedFrom
+        ? `difficulty=${routing.difficulty} (escalated from ${routing.escalatedFrom})`
+        : `difficulty=${routing.difficulty}`,
+    );
+  }
+  if (routing.modelUsed) {
+    routingParts.push(`model=${routing.modelUsed}`);
+  }
+  if (routing.thinkingUsed) {
+    routingParts.push(`thinking=${routing.thinkingUsed}`);
+  }
+  if (routingParts.length > 0) {
+    lines.push(`Routing: ${routingParts.join(", ")}`);
+  }
+
   const metaFlags: string[] = [];
+  if (routing.difficulty) metaFlags.push(`difficulty=${routing.difficulty}`);
+  if (routing.escalatedFrom) {
+    metaFlags.push(`escalatedFrom=${routing.escalatedFrom}`);
+  }
   if (task.complexity) metaFlags.push(`complexity=${task.complexity}`);
   if (task.risk) metaFlags.push(`risk=${task.risk}`);
   if (task.leaseHeld) metaFlags.push("leaseHeld");
@@ -613,6 +790,13 @@ export function formatTaskInspection(
     }
   }
 
+  if (task.steeringNotes && task.steeringNotes.length > 0) {
+    lines.push("", `Steering notes (${task.steeringNotes.length}):`);
+    for (const note of task.steeringNotes) {
+      lines.push(`  - ${note}`);
+    }
+  }
+
   if (activeActivity) {
     const elapsed = formatActivityElapsed(activeActivity.startedAt, nowMs);
     const idleMs = Date.parse(activeActivity.lastActivityAt);
@@ -626,6 +810,23 @@ export function formatTaskInspection(
     lines.push(
       `  Elapsed: ${elapsed ?? "n/a"}${idleStr ? ` | Quiet: ${idleStr}` : ""}`,
     );
+    const activeTier = activeActivity.difficulty ?? activeActivity.tier;
+    if (activeTier || activeActivity.escalatedFrom) {
+      const tierLine =
+        activeTier && activeActivity.escalatedFrom
+          ? `${activeTier} (escalated from ${activeActivity.escalatedFrom})`
+          : (activeTier ?? `escalated from ${activeActivity.escalatedFrom}`);
+      lines.push(`  Tier: ${tierLine}`);
+    }
+    const activeModelSpec = formatModelThinkingLabel(
+      activeActivity.model,
+      activeActivity.thinking,
+    );
+    if (activeModelSpec) {
+      lines.push(`  Model: ${activeModelSpec}`);
+    } else if (activeActivity.thinking) {
+      lines.push(`  Thinking: ${activeActivity.thinking}`);
+    }
     if (activeActivity.toolName) {
       lines.push(`  Tool: ${activeActivity.toolName}`);
     }
@@ -641,10 +842,33 @@ export function formatTaskInspection(
   if (task.attempts.length === 0) {
     lines.push("  (none)");
   } else {
+    let prevAttemptDifficulty: WorkerDifficulty | undefined =
+      task.difficulty ?? normalizeComplexityToDifficulty(task.complexity);
     for (const att of task.attempts) {
       const dur = formatAttemptDuration(att.startedAt, att.endedAt);
+      const attMetaParts: string[] = [];
+      if (att.difficulty) {
+        const escalatedTag =
+          prevAttemptDifficulty &&
+          difficultyRank(att.difficulty) > difficultyRank(prevAttemptDifficulty)
+            ? ` (escalated from ${prevAttemptDifficulty})`
+            : "";
+        attMetaParts.push(`difficulty=${att.difficulty}${escalatedTag}`);
+        prevAttemptDifficulty = att.difficulty;
+      }
+      const attModelSpec = formatModelThinkingLabel(
+        att.modelUsed,
+        att.thinkingUsed,
+      );
+      if (attModelSpec) {
+        attMetaParts.push(`model=${attModelSpec}`);
+      } else if (att.thinkingUsed) {
+        attMetaParts.push(`thinking=${att.thinkingUsed}`);
+      }
+      const attMetaSuffix =
+        attMetaParts.length > 0 ? ` | ${attMetaParts.join(" | ")}` : "";
       lines.push(
-        `  #${att.attempt} [${att.outcome}] (${dur}, contract v${att.contractVersion})`,
+        `  #${att.attempt} [${att.outcome}] (${dur}, contract v${att.contractVersion})${attMetaSuffix}`,
       );
       if (att.summary.trim().length > 0) {
         for (const summaryLine of att.summary.split("\n")) {
