@@ -21,6 +21,10 @@ import {
   type CreateFromPlanInput,
   type TroopControllerOptions,
 } from "../src/controller.ts";
+import type {
+  ConsultAdvisorInput,
+  ConsultAdvisorResult,
+} from "../src/controller/controller.ts";
 import { TroopLifecycleCoordinator } from "../src/extension/completion.ts";
 import { handleConfigureCommand } from "../src/extension/configure-ui.ts";
 import { registerTroopOrchestratorHooksAndTools } from "../src/extension/orchestrator-tools.ts";
@@ -45,7 +49,12 @@ import {
   type RuntimeRolesRegistrationResult,
 } from "../src/runner/pi-subagents.ts";
 import { listRuns } from "../src/store.ts";
-import type { BudgetState, RunConfig, RunnerAdapter } from "../src/types.ts";
+import type {
+  BudgetState,
+  ModelThinkingSpec,
+  RunConfig,
+  RunnerAdapter,
+} from "../src/types.ts";
 
 export type { PiTroopExtensionDeps, TroopControllerLike };
 
@@ -134,12 +143,59 @@ function withAutoWorkerExecutionMode(
     : config;
 }
 
+function resolveSessionModelSpec(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext | null | undefined,
+): ModelThinkingSpec | undefined {
+  if (!ctx) return undefined;
+  let model: string | undefined;
+  try {
+    const rec = (
+      ctx as unknown as {
+        model?: { provider?: unknown; id?: unknown } | string;
+      }
+    ).model;
+    if (typeof rec === "string" && rec.trim().length > 0) {
+      model = rec.trim();
+    } else if (rec && typeof rec === "object") {
+      const id = typeof rec.id === "string" ? rec.id.trim() : "";
+      const provider =
+        typeof rec.provider === "string" ? rec.provider.trim() : "";
+      if (id) {
+        model = provider ? `${provider}/${id}` : id;
+      }
+    }
+  } catch {
+    // Ignore unavailable session model metadata.
+  }
+  if (!model) return undefined;
+
+  let thinking: string | undefined;
+  try {
+    const rawThinking =
+      (
+        pi as unknown as { getThinkingLevel?: () => unknown }
+      ).getThinkingLevel?.() ??
+      (ctx as unknown as { thinkingLevel?: unknown }).thinkingLevel;
+    if (typeof rawThinking === "string" && rawThinking.trim().length > 0) {
+      thinking = rawThinking.trim().toLowerCase();
+    }
+  } catch {
+    // Ignore unavailable thinking level metadata.
+  }
+
+  return {
+    model,
+    ...(thinking !== undefined ? { thinking } : {}),
+  };
+}
+
 function buildGoalShortcutPrompt(goal: string): string {
   return [
     `Use pi-troop to handle the following goal: ${goal}`,
     "",
     "- Fast path: if this is a small, single-task, or strictly sequential change (<= 3 files), edit directly with normal Pi tools without spawning scouts or worktrees.",
-    "- Swarm path: use `troop_scout` as needed for parallel read-only codebase research, then design frozen contracts and a disjoint-ownership parallel task DAG.",
+    "- Swarm path: use `troop_scout` as needed for parallel read-only codebase research (and optionally `troop_advise` for pre-dispatch contract/DAG critique if an advisor model is configured), then design frozen contracts and a disjoint-ownership parallel task DAG.",
     "- Plan approval: dispatch directly via `troop_dispatch` for clear, well-scoped goals; pause to present a brief plan in chat and wait for confirmation ONLY if the goal is large/multi-phase, high-risk, or architecturally ambiguous (unless the user asked to proceed directly).",
   ].join("\n");
 }
@@ -467,12 +523,14 @@ export function createPiTroopExtension(
         }
         return null;
       }
-      const openOpts: TroopControllerOptions = {
+      const sessionModel = resolveSessionModelSpec(pi, ctx);
+      const openOpts = {
         repoRoot,
         cwd: ctx.cwd,
         runner,
+        ...(sessionModel ? { sessionModel } : {}),
         ...makeControllerCallbacks(),
-      };
+      } as TroopControllerOptions;
       let opened = await deps.openActive(openOpts);
       if (!opened && opts?.allowTerminal) {
         opened = await deps.openLatestRun(openOpts);
@@ -543,12 +601,14 @@ export function createPiTroopExtension(
       }
 
       try {
+        const sessionModel = resolveSessionModelSpec(pi, ctx);
         const opened = await deps.openActive({
           repoRoot,
           cwd: ctx.cwd,
           runner,
+          ...(sessionModel ? { sessionModel } : {}),
           ...makeControllerCallbacks(),
-        });
+        } as TroopControllerOptions);
         if (isStale()) {
           if (opened) {
             await opened.shutdown().catch(() => {});
@@ -669,6 +729,7 @@ export function createPiTroopExtension(
 
       let startedCtrl: TroopControllerLike;
       try {
+        const sessionModel = resolveSessionModelSpec(pi, ctx);
         startedCtrl = await deps.createFromPlan(plan, {
           repoRoot,
           cwd: ctx.cwd,
@@ -676,8 +737,9 @@ export function createPiTroopExtension(
           config: withAutoWorkerExecutionMode(opts.config, runner),
           ...(opts.baseRef ? { baseRef: opts.baseRef } : {}),
           ...(initialBudget ? { initialBudget } : {}),
+          ...(sessionModel ? { sessionModel } : {}),
           ...makeControllerCallbacks(),
-        });
+        } as Parameters<PiTroopExtensionDeps["createFromPlan"]>[1]);
       } catch (err) {
         if (initialBudget) {
           preDispatchScoutBudget = mergeBudgetState(
@@ -789,6 +851,53 @@ export function createPiTroopExtension(
       },
       onScoutTelemetry: (ctx, event) => {
         treeController.handleTelemetry(ctx, event);
+      },
+      consultAdvisor: async (
+        ctx,
+        input: ConsultAdvisorInput,
+      ): Promise<ConsultAdvisorResult | null> => {
+        activeCtx = ctx;
+        const ctrl = await ensureController(ctx, {
+          allowTerminal: false,
+          silent: true,
+        });
+        const advisorCtrl = ctrl as
+          | (TroopControllerLike & {
+              consultAdvisor?: (
+                req: ConsultAdvisorInput,
+              ) => Promise<ConsultAdvisorResult>;
+              setSessionModel?: (spec: ModelThinkingSpec | undefined) => void;
+            })
+          | null;
+        if (!advisorCtrl || typeof advisorCtrl.consultAdvisor !== "function") {
+          return null;
+        }
+        advisorCtrl.setSessionModel?.(resolveSessionModelSpec(pi, ctx));
+        return advisorCtrl.consultAdvisor(input);
+      },
+      recordAdvisorUsage: (delta) => {
+        const activeSnap = controller?.getSnapshot();
+        const hasActiveWave =
+          activeSnap &&
+          activeSnap.run.status !== "completed" &&
+          activeSnap.run.status !== "failed" &&
+          activeSnap.run.status !== "aborted";
+        if (hasActiveWave && controller) {
+          void Promise.resolve(
+            controller.recordExternalBudget?.("troop-advisor", delta),
+          ).catch(() => {});
+        } else {
+          preDispatchScoutBudget = mergeBudgetState(
+            preDispatchScoutBudget,
+            delta,
+          );
+        }
+      },
+      onAdvisorTelemetry: (ctx, event) => {
+        treeController.handleTelemetry(ctx, event);
+      },
+      onAdvisorEvent: (_ctx, event) => {
+        lifecycle.emitAdvisorMilestone(event);
       },
       suppressWakeupForRunId: (runId) =>
         lifecycle.suppressWakeupForRunId(runId),
@@ -980,7 +1089,10 @@ export function createPiTroopExtension(
         try {
           const hasWarmOrScoutState =
             Boolean(lifecycle.getWarmSnapshot()) ||
-            treeController.store.listScouts().length > 0;
+            treeController.store.listScouts().length > 0 ||
+            treeController.store
+              .listAgents()
+              .some((agent) => agent.role === "advisor");
           const ctrl = await ensureController(ctx, {
             allowTerminal: true,
             ...(hasWarmOrScoutState ? { silent: true } : {}),

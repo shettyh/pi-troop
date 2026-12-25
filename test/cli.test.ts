@@ -1166,10 +1166,11 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     );
     ext(fakePi.pi);
 
-    // Verify 5 RFC-0004 tools registered and NO tool_call lock hook
+    // Verify 6 orchestrator tools registered (including optional troop_advise) and NO tool_call lock hook
     assert.deepEqual(
       [...fakePi.tools.keys()].sort(),
       [
+        "troop_advise",
         "troop_control",
         "troop_dispatch",
         "troop_inspect",

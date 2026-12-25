@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import path from "node:path";
 import type {
   ExtensionAPI,
@@ -13,6 +14,11 @@ import {
   formatTaskInspection,
   type TroopStatusSnapshotLike,
 } from "../cli-format.ts";
+import { resolveAdvisorModel } from "../config.ts";
+import type {
+  ConsultAdvisorInput,
+  ConsultAdvisorResult,
+} from "../controller/controller.ts";
 import {
   TRIAGEABLE_PAUSE_REASONS,
   formatConcurrentConflictsError,
@@ -31,13 +37,28 @@ import {
 } from "../dag.ts";
 import { formatUsd, shortSha } from "../format-utils.ts";
 import { writeFileAtomic } from "../io.ts";
+import {
+  ADVISOR_ADVICE_JSON_SCHEMA,
+  buildPlanCritiqueAdvisorPrompt,
+  formatAdvisorOutputInstructions,
+  isValidAdvisorConsultationMode,
+  parseAdvisorAdvice,
+  type PlanCritiqueTaskInput,
+} from "../prompts.ts";
 import { resolveTaskByRef } from "../task-lookup.ts";
 import type {
+  AdvisorAdvice,
+  AdvisorConsultationMode,
   AgentTelemetryEvent,
   BudgetState,
+  ModelThinkingSpec,
   RunConfig,
+  RunUsage,
   RunnerAdapter,
+  RunnerEvent,
+  SpawnRequest,
   TaskNode,
+  TroopEvent,
 } from "../types.ts";
 import {
   loadEffectiveConfig,
@@ -45,6 +66,8 @@ import {
 } from "../user-config.ts";
 import {
   applyAutoWithFallback,
+  findLatestCompletedTriageAdvice,
+  formatAdvisorTriageWakeupLines,
   resolveAppliedStrategy,
 } from "./completion.ts";
 import { loadEffectiveConfigWithWarnings } from "./configure-ui.ts";
@@ -53,12 +76,13 @@ import {
   resolveAutoVerifyCommandsForRepo,
 } from "./scout-tool.ts";
 import { TROOP_WAKEUP_MESSAGE_TYPE } from "./scrollback.ts";
-import type {
-  ApplyIntegrationResultLike,
-  TroopCompletionSummaryLike,
-  TroopControllerLike,
-  TroopLandingState,
-  UndoIntegrationResultLike,
+import {
+  formatError,
+  type ApplyIntegrationResultLike,
+  type TroopCompletionSummaryLike,
+  type TroopControllerLike,
+  type TroopLandingState,
+  type UndoIntegrationResultLike,
 } from "./types.ts";
 
 export { resolveAutoVerifyCommandsForRepo };
@@ -90,6 +114,19 @@ export interface TroopOrchestratorHost {
   getPreDispatchScoutCostUsd?(): number;
   recordScoutUsage(delta: BudgetState): void;
   onScoutTelemetry?(ctx: ExtensionContext, event: AgentTelemetryEvent): void;
+  consultAdvisor?(
+    ctx: ExtensionContext,
+    input: ConsultAdvisorInput,
+  ): Promise<ConsultAdvisorResult | null>;
+  recordAdvisorUsage?(delta: BudgetState): void;
+  onAdvisorTelemetry?(ctx: ExtensionContext, event: AgentTelemetryEvent): void;
+  onAdvisorEvent?(
+    ctx: ExtensionContext,
+    event: Extract<
+      TroopEvent,
+      { type: "advisor_started" | "advisor_completed" | "advisor_failed" }
+    >,
+  ): void;
   suppressWakeupForRunId(runId: string): () => void;
   handleTerminal(
     ctrl: TroopControllerLike,
@@ -142,7 +179,7 @@ const RECENT_WAVE_FOLLOWUP_REGEX =
   /\b(troop|wave|swarm|undo|revert|rollback|apply|land|merge|diff|review\s+(?:branch|feedback|notes?|comments?|findings?|issues?|blockers?)|non[- ]?blocking\s+notes?|verif(?:ier|ication)|final\s+verify|verify\s+(?:failed|error|output|commands?)|blockers?|blackboard|contract\s+blocker|follow[- ]?up|stack|next\s+phase|wave\s*2|(?:task|tasks|run)\s+(?:fail(?:ed|ure|ures)?|error(?:s)?|status|blocked|skipped|output|logs?)|(?:fail(?:ed|ure|ures)?|blocked|skipped)\s+tasks?|why\s+did\s+(?:it|that|this|the\s+(?:task|build|tests?|checks?|verify|verification|run))\s+fail|what\s+failed|retry\s+(?:it|that|this|the|failed|tasks?)|audit\s+log|diagnostic|remediat(?:e|ion)|escalat(?:ed|ion))\b|(?<!(?:web|service)\s)\bworkers?\b/i;
 
 const RECENT_SCOUT_FOLLOWUP_REGEX =
-  /\b(troop|wave|swarm|scout(?:s|ing)?|dispatch|findings?|plan)\b/i;
+  /\b(troop|wave|swarm|scout(?:s|ing)?|advis(?:or|e|ice)|dispatch|findings?|plan)\b/i;
 
 const GENERIC_TASK_ID_STOPWORDS: ReadonlySet<string> = new Set([
   "main",
@@ -518,6 +555,17 @@ export function buildTroopOrchestratorContext(
     if (snapshot.lastDiagnostic?.trim()) {
       lines.push(`Diagnostic: ${snapshot.lastDiagnostic.trim().slice(0, 300)}`);
     }
+    const triageAdvice = findLatestCompletedTriageAdvice(
+      snapshot.recentAdvisorRecords,
+    );
+    if (triageAdvice?.advice) {
+      const modelLabel = triageAdvice.model
+        ? `${triageAdvice.model}${triageAdvice.thinking ? `:${triageAdvice.thinking}` : ""}`
+        : "advisor";
+      lines.push(
+        `Advisor counsel (${modelLabel}, ${triageAdvice.advice.confidence}): ${triageAdvice.advice.summary.slice(0, 260)}`,
+      );
+    }
   }
   if ((snapshot.pendingProposalsCount ?? 0) > 0) {
     lines.push(`Pending proposals: ${snapshot.pendingProposalsCount}`);
@@ -781,6 +829,10 @@ async function awaitSettledAndFormat(
       if (finalSnap.lastDiagnostic?.trim()) {
         lines.push(`Diagnostic: ${finalSnap.lastDiagnostic.trim().slice(0, 400)}`);
       }
+      const advisorLines = formatAdvisorTriageWakeupLines(finalSnap);
+      if (advisorLines.length > 0) {
+        lines.push(...advisorLines);
+      }
     } else if (
       finalSnap.run.status === "failed" &&
       finalSnap.lastDiagnostic?.trim()
@@ -869,6 +921,508 @@ const TaskRiskSchema = Type.Union([
   Type.Literal("high"),
 ]);
 
+const AdvisorModeSchema = Type.Union([
+  Type.Literal("plan_critique"),
+  Type.Literal("stuck_diagnosis"),
+  Type.Literal("triage_counsel"),
+]);
+
+type AdvisorAuditEvent = Extract<
+  TroopEvent,
+  { type: "advisor_started" | "advisor_completed" | "advisor_failed" }
+>;
+
+function formatAdvisorModelDisplay(
+  model: string | undefined,
+  thinking: string | undefined,
+): string {
+  if (!model?.trim()) return "advisor";
+  const t = thinking?.trim();
+  return t ? `${model.trim()}:${t}` : model.trim();
+}
+
+function formatAdvisorModeDisplay(mode: AdvisorConsultationMode): string {
+  if (mode === "plan_critique") return "plan critique";
+  if (mode === "stuck_diagnosis") return "stuck diagnosis";
+  return "triage counsel";
+}
+
+function formatAdvisorAdviceReport(args: {
+  mode: AdvisorConsultationMode;
+  model?: string;
+  thinking?: string;
+  taskId?: string;
+  advice: AdvisorAdvice;
+}): string {
+  const modelLabel = formatAdvisorModelDisplay(args.model, args.thinking);
+  const taskPart = args.taskId ? ` · task ${args.taskId}` : "";
+  const sections: string[] = [
+    `# Troop Advisor (${args.mode}${taskPart} · ${modelLabel} · confidence: ${args.advice.confidence})`,
+    `**Summary:** ${args.advice.summary}`,
+  ];
+  if (args.advice.rootCause?.trim()) {
+    sections.push(`**Root Cause:** ${args.advice.rootCause.trim()}`);
+  }
+  if (args.advice.recommendations.length > 0) {
+    sections.push(
+      `**Recommendations:**\n${args.advice.recommendations.map((r, i) => `${i + 1}. ${r}`).join("\n")}`,
+    );
+  }
+  if (args.advice.contractGaps && args.advice.contractGaps.length > 0) {
+    sections.push(
+      `**Contract Gaps:**\n${args.advice.contractGaps.map((g) => `- ${g}`).join("\n")}`,
+    );
+  }
+  if (args.advice.riskFlags && args.advice.riskFlags.length > 0) {
+    sections.push(
+      `**Risk Flags:**\n${args.advice.riskFlags.map((f) => `- ${f}`).join("\n")}`,
+    );
+  }
+  return sections.join("\n\n");
+}
+
+function usageToBudgetDelta(
+  usage: RunUsage | undefined,
+  spawnsUsed: number,
+): BudgetState {
+  const isFinNonNeg = (v: unknown): v is number =>
+    typeof v === "number" && Number.isFinite(v) && v >= 0;
+  const delta: BudgetState = {
+    spawnsUsed,
+    inputTokens: isFinNonNeg(usage?.inputTokens)
+      ? Math.floor(usage.inputTokens)
+      : 0,
+    outputTokens: isFinNonNeg(usage?.outputTokens)
+      ? Math.floor(usage.outputTokens)
+      : 0,
+    estimatedCostUsd: isFinNonNeg(usage?.costUsd) ? usage.costUsd : 0,
+  };
+  if (isFinNonNeg(usage?.cacheReadTokens)) {
+    delta.cacheReadTokens = Math.floor(usage.cacheReadTokens);
+  }
+  if (isFinNonNeg(usage?.cacheWriteTokens)) {
+    delta.cacheWriteTokens = Math.floor(usage.cacheWriteTokens);
+  }
+  if (isFinNonNeg(usage?.turns)) {
+    delta.turns = Math.floor(usage.turns);
+  }
+  return delta;
+}
+
+function computeSubdirPrefixLocal(
+  repoRoot: string,
+  cwd: string | undefined,
+): string | undefined {
+  if (!cwd) return undefined;
+  const rel = path.relative(path.resolve(repoRoot), path.resolve(cwd));
+  if (!rel || rel === "." || rel.startsWith("..") || path.isAbsolute(rel)) {
+    return undefined;
+  }
+  return rel.split(path.sep).join("/");
+}
+
+export interface StandaloneAdvisorInput {
+  mode: AdvisorConsultationMode;
+  goal?: string;
+  question?: string;
+  contractsMd?: string;
+  tasks?: readonly PlanCritiqueTaskInput[];
+  taskId?: string;
+  context?: string;
+}
+
+export interface StandaloneAdvisorOptions {
+  repoRoot: string;
+  cwd?: string;
+  runner: RunnerAdapter;
+  advisorSpec: ModelThinkingSpec;
+  activeRunId?: string;
+  activeGoal?: string;
+  activeContractsMd?: string;
+  currentRunCostUsd?: number;
+  maxBudgetUsd?: number;
+  subagentTimeoutMs?: number;
+  signal?: AbortSignal;
+  onAgentTelemetry?: (event: AgentTelemetryEvent) => void;
+  onAdvisorEvent?: (event: AdvisorAuditEvent) => void;
+}
+
+export interface StandaloneAdvisorResult {
+  ok: boolean;
+  aborted?: boolean;
+  skippedReason?: "maxBudgetUsd";
+  requestId: string;
+  ownerRunId: string;
+  mode: AdvisorConsultationMode;
+  taskId?: string;
+  model: string;
+  thinking?: string;
+  advice?: AdvisorAdvice;
+  error?: string;
+  durationMs: number;
+  usageDelta: BudgetState;
+  events: AdvisorAuditEvent[];
+}
+
+export async function executeStandaloneAdvisor(
+  input: StandaloneAdvisorInput,
+  opts: StandaloneAdvisorOptions,
+): Promise<StandaloneAdvisorResult> {
+  const ownerRunId =
+    opts.activeRunId?.trim() || `adv-${randomBytes(4).toString("hex")}`;
+  const requestId = `adv-${randomBytes(6).toString("hex")}`;
+  const mode = input.mode;
+  const events: AdvisorAuditEvent[] = [];
+
+  const emitAudit = (ev: AdvisorAuditEvent): void => {
+    events.push(ev);
+    opts.onAdvisorEvent?.(ev);
+  };
+
+  const baseCostUsd =
+    typeof opts.currentRunCostUsd === "number" &&
+    Number.isFinite(opts.currentRunCostUsd) &&
+    opts.currentRunCostUsd > 0
+      ? opts.currentRunCostUsd
+      : 0;
+  if (opts.maxBudgetUsd !== undefined && baseCostUsd >= opts.maxBudgetUsd) {
+    return {
+      ok: false,
+      skippedReason: "maxBudgetUsd",
+      requestId,
+      ownerRunId,
+      mode,
+      ...(input.taskId ? { taskId: input.taskId } : {}),
+      model: opts.advisorSpec.model,
+      ...(opts.advisorSpec.thinking
+        ? { thinking: opts.advisorSpec.thinking }
+        : {}),
+      error: `Advisor skipped: maxBudgetUsd (${formatUsd(opts.maxBudgetUsd)}) reached (spent ${formatUsd(baseCostUsd)}).`,
+      durationMs: 0,
+      usageDelta: usageToBudgetDelta(undefined, 0),
+      events,
+    };
+  }
+
+  const available = await opts.runner.isAvailable();
+  if (!available) {
+    throw new Error(
+      "troop_advise cannot run: pi-subagents runtime roles are unavailable (ensure pi-subagents >= 0.90.0 is installed and loaded).",
+    );
+  }
+
+  if (opts.signal?.aborted) {
+    return {
+      ok: false,
+      aborted: true,
+      requestId,
+      ownerRunId,
+      mode,
+      ...(input.taskId ? { taskId: input.taskId } : {}),
+      model: opts.advisorSpec.model,
+      ...(opts.advisorSpec.thinking
+        ? { thinking: opts.advisorSpec.thinking }
+        : {}),
+      error: "Aborted before start",
+      durationMs: 0,
+      usageDelta: usageToBudgetDelta(undefined, 0),
+      events,
+    };
+  }
+
+  const subdirPrefix = computeSubdirPrefixLocal(opts.repoRoot, opts.cwd);
+  const effectiveGoal =
+    input.goal?.trim() ||
+    opts.activeGoal?.trim() ||
+    input.question?.trim() ||
+    "Repository architecture & wave review";
+
+  let prompt: string;
+  if (mode === "plan_critique") {
+    const autoVerify = resolveAutoVerifyCommandsForRepo(opts.repoRoot);
+    prompt = buildPlanCritiqueAdvisorPrompt({
+      goal: effectiveGoal,
+      contractsMarkdown:
+        input.contractsMd?.trim() ||
+        opts.activeContractsMd?.trim() ||
+        "(No frozen contracts.md provided yet.)",
+      tasks: input.tasks ?? [],
+      subdirPrefix,
+      perMergeVerifyCommands: autoVerify.perMerge,
+      finalVerifyCommands: autoVerify.final,
+      focusQuestion: input.question,
+      scoutSummary: input.context,
+    });
+  } else {
+    const heading =
+      mode === "stuck_diagnosis"
+        ? "# Stuck-Task Root-Cause Diagnosis & Tactical Retry Guidance"
+        : "# Cross-Task Pause Triage & Recovery Counsel";
+    prompt = [
+      heading,
+      `## Goal\n${effectiveGoal}`,
+      ...(input.taskId?.trim() ? [`## Task\n\`${input.taskId.trim()}\``] : []),
+      ...(input.question?.trim()
+        ? [`## Focus Question\n${input.question.trim()}`]
+        : []),
+      ...(input.contractsMd?.trim() || opts.activeContractsMd?.trim()
+        ? [
+            `## Frozen Contract\n${(input.contractsMd ?? opts.activeContractsMd)!.trim()}`,
+          ]
+        : []),
+      ...(input.context?.trim()
+        ? [`## Additional Context\n${input.context.trim()}`]
+        : []),
+      formatAdvisorOutputInstructions(mode),
+    ].join("\n\n");
+  }
+
+  const shortId = requestId.slice(-8);
+  const nodeId = input.taskId?.trim()
+    ? `${input.taskId.trim()}:${mode}:${shortId}`
+    : `${mode}:${shortId}`;
+  const agentNodeId = `advisor:${nodeId}`;
+  const label = input.taskId?.trim()
+    ? `advisor (${formatAdvisorModeDisplay(mode)}: ${input.taskId.trim()})`
+    : `advisor (${formatAdvisorModeDisplay(mode)})`;
+
+  const startMs = Date.now();
+  const startedTs = new Date(startMs).toISOString();
+  emitAudit({
+    schemaVersion: 1,
+    timestamp: startedTs,
+    runId: ownerRunId,
+    type: "advisor_started",
+    requestId,
+    mode,
+    ...(input.taskId ? { taskId: input.taskId } : {}),
+    model: opts.advisorSpec.model,
+    ...(opts.advisorSpec.thinking ? { thinking: opts.advisorSpec.thinking } : {}),
+  });
+  opts.onAgentTelemetry?.({
+    kind: "runner_event",
+    agentNodeId,
+    role: "advisor",
+    label,
+    ...(input.taskId ? { taskId: input.taskId } : {}),
+    advisorMode: mode,
+    model: opts.advisorSpec.model,
+    ...(opts.advisorSpec.thinking ? { thinking: opts.advisorSpec.thinking } : {}),
+    event: {
+      type: "started",
+      runId: requestId,
+      requestId,
+      nodeId,
+    },
+    timestamp: startedTs,
+  });
+
+  let spawnedRunId: string | undefined;
+  let settled = false;
+  let resolveDone!: (ev: RunnerEvent) => void;
+  const donePromise = new Promise<RunnerEvent>((resolve) => {
+    resolveDone = (ev) => {
+      if (settled) return;
+      settled = true;
+      resolve(ev);
+    };
+  });
+
+  const emitTelemetryEvent = (ev: RunnerEvent): void => {
+    opts.onAgentTelemetry?.({
+      kind: "runner_event",
+      agentNodeId,
+      role: "advisor",
+      label,
+      ...(input.taskId ? { taskId: input.taskId } : {}),
+      advisorMode: mode,
+      model: opts.advisorSpec.model,
+      ...(opts.advisorSpec.thinking
+        ? { thinking: opts.advisorSpec.thinking }
+        : {}),
+      event: ev,
+      timestamp: new Date().toISOString(),
+    });
+  };
+
+  const unsubscribe = opts.runner.onEvent((event: RunnerEvent) => {
+    const matches =
+      (event.requestId !== undefined && event.requestId === requestId) ||
+      (spawnedRunId !== undefined && event.runId === spawnedRunId);
+    if (!matches || settled) return;
+    if (!spawnedRunId && event.runId) {
+      spawnedRunId = event.runId;
+    }
+    if (event.type === "progress") {
+      emitTelemetryEvent(event);
+      return;
+    }
+    if (
+      event.type === "completed" ||
+      event.type === "failed" ||
+      event.type === "stopped"
+    ) {
+      emitTelemetryEvent(event);
+      resolveDone(event);
+    }
+  });
+
+  let aborted = false;
+  const onAbort = (): void => {
+    aborted = true;
+    if (spawnedRunId) {
+      void opts.runner.stop(spawnedRunId).catch(() => {});
+    }
+    const stoppedEv: RunnerEvent = {
+      type: "stopped",
+      runId: spawnedRunId ?? "",
+      requestId,
+      nodeId,
+      error: "Aborted",
+    };
+    emitTelemetryEvent(stoppedEv);
+    resolveDone(stoppedEv);
+  };
+  opts.signal?.addEventListener("abort", onAbort, { once: true });
+
+  const spawnReq: SpawnRequest = {
+    ownerRunId,
+    nodeId,
+    requestId,
+    agent: "troop-advisor",
+    task: prompt,
+    cwd: opts.repoRoot,
+    context: "fresh",
+    label,
+    model: opts.advisorSpec.model,
+    ...(opts.advisorSpec.thinking ? { thinking: opts.advisorSpec.thinking } : {}),
+    ...(opts.subagentTimeoutMs !== undefined
+      ? { timeoutMs: opts.subagentTimeoutMs }
+      : {}),
+    outputSchema: ADVISOR_ADVICE_JSON_SCHEMA,
+  };
+
+  let spawned = false;
+  try {
+    const { runId } = await opts.runner.spawn(spawnReq);
+    spawned = true;
+    spawnedRunId = runId;
+    if (aborted || opts.signal?.aborted) {
+      void opts.runner.stop(runId).catch(() => {});
+    }
+  } catch (err) {
+    const failedEv: RunnerEvent = {
+      type: "failed",
+      runId: "",
+      requestId,
+      nodeId,
+      error: formatError(err),
+    };
+    emitTelemetryEvent(failedEv);
+    resolveDone(failedEv);
+  }
+
+  let terminalEv: RunnerEvent;
+  try {
+    terminalEv = await donePromise;
+  } finally {
+    opts.signal?.removeEventListener("abort", onAbort);
+    unsubscribe();
+  }
+
+  let usage = terminalEv.usage;
+  if (!usage && (terminalEv.runId || spawnedRunId)) {
+    try {
+      const st = await opts.runner.status(terminalEv.runId || spawnedRunId!);
+      if (st.usage) usage = st.usage;
+    } catch {
+      // Best-effort usage recovery.
+    }
+  }
+
+  const durationMs = Math.max(0, Date.now() - startMs);
+  const endedTs = new Date().toISOString();
+  const usageDelta = usageToBudgetDelta(usage, spawned ? 1 : 0);
+
+  if (terminalEv.type === "completed") {
+    const advice = parseAdvisorAdvice(
+      terminalEv.structuredOutput ?? terminalEv.output,
+      mode,
+    );
+    emitAudit({
+      schemaVersion: 1,
+      timestamp: endedTs,
+      runId: ownerRunId,
+      type: "advisor_completed",
+      requestId,
+      mode,
+      ...(input.taskId ? { taskId: input.taskId } : {}),
+      model: opts.advisorSpec.model,
+      ...(opts.advisorSpec.thinking
+        ? { thinking: opts.advisorSpec.thinking }
+        : {}),
+      summary: advice.summary,
+      confidence: advice.confidence,
+      recommendationsCount: advice.recommendations.length,
+      durationMs,
+      ...(usage ? { usage } : {}),
+    });
+    return {
+      ok: true,
+      requestId,
+      ownerRunId,
+      mode,
+      ...(input.taskId ? { taskId: input.taskId } : {}),
+      model: opts.advisorSpec.model,
+      ...(opts.advisorSpec.thinking
+        ? { thinking: opts.advisorSpec.thinking }
+        : {}),
+      advice,
+      durationMs,
+      usageDelta,
+      events,
+    };
+  }
+
+  const errMsg =
+    terminalEv.error ||
+    (terminalEv.type === "stopped"
+      ? "Advisor consultation stopped"
+      : "Advisor consultation failed");
+  emitAudit({
+    schemaVersion: 1,
+    timestamp: endedTs,
+    runId: ownerRunId,
+    type: "advisor_failed",
+    requestId,
+    mode,
+    ...(input.taskId ? { taskId: input.taskId } : {}),
+    model: opts.advisorSpec.model,
+    ...(opts.advisorSpec.thinking
+      ? { thinking: opts.advisorSpec.thinking }
+      : {}),
+    error: errMsg,
+    durationMs,
+    ...(usage ? { usage } : {}),
+  });
+  return {
+    ok: false,
+    ...(aborted ? { aborted: true } : {}),
+    requestId,
+    ownerRunId,
+    mode,
+    ...(input.taskId ? { taskId: input.taskId } : {}),
+    model: opts.advisorSpec.model,
+    ...(opts.advisorSpec.thinking
+      ? { thinking: opts.advisorSpec.thinking }
+      : {}),
+    error: errMsg,
+    durationMs,
+    usageDelta,
+    events,
+  };
+}
+
 function buildSettledDetails(
   settled: Awaited<ReturnType<typeof awaitSettledAndFormat>>,
 ): Record<string, unknown> {
@@ -940,6 +1494,7 @@ export function registerTroopOrchestratorHooksAndTools(
   host: TroopOrchestratorHost,
 ): void {
   let activeScoutCalls = 0;
+  let activeAdvisorCalls = 0;
   let recentScoutContext: RecentScoutContext | null = null;
 
   const mergeRecentScoutContext = (
@@ -1029,6 +1584,7 @@ export function registerTroopOrchestratorHooksAndTools(
       if (
         !snap &&
         activeScoutCalls === 0 &&
+        activeAdvisorCalls === 0 &&
         recentScoutContext !== null &&
         !isDryRunDispatch &&
         rawEv.messageType === "user" &&
@@ -1219,6 +1775,362 @@ export function registerTroopOrchestratorHooksAndTools(
           ...(r.error ? { error: r.error } : {}),
         })),
       });
+    },
+  });
+
+  // 2b. troop_advise (read-only stronger-model consultation: plan_critique, stuck_diagnosis, triage_counsel)
+  pi.registerTool({
+    name: "troop_advise",
+    label: "Troop Advise",
+    description:
+      "Consult the optional read-only stronger-model advisor (`troop-advisor`) for pre-dispatch contract/DAG critique (`plan_critique`), stuck-task failure diagnosis (`stuck_diagnosis`), or cross-task pause triage (`triage_counsel`). Default `off` — when `models.advisor` is unset, returns a crisp non-error notice directing the user to `/troop models` with zero spawns.",
+    promptSnippet:
+      "Consult the optional read-only stronger-model advisor for plan/contract critiques, stuck-task diagnosis, or pause triage when models.advisor is configured.",
+    promptGuidelines: [
+      "Use `troop_advise` selectively for pre-dispatch contract/DAG critiques on complex multi-module plans or cross-task pause triage when `models.advisor` is configured (returns a clean disabled notice if `off`).",
+    ],
+    annotations: {
+      readOnlyHint: true,
+    },
+    parameters: Type.Object({
+      mode: Type.Optional(
+        AdvisorModeSchema,
+      ),
+      goal: Type.Optional(
+        Type.String({
+          minLength: 1,
+          description: "Wave goal or problem statement.",
+        }),
+      ),
+      question: Type.Optional(
+        Type.String({
+          minLength: 1,
+          description: "Specific question or aspect to critique/diagnose.",
+        }),
+      ),
+      contractsMd: Type.Optional(
+        Type.String({
+          minLength: 1,
+          description: "Proposed or current contracts.md markdown (for plan_critique).",
+        }),
+      ),
+      tasks: Type.Optional(
+        Type.Array(DispatchTaskSchema, {
+          description: "Proposed task DAG (for plan_critique).",
+        }),
+      ),
+      taskId: Type.Optional(
+        Type.String({
+          minLength: 1,
+          description: "Target task ID, prefix, or title keyword (for stuck_diagnosis).",
+        }),
+      ),
+      context: Type.Optional(
+        Type.String({
+          minLength: 1,
+          description: "Optional scout summary or additional diagnostic context.",
+        }),
+      ),
+    }),
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      const rawParams = params as unknown as Record<string, unknown>;
+      const contractsMd =
+        typeof params.contractsMd === "string" && params.contractsMd.trim()
+          ? params.contractsMd
+          : typeof rawParams.contracts === "string" && rawParams.contracts.trim()
+            ? rawParams.contracts
+            : undefined;
+
+      const activeSnap = host.getActiveOrWarmSnapshot();
+      const isWaveActive =
+        activeSnap !== null && isTroopActiveStatus(activeSnap.run.status);
+
+      let mode: AdvisorConsultationMode;
+      if (params.mode !== undefined) {
+        if (!isValidAdvisorConsultationMode(params.mode)) {
+          throw new Error(
+            `Invalid troop_advise mode "${String(params.mode)}": expected plan_critique, stuck_diagnosis, or triage_counsel.`,
+          );
+        }
+        mode = params.mode;
+      } else if (params.taskId?.trim()) {
+        mode = "stuck_diagnosis";
+      } else if (contractsMd || (params.tasks && params.tasks.length > 0) || !isWaveActive) {
+        mode = "plan_critique";
+      } else {
+        mode = "triage_counsel";
+      }
+
+      const effective = loadEffectiveConfig(host.getUserConfigOpts());
+      const advisorSpec =
+        (isWaveActive ? resolveAdvisorModel(activeSnap.run.config) : undefined) ??
+        resolveAdvisorModel(effective.config);
+
+      // CRITICAL GUARDRAIL: when models.advisor is unset (`off`), return a crisp,
+      // non-error guidance result — NEVER throw or silently fall back to session model.
+      if (!advisorSpec) {
+        return textResult(
+          "Advisor is currently disabled (`models.advisor` is `off`). Configure an explicit stronger advisor model via `/troop models` (or set `models.advisor` in `~/.pi/agent/troop.json`) to enable `troop_advise`. Proceed directly with your current model.",
+          {
+            ok: true,
+            disabled: true,
+            mode,
+            reason: "advisor_off",
+          },
+        );
+      }
+
+      const repoRoot = host.resolveRepoRoot(ctx.cwd);
+      if (!repoRoot) {
+        throw new Error(
+          "troop_advise requires a Git repository (could not resolve repo root from cwd).",
+        );
+      }
+
+      const critiqueTasks: PlanCritiqueTaskInput[] | undefined = params.tasks?.map(
+        (t) => ({
+          id: t.id,
+          title: t.title,
+          ...(t.phase ? { phase: t.phase } : {}),
+          description: t.description,
+          dependsOn: t.dependsOn ?? [],
+          ownedPaths: t.ownedPaths,
+          acceptanceCriteria: t.acceptanceCriteria,
+          ...(t.skipPerMergeVerify
+            ? { skipPerMergeVerify: t.skipPerMergeVerify }
+            : {}),
+          ...(t.difficulty === "easy" ||
+          t.difficulty === "medium" ||
+          t.difficulty === "hard"
+            ? { difficulty: t.difficulty }
+            : {}),
+          ...(t.risk ? { risk: t.risk } : {}),
+        }),
+      );
+
+      // Active-wave controller-mediated path (uses RunnerSessionTracker, SQLite AdvisorRecord, TroopEvent audit log)
+      if (isWaveActive && typeof host.consultAdvisor === "function") {
+        activeAdvisorCalls += 1;
+        try {
+          const res = await host.consultAdvisor(ctx, {
+            mode,
+            goal: params.goal,
+            question: params.question,
+            contractsMd,
+            tasks: critiqueTasks,
+            taskId: params.taskId,
+            context: params.context,
+            advisorModelOverride: advisorSpec,
+            signal,
+          });
+          if (res !== null) {
+            if (res.disabled) {
+              return textResult(
+                "Advisor is currently disabled (`models.advisor` is `off`). Configure an explicit stronger advisor model via `/troop models` to enable `troop_advise`.",
+                {
+                  ok: true,
+                  disabled: true,
+                  mode,
+                  reason: "advisor_off",
+                },
+              );
+            }
+            if (res.skippedReason === "maxBudgetUsd" || res.skippedReason === "spawn_ceiling") {
+              return textResult(
+                res.error ??
+                  `Advisor consultation skipped (${res.skippedReason}).`,
+                {
+                  ok: false,
+                  skippedReason: res.skippedReason,
+                  mode,
+                },
+              );
+            }
+            if (res.ok && res.advice) {
+              return textResult(
+                formatAdvisorAdviceReport({
+                  mode,
+                  model: res.model,
+                  thinking: res.thinking,
+                  taskId: res.taskId,
+                  advice: res.advice,
+                }),
+                {
+                  ok: true,
+                  mode,
+                  requestId: res.requestId,
+                  model: res.model,
+                  ...(res.thinking ? { thinking: res.thinking } : {}),
+                  ...(res.taskId ? { taskId: res.taskId } : {}),
+                  advice: res.advice,
+                  ...(res.durationMs !== undefined
+                    ? { durationMs: res.durationMs }
+                    : {}),
+                  ...(res.usage ? { usage: res.usage } : {}),
+                },
+              );
+            }
+            return textResult(
+              `Advisor consultation (${mode}) failed: ${res.error ?? "unknown error"}`,
+              {
+                ok: false,
+                mode,
+                requestId: res.requestId,
+                model: res.model,
+                ...(res.thinking ? { thinking: res.thinking } : {}),
+                ...(res.taskId ? { taskId: res.taskId } : {}),
+                error: res.error ?? "unknown error",
+                ...(res.durationMs !== undefined
+                  ? { durationMs: res.durationMs }
+                  : {}),
+              },
+            );
+          }
+        } finally {
+          activeAdvisorCalls = Math.max(0, activeAdvisorCalls - 1);
+        }
+      }
+
+      // Standalone pre-dispatch (or mock controller) path — mirrors troop_scout!
+      const { runner, rolesError } = host.ensureRunner(ctx);
+      if (!runner) {
+        throw new Error(
+          rolesError ??
+            "troop_advise cannot run: pi-subagents runtime roles are unavailable.",
+        );
+      }
+
+      const currentRunCostUsd = isWaveActive
+        ? activeSnap.run.budget.estimatedCostUsd
+        : (host.getPreDispatchScoutCostUsd?.() ?? 0);
+      const effectiveMaxBudgetUsd = isWaveActive
+        ? activeSnap.run.config.maxBudgetUsd
+        : effective.config.maxBudgetUsd;
+
+      activeAdvisorCalls += 1;
+      let res: StandaloneAdvisorResult;
+      try {
+        res = await executeStandaloneAdvisor(
+          {
+            mode,
+            goal: params.goal,
+            question: params.question,
+            contractsMd,
+            tasks: critiqueTasks,
+            taskId: params.taskId,
+            context: params.context,
+          },
+          {
+            repoRoot,
+            cwd: ctx.cwd,
+            runner,
+            advisorSpec,
+            activeRunId: isWaveActive ? activeSnap.run.id : undefined,
+            activeGoal: isWaveActive ? activeSnap.run.goal : undefined,
+            activeContractsMd: isWaveActive
+              ? activeSnap.contractsMarkdown
+              : undefined,
+            currentRunCostUsd,
+            ...(effectiveMaxBudgetUsd !== undefined
+              ? { maxBudgetUsd: effectiveMaxBudgetUsd }
+              : {}),
+            ...(effective.config.subagentTimeoutMs !== undefined
+              ? { subagentTimeoutMs: effective.config.subagentTimeoutMs }
+              : {}),
+            signal,
+            onAgentTelemetry: (ev) => {
+              if (host.onAdvisorTelemetry) {
+                host.onAdvisorTelemetry(ctx, ev);
+              } else {
+                host.onScoutTelemetry?.(ctx, ev);
+              }
+            },
+            onAdvisorEvent: (ev) => {
+              host.onAdvisorEvent?.(ctx, ev);
+            },
+          },
+        );
+      } finally {
+        activeAdvisorCalls = Math.max(0, activeAdvisorCalls - 1);
+        if (!isWaveActive) {
+          recentScoutContext = mergeRecentScoutContext(
+            recentScoutContext,
+            [{ topic: `advisor:${mode}`, id: `advisor-${mode}` }],
+          );
+        }
+      }
+
+      if (
+        res.usageDelta.spawnsUsed > 0 ||
+        res.usageDelta.inputTokens > 0 ||
+        res.usageDelta.outputTokens > 0 ||
+        res.usageDelta.estimatedCostUsd > 0
+      ) {
+        if (host.recordAdvisorUsage) {
+          host.recordAdvisorUsage(res.usageDelta);
+        } else {
+          host.recordScoutUsage(res.usageDelta);
+        }
+      }
+
+      if (res.skippedReason === "maxBudgetUsd") {
+        return textResult(
+          res.error ?? "Advisor consultation skipped: maxBudgetUsd reached.",
+          {
+            ok: false,
+            skippedReason: "maxBudgetUsd",
+            mode,
+            requestId: res.requestId,
+            model: res.model,
+            ...(res.thinking ? { thinking: res.thinking } : {}),
+            usageDelta: res.usageDelta,
+            events: res.events,
+          },
+        );
+      }
+
+      if (res.ok && res.advice) {
+        return textResult(
+          formatAdvisorAdviceReport({
+            mode,
+            model: res.model,
+            thinking: res.thinking,
+            taskId: res.taskId,
+            advice: res.advice,
+          }),
+          {
+            ok: true,
+            mode,
+            requestId: res.requestId,
+            ownerRunId: res.ownerRunId,
+            model: res.model,
+            ...(res.thinking ? { thinking: res.thinking } : {}),
+            ...(res.taskId ? { taskId: res.taskId } : {}),
+            advice: res.advice,
+            durationMs: res.durationMs,
+            usageDelta: res.usageDelta,
+            events: res.events,
+          },
+        );
+      }
+
+      return textResult(
+        `Advisor consultation (${mode}) failed: ${res.error ?? "unknown error"}`,
+        {
+          ok: false,
+          ...(res.aborted ? { aborted: true } : {}),
+          mode,
+          requestId: res.requestId,
+          ownerRunId: res.ownerRunId,
+          model: res.model,
+          ...(res.thinking ? { thinking: res.thinking } : {}),
+          ...(res.taskId ? { taskId: res.taskId } : {}),
+          error: res.error ?? "unknown error",
+          durationMs: res.durationMs,
+          usageDelta: res.usageDelta,
+          events: res.events,
+        },
+      );
     },
   });
 

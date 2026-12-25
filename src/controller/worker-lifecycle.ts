@@ -1,5 +1,9 @@
 import { randomUUID } from "node:crypto";
 import {
+  DEFAULT_MAX_ADVISOR_CALLS_PER_RUN,
+  resolveAdvisorModel,
+} from "../config.ts";
+import {
   countFailedAttempts,
   countInterruptedAttempts,
   selectNextDispatchTasks,
@@ -7,20 +11,29 @@ import {
 import {
   buildWorkerPrompt,
   selectRetryFailureContext,
+  type ResolvedRetryState,
   type WorkerRetryContext,
 } from "../prompts.ts";
 import { placeAttemptProposalHolds } from "../proposals.ts";
 import { readRepoMemory } from "../repo-memory.ts";
-import { resolveWorkerRoutingForAttempt } from "../routing-policy.ts";
+import {
+  resolveWorkerModelForTier,
+  resolveWorkerRoutingForAttempt,
+  type WorkerRoutingDecision,
+} from "../routing-policy.ts";
 import type { TroopStore } from "../store.ts";
 import { formatWorkerSpawnLabel } from "../task-lookup.ts";
 import type {
   AttemptOutcome,
   BlackboardEntry,
+  ModelThinkingSpec,
   PauseReason,
+  RoleModelOverride,
+  RunConfig,
   RunnerEvent,
   SpawnRequest,
   SwarmRun,
+  TaskAttempt,
   TaskNode,
   VerifierVerdict,
   WorkerDifficulty,
@@ -32,6 +45,184 @@ import {
   type ActiveWorkerMeta,
   type ControllerHost,
 } from "./types.ts";
+
+export function modelSpecsEqual(
+  a: RoleModelOverride | undefined,
+  b: RoleModelOverride | undefined,
+): boolean {
+  const normModel = (m: string | undefined): string | undefined => {
+    const trimmed = m?.trim();
+    return trimmed && trimmed.length > 0 ? trimmed : undefined;
+  };
+  const normThinking = (t: string | undefined): string | undefined => {
+    const trimmed = t?.trim().toLowerCase();
+    return trimmed && trimmed.length > 0 ? trimmed : undefined;
+  };
+  return (
+    normModel(a?.model) === normModel(b?.model) &&
+    normThinking(a?.thinking) === normThinking(b?.thinking)
+  );
+}
+
+export function resolveAttemptModelSpec(
+  attempt: Pick<TaskAttempt, "modelUsed" | "thinkingUsed" | "difficulty"> | undefined,
+  config: Pick<RunConfig, "roleModels" | "workerTierModels" | "complexityModels">,
+  sessionModel?: ModelThinkingSpec,
+): RoleModelOverride | undefined {
+  if (!attempt) return undefined;
+  if (attempt.modelUsed !== undefined || attempt.thinkingUsed !== undefined) {
+    return {
+      ...(attempt.modelUsed !== undefined ? { model: attempt.modelUsed } : {}),
+      ...(attempt.thinkingUsed !== undefined
+        ? { thinking: attempt.thinkingUsed }
+        : {}),
+    };
+  }
+  const resolved = attempt.difficulty
+    ? resolveWorkerModelForTier(config, attempt.difficulty)
+    : config.roleModels?.["troop-worker"];
+  return resolved ?? sessionModel;
+}
+
+export interface StuckTaskAdvisorEligibilityInput {
+  run: SwarmRun;
+  task: TaskNode;
+  attemptNum: number;
+  retryState: ResolvedRetryState;
+  retryContext?: WorkerRetryContext;
+  routing: Pick<WorkerRoutingDecision, "difficulty" | "escalatedFrom" | "model" | "thinking">;
+  hasAttemptedForAttempt?: boolean;
+  sessionModel?: ModelThinkingSpec;
+}
+
+export interface StuckTaskAdvisorDecision {
+  shouldConsult: boolean;
+  reason: string;
+  advisorSpec?: ModelThinkingSpec;
+  lastAttemptSpec?: RoleModelOverride;
+  nextAttemptSpec?: RoleModelOverride;
+}
+
+/**
+ * Pure, deterministic eligibility check for controller-mediated automatic
+ * `stuck_diagnosis` advisor consultation before dispatching a retry worker.
+ *
+ * Enforces all strict guardrails:
+ *  a) Explicit `models.advisor` configured (default off -> 0 calls)
+ *  b) Retrying after failure (`attempt >= 2`, verifier rejection, or escalation retry)
+ *     -> 0 calls on clean passing tasks
+ *  c) `advisorCallsUsed < maxAdvisorCallsPerRun` and budget/spawn ceilings respected
+ *  d) Strict `modelSpecsEqual` dedup against BOTH `lastAttemptSpec` and `nextAttemptSpec`
+ */
+export function evaluateStuckTaskAdvisorEligibility(
+  input: StuckTaskAdvisorEligibilityInput,
+): StuckTaskAdvisorDecision {
+  const {
+    run,
+    task,
+    attemptNum,
+    retryState,
+    retryContext,
+    routing,
+    hasAttemptedForAttempt,
+    sessionModel,
+  } = input;
+
+  const advisorSpec = resolveAdvisorModel(run.config);
+  if (!advisorSpec) {
+    return { shouldConsult: false, reason: "advisor_off" };
+  }
+
+  if (hasAttemptedForAttempt || retryContext?.advisorGuidance?.trim()) {
+    return { shouldConsult: false, reason: "already_advised" };
+  }
+
+  const isFailureRetry =
+    retryState.kind === "failed_attempt" &&
+    (attemptNum >= 2 ||
+      retryState.attempt.outcome === "verifier_rejected" ||
+      routing.escalatedFrom !== undefined);
+  const isEscalationRetry =
+    retryState.kind === "interrupted_only" &&
+    routing.escalatedFrom !== undefined;
+
+  if (!isFailureRetry && !isEscalationRetry) {
+    return { shouldConsult: false, reason: "not_retry" };
+  }
+
+  const maxAdvisorCalls =
+    run.config.maxAdvisorCallsPerRun ?? DEFAULT_MAX_ADVISOR_CALLS_PER_RUN;
+  const advisorCallsUsed = run.advisorCallsUsed ?? 0;
+  if (advisorCallsUsed >= maxAdvisorCalls) {
+    return { shouldConsult: false, reason: "advisor_call_cap" };
+  }
+
+  const ceiling = checkCeilingsLocked(run);
+  if (ceiling) {
+    return { shouldConsult: false, reason: ceiling };
+  }
+
+  const lastAttempt =
+    retryState.kind === "failed_attempt"
+      ? retryState.attempt
+      : task.attempts[task.attempts.length - 1];
+  const lastAttemptSpec = resolveAttemptModelSpec(
+    lastAttempt,
+    run.config,
+    sessionModel,
+  );
+  const rawNextSpec: RoleModelOverride | undefined =
+    routing.model !== undefined || routing.thinking !== undefined
+      ? {
+          ...(routing.model !== undefined ? { model: routing.model } : {}),
+          ...(routing.thinking !== undefined
+            ? { thinking: routing.thinking }
+            : {}),
+        }
+      : undefined;
+  const nextAttemptSpec = rawNextSpec ?? sessionModel;
+
+  if (modelSpecsEqual(advisorSpec, lastAttemptSpec)) {
+    return {
+      shouldConsult: false,
+      reason: "dedup_matches_last_attempt",
+      advisorSpec,
+      lastAttemptSpec,
+      nextAttemptSpec,
+    };
+  }
+  if (modelSpecsEqual(advisorSpec, nextAttemptSpec)) {
+    return {
+      shouldConsult: false,
+      reason: "dedup_matches_next_attempt",
+      advisorSpec,
+      lastAttemptSpec,
+      nextAttemptSpec,
+    };
+  }
+
+  return {
+    shouldConsult: true,
+    reason: "eligible",
+    advisorSpec,
+    lastAttemptSpec,
+    nextAttemptSpec,
+  };
+}
+
+export interface StuckTaskAdvisorRequest {
+  task: TaskNode;
+  attemptNum: number;
+  advisorSpec: ModelThinkingSpec;
+  contractsMarkdown: string;
+  allTasks: readonly TaskNode[];
+  retryContext?: WorkerRetryContext;
+}
+
+export interface StuckTaskAdvisorHooks {
+  getSessionModel?: () => ModelThinkingSpec | undefined;
+  startStuckTaskAdvisor: (req: StuckTaskAdvisorRequest) => void;
+}
 
 export function checkCeilingsLocked(run: SwarmRun): PauseReason | null {
   if (
@@ -491,6 +682,7 @@ export async function recordWorkerBounceLocked(
 
 export async function dispatchReadyTasksLocked(
   host: ControllerHost,
+  advisorHooks?: StuckTaskAdvisorHooks,
 ): Promise<void> {
   const run = host.requireRun();
   if (run.status !== "running") return;
@@ -527,6 +719,56 @@ export async function dispatchReadyTasksLocked(
     }
 
     const contractsMarkdown = verifyPinnedContractsLocked(host);
+
+    if (advisorHooks) {
+      const attemptNum = nextAttemptNumber(candidate);
+      const retryState = selectRetryFailureContext(
+        candidate,
+        currentRun.contractVersion,
+      );
+      const retryContext = host.store.getTaskRetryContext(candidate.id);
+      const allTasks = host.store.listTasks();
+      const repoMemory = readRepoMemory(host.repoRoot);
+      const routing = resolveWorkerRoutingForAttempt({
+        config: currentRun.config,
+        task: candidate,
+        allTasks,
+        contractsMarkdown,
+        contractVersion: currentRun.contractVersion,
+        repoMemory,
+        attempts: candidate.attempts,
+        retryResetAttempt: candidate.retryResetAttempt,
+        caseInsensitive: host.worktree.caseInsensitive,
+      });
+      const hasAttemptedForAttempt =
+        host.store.listAdvisorRecords({
+          taskId: candidate.id,
+          attempt: attemptNum,
+          mode: "stuck_diagnosis",
+        }).length > 0;
+      const eligibility = evaluateStuckTaskAdvisorEligibility({
+        run: currentRun,
+        task: candidate,
+        attemptNum,
+        retryState,
+        retryContext,
+        routing,
+        hasAttemptedForAttempt,
+        sessionModel: advisorHooks.getSessionModel?.(),
+      });
+      if (eligibility.shouldConsult && eligibility.advisorSpec) {
+        advisorHooks.startStuckTaskAdvisor({
+          task: candidate,
+          attemptNum,
+          advisorSpec: eligibility.advisorSpec,
+          contractsMarkdown,
+          allTasks,
+          retryContext,
+        });
+        continue;
+      }
+    }
+
     await dispatchSingleWorkerLocked(
       host,
       candidate,
