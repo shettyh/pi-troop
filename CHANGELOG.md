@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.16.0](https://github.com/shettyh/pi-troop/compare/v0.15.0...v0.16.0) (2026-12-25)
+
+
+### Features
+
+* **advisor:** add /troop models off-by-default slot, tree/stream/scrollback/format UX, and docs ([4b664a0](https://github.com/shettyh/pi-troop/commit/4b664a034bd64ca4cd58d4e07e505703c6c04080))
+* **advisor:** add core types, default-off config slot, read-only role, schemas, prompts, and runner-session support ([95dd16b](https://github.com/shettyh/pi-troop/commit/95dd16b33fbd9597e7eba1ef0e4dee2159e4cc71))
+* **advisor:** add optional stronger-model advisor role, troop_advise, and tree/stream UX ([624726e](https://github.com/shettyh/pi-troop/commit/624726e4a02f60ae3da4484b48d13241eb0ae690))
+* **advisor:** wire troop_advise tool, automatic stuck diagnosis, and triage counsel ([19c7fbc](https://github.com/shettyh/pi-troop/commit/19c7fbc0d505f6e5e84ab3798f197ceb2011bd14))
+* **critical-path:** add verified upstream handoffs, Wave-0 pure-declaration deferral, and default tool budgets ([bf4b64d](https://github.com/shettyh/pi-troop/commit/bf4b64de7d8cc727b3e7280e46c14f184e256a3d))
+* **handoffs,ux:** add verified upstream handoffs, Wave-0 fast-track, tool caps, and Mission-Control UX ([ea225d0](https://github.com/shettyh/pi-troop/commit/ea225d0d1949749e3fd1e8dfada13fba865b890d))
+* **telemetry,bench:** add cache/turn budget accounting, phase latency metrics, and multi-arm compare ([f740732](https://github.com/shettyh/pi-troop/commit/f740732a29950aa73ad4c6718b8e7cc0c8114441))
+* **ux:** Mission-Control tree topology, SQLite stream hydration, full-state inline steering & model/tier visibility ([ce40ad5](https://github.com/shettyh/pi-troop/commit/ce40ad50c0f8d07f28bf1c43848581cd514e43c7))
+
+
+### Bug Fixes
+
+* **advisor:** settle waiters on abort during triage_counsel, handle inherited thinking dedup, and fix troop_advise doc ([9b42b07](https://github.com/shettyh/pi-troop/commit/9b42b07fba44d3b0b1962ae9b2e561f00b19d97d))
+* **advisor:** unify scrollback milestones via emitAdvisorMilestone and clear abandoned pre-dispatch advisor state ([13a25c8](https://github.com/shettyh/pi-troop/commit/13a25c8a346ea48036749bcec2a8df614046cbf3))
+* **bench:** clarify wave-fanout spec, guard fast-path detection, and attribute exit-127 verify errors ([ac06697](https://github.com/shettyh/pi-troop/commit/ac066971bc542d8fbcdc02a5eb528c4650925bbd))
+* **bench:** clarify wave-fanout spec, guard fast-path detection, and attribute exit-127 verify errors ([57e465c](https://github.com/shettyh/pi-troop/commit/57e465cc485c0c5bf818406ca3f7d57371c5958a))
+* **critical-path,docs:** enforce default scoutToolBudget in troop_scout and document handoffs, Wave-0 deferral, and tool caps ([ef06c51](https://github.com/shettyh/pi-troop/commit/ef06c518f07a5197d134e95c63a8e31471962e8e))
+* **reliability,ux,bench:** harden verification, polish UX hygiene, and add multi-arm benchmarking ([242f09c](https://github.com/shettyh/pi-troop/commit/242f09cbf451fc0cd756386ae4fe5753e00bf40d))
+* **reliability:** avoid spurious runner.stop on sync delegation completion and guard recycleStalledWorker role ([4dfb2f2](https://github.com/shettyh/pi-troop/commit/4dfb2f2950181b3dab07664f04d8eb625dfa01c8))
+* **reliability:** harden verify fast-fail, final-review diff gating, stall recycle, and reload metadata ([60bcf80](https://github.com/shettyh/pi-troop/commit/60bcf80f733d4430036d0153c360c03208ad0401))
+* **review,config,ux:** tighten pure-declaration syntax, preserve unlimited tool budgets in createFromPlan, and pass allTasks in troop_inspect ([5b88041](https://github.com/shettyh/pi-troop/commit/5b8804104f6c7efb173ec4ea26b7bc91e46deb2d))
+* **telemetry:** forward cache tokens and turns through scout and external budget paths ([9283dca](https://github.com/shettyh/pi-troop/commit/9283dca036583fe7c8d109e2373edf62f5dc041e))
+* **ux:** replace stale command hints, clear scout-only widget, broaden warm follow-ups, and upgrade /troop models & tree hints ([bab72f5](https://github.com/shettyh/pi-troop/commit/bab72f540ba374b7c36b5267b8e26b09319b2559))
+
 ## [0.15.0](https://github.com/shettyh/pi-troop/compare/v0.14.0...v0.15.0) (2026-12-20)
 
 
