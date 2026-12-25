@@ -22,6 +22,9 @@ import { TroopStore, getRunDir, listRuns } from "../src/store.ts";
 import type {
   RunConfig,
   SpawnRequest,
+  SwarmRun,
+  TaskNode,
+  TroopEvent,
   TroopExtensionBinding,
   VerifierVerdict,
 } from "../src/types.ts";
@@ -36,9 +39,11 @@ import type {
   GradeCommandOutput,
   GradeResult,
   MaterializedScenarioRepo,
+  PhaseTimingMetrics,
   ReferenceSmokePhase2Summary,
   ReferenceSmokeResult,
   ReferenceWorkerStep,
+  RunTokenBreakdown,
   ScoutTaskDraft,
   SwarmRunMetrics,
 } from "./types.ts";
@@ -105,12 +110,13 @@ async function waitForCondition(
 async function gitExec(
   cwd: string,
   args: readonly string[],
+  extraEnv?: NodeJS.ProcessEnv,
 ): Promise<{ stdout: string; stderr: string }> {
   const { stdout, stderr } = await execFileAsync("git", [...args], {
     cwd,
     encoding: "utf8",
     maxBuffer: GIT_MAX_BUFFER,
-    env: buildCleanGitEnv(),
+    env: buildCleanGitEnv(extraEnv),
   });
   return { stdout, stderr };
 }
@@ -376,9 +382,19 @@ async function runCommandsOnExportedRef(
   }
 }
 
+export interface MaterializeScenarioRepoOptions {
+  /**
+   * Optional ISO-8601 / git timestamp applied to GIT_AUTHOR_DATE and
+   * GIT_COMMITTER_DATE so multiple arms materialized for the same scenario
+   * produce byte-identical `baseCommit` SHAs.
+   */
+  commitDate?: string;
+}
+
 export async function materializeScenarioRepo(
   scenario: DogfoodScenario,
   targetDir?: string,
+  opts?: MaterializeScenarioRepoOptions,
 ): Promise<MaterializedScenarioRepo> {
   let repoRoot: string;
   if (targetDir !== undefined) {
@@ -402,24 +418,97 @@ export async function materializeScenarioRepo(
   await gitExec(repoRoot, ["init", "-b", "main"]);
   writeFilesMap(repoRoot, scenario.files);
   await gitExec(repoRoot, ["add", "-A"]);
-  await gitExec(repoRoot, [
-    "-c",
-    "user.name=pi-troop",
-    "-c",
-    "user.email=pi-troop@local",
-    "-c",
-    "commit.gpgsign=false",
-    "commit",
-    "--no-verify",
-    "-m",
-    `chore: initialize dogfood scenario ${scenario.id}`,
-  ]);
+  const commitEnv: NodeJS.ProcessEnv | undefined =
+    opts?.commitDate !== undefined
+      ? {
+          GIT_AUTHOR_DATE: opts.commitDate,
+          GIT_COMMITTER_DATE: opts.commitDate,
+        }
+      : undefined;
+  await gitExec(
+    repoRoot,
+    [
+      "-c",
+      "user.name=pi-troop",
+      "-c",
+      "user.email=pi-troop@local",
+      "-c",
+      "commit.gpgsign=false",
+      "commit",
+      "--no-verify",
+      "-m",
+      `chore: initialize dogfood scenario ${scenario.id}`,
+    ],
+    commitEnv,
+  );
 
   const { stdout } = await gitExec(repoRoot, ["rev-parse", "HEAD"]);
   return {
     repoRoot,
     baseCommit: stdout.trim(),
   };
+}
+
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
+
+function lastRegexInt(text: string, regex: RegExp): number | undefined {
+  let last: number | undefined;
+  for (const match of text.matchAll(regex)) {
+    const n = Number(match[1]);
+    if (Number.isInteger(n) && n >= 0) {
+      last = n;
+    }
+  }
+  return last;
+}
+
+/**
+ * Extracts assertion/test-case pass counts from grade command outputs
+ * (supporting Node `--test` spec & TAP summaries). When a dedicated `__grade__`
+ * command exists alongside baseline `test/` commands, scores the hidden
+ * acceptance command(s) specifically so partial wins like `3/4` vs `1/4` surface
+ * cleanly without being diluted by untouched baseline tests.
+ */
+export function extractGradeAssertionCounts(
+  commands: readonly GradeCommandOutput[] | undefined,
+): { passed: number; total: number } | undefined {
+  if (!commands || commands.length === 0) return undefined;
+
+  const hasDedicatedGradeCmd = commands.some((c) =>
+    c.command.includes("__grade__"),
+  );
+  const targets = hasDedicatedGradeCmd
+    ? commands.filter((c) => c.command.includes("__grade__"))
+    : commands;
+
+  let passed = 0;
+  let total = 0;
+
+  for (const cmd of targets) {
+    const combined = `${cmd.stdout}\n${cmd.stderr}`.replace(ANSI_ESCAPE_RE, "");
+    const testsCount = lastRegexInt(
+      combined,
+      /(?:^|\r?\n)\s*(?:ℹ|#)\s*tests\s+(\d+)\b/g,
+    );
+    const passCount = lastRegexInt(
+      combined,
+      /(?:^|\r?\n)\s*(?:ℹ|#)\s*pass\s+(\d+)\b/g,
+    );
+
+    if (testsCount !== undefined && passCount !== undefined && testsCount > 0) {
+      total += testsCount;
+      passed += Math.min(passCount, testsCount);
+      continue;
+    }
+
+    const tapMatches = [...combined.matchAll(/^(ok|not ok)\s+\d+\b/gm)];
+    if (tapMatches.length > 0) {
+      total += tapMatches.length;
+      passed += tapMatches.filter((m) => m[1] === "ok").length;
+    }
+  }
+
+  return total > 0 ? { passed, total } : undefined;
 }
 
 export async function gradeScenarioRepo(
@@ -434,12 +523,19 @@ export async function gradeScenarioRepo(
     scenario.acceptanceTests,
     `pi-troop-grade-${scenario.id}-`,
   );
+  const assertions = extractGradeAssertionCounts(res.commands);
 
   return {
     scenarioId: scenario.id,
     ref,
     commitSha: res.commitSha,
     passed: res.passed,
+    ...(assertions !== undefined
+      ? {
+          assertionsPassed: assertions.passed,
+          assertionsTotal: assertions.total,
+        }
+      : {}),
     durationMs: res.durationMs,
     commands: res.commands,
   };
@@ -450,9 +546,331 @@ export function findLatestRunId(repoRoot: string): string | undefined {
   return runs[0]?.id;
 }
 
+export interface ExtractRunMetricsOptions {
+  /** Total outer wall-clock duration (e.g., full Pi compare arm durationMs). */
+  totalWallClockMs?: number;
+  /** Epoch ms when the outer command started (used to isolate pre-dispatch scout/planning time). */
+  wallClockStartedAtMs?: number;
+}
+
+function toSafeNonNegInt(val: unknown): number {
+  return typeof val === "number" && Number.isFinite(val) && val >= 0
+    ? Math.floor(val)
+    : 0;
+}
+
+export function computeRunTokenBreakdown(
+  run: Pick<SwarmRun, "budget">,
+  events: readonly TroopEvent[],
+): RunTokenBreakdown {
+  let eventCacheRead = 0;
+  let eventCacheWrite = 0;
+  let eventTurns = 0;
+
+  for (const ev of events) {
+    if (ev.type !== "budget_updated") continue;
+    eventCacheRead += toSafeNonNegInt(ev.usage.cacheReadTokens);
+    eventCacheWrite += toSafeNonNegInt(ev.usage.cacheWriteTokens);
+    eventTurns += toSafeNonNegInt(ev.usage.turns);
+  }
+
+  const inputTokens = toSafeNonNegInt(run.budget.inputTokens);
+  const outputTokens = toSafeNonNegInt(run.budget.outputTokens);
+  const cacheReadTokens =
+    run.budget.cacheReadTokens !== undefined
+      ? toSafeNonNegInt(run.budget.cacheReadTokens)
+      : eventCacheRead;
+  const cacheWriteTokens =
+    run.budget.cacheWriteTokens !== undefined
+      ? toSafeNonNegInt(run.budget.cacheWriteTokens)
+      : eventCacheWrite;
+  const turns =
+    run.budget.turns !== undefined
+      ? toSafeNonNegInt(run.budget.turns)
+      : eventTurns;
+  const totalTokens =
+    inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
+
+  return {
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    totalTokens,
+    turns,
+  };
+}
+
+export function computePhaseTimingMetrics(
+  run: Pick<SwarmRun, "createdAt" | "updatedAt">,
+  tasks: readonly TaskNode[],
+  events: readonly TroopEvent[],
+  durationMs: number,
+  opts?: ExtractRunMetricsOptions,
+): PhaseTimingMetrics {
+  const createdMs = Date.parse(run.createdAt);
+  let firstEventMs: number | undefined;
+  for (const ev of events) {
+    const ts = Date.parse(ev.timestamp);
+    if (Number.isFinite(ts)) {
+      firstEventMs = ts;
+      break;
+    }
+  }
+  const runStartMs = Number.isFinite(createdMs)
+    ? createdMs
+    : (firstEventMs ?? 0);
+  const endMs = runStartMs + Math.max(0, durationMs);
+
+  let firstContractFrozenMs: number | undefined;
+  let firstTaskActivityMs: number | undefined;
+  let mergeWaitMs = 0;
+  let verifyCmdMs = 0;
+  let verifierMs = 0;
+  let finalReviewMs = 0;
+  let finalVerifySpanMs = 0;
+
+  const queuedAtByTask = new Map<string, number>();
+  const verifyingByTask = new Map<
+    string,
+    {
+      enteredAtMs: number;
+      lastPerMergeCmdEndMs?: number;
+      lastVerifierBudgetMs?: number;
+      accounted: boolean;
+    }
+  >();
+
+  let inFinalVerifySinceMs: number | undefined;
+  let lastFinalVerifyCmdEndMs: number | undefined;
+  let lastFinalVerifierBudgetMs: number | undefined;
+  let finalReviewAccountedInSpan = false;
+
+  for (const ev of events) {
+    if (ev.type === "verify_command_finished") {
+      if (typeof ev.durationMs === "number" && Number.isFinite(ev.durationMs)) {
+        verifyCmdMs += Math.max(0, Math.round(ev.durationMs));
+      }
+    }
+
+    const ts = Date.parse(ev.timestamp);
+    if (!Number.isFinite(ts)) continue;
+
+    switch (ev.type) {
+      case "contract_frozen": {
+        if (firstContractFrozenMs === undefined) {
+          firstContractFrozenMs = ts;
+        }
+        break;
+      }
+
+      case "worker_spawned": {
+        if (firstTaskActivityMs === undefined) {
+          firstTaskActivityMs = ts;
+        }
+        break;
+      }
+
+      case "task_status_changed": {
+        if (firstTaskActivityMs === undefined) {
+          firstTaskActivityMs = ts;
+        }
+        if (ev.to === "queued_for_merge") {
+          queuedAtByTask.set(ev.taskId, ts);
+        } else if (ev.from === "queued_for_merge") {
+          const queuedAt = queuedAtByTask.get(ev.taskId);
+          if (queuedAt !== undefined) {
+            mergeWaitMs += Math.max(0, ts - queuedAt);
+            queuedAtByTask.delete(ev.taskId);
+          }
+        }
+
+        if (ev.to === "verifying") {
+          verifyingByTask.set(ev.taskId, {
+            enteredAtMs: ts,
+            accounted: false,
+          });
+        } else if (ev.from === "verifying") {
+          const entry = verifyingByTask.get(ev.taskId);
+          if (
+            entry &&
+            !entry.accounted &&
+            entry.lastVerifierBudgetMs !== undefined
+          ) {
+            const start = entry.lastPerMergeCmdEndMs ?? entry.enteredAtMs;
+            verifierMs += Math.max(0, entry.lastVerifierBudgetMs - start);
+          }
+          verifyingByTask.delete(ev.taskId);
+        }
+        break;
+      }
+
+      case "verify_command_finished": {
+        if (ev.phase === "per_merge" && ev.taskId) {
+          const entry = verifyingByTask.get(ev.taskId);
+          if (entry) {
+            entry.lastPerMergeCmdEndMs = ts;
+          }
+        } else if (
+          ev.phase === "final" &&
+          inFinalVerifySinceMs !== undefined
+        ) {
+          lastFinalVerifyCmdEndMs = ts;
+        }
+        break;
+      }
+
+      case "budget_updated": {
+        if (ev.role === "troop-verifier") {
+          if (inFinalVerifySinceMs !== undefined) {
+            lastFinalVerifierBudgetMs = ts;
+          } else {
+            for (const entry of verifyingByTask.values()) {
+              if (!entry.accounted) {
+                entry.lastVerifierBudgetMs = ts;
+              }
+            }
+          }
+        }
+        break;
+      }
+
+      case "verifier_verdict": {
+        const entry = verifyingByTask.get(ev.taskId);
+        if (entry && !entry.accounted) {
+          const start = entry.lastPerMergeCmdEndMs ?? entry.enteredAtMs;
+          verifierMs += Math.max(0, ts - start);
+          entry.accounted = true;
+        }
+        break;
+      }
+
+      case "verifier_skipped": {
+        const entry = verifyingByTask.get(ev.taskId);
+        if (entry) {
+          entry.accounted = true;
+        }
+        break;
+      }
+
+      case "run_status_changed": {
+        if (ev.to === "verifying_final") {
+          inFinalVerifySinceMs = ts;
+          lastFinalVerifyCmdEndMs = undefined;
+          lastFinalVerifierBudgetMs = undefined;
+          finalReviewAccountedInSpan = false;
+        } else if (
+          ev.from === "verifying_final" &&
+          inFinalVerifySinceMs !== undefined
+        ) {
+          finalVerifySpanMs += Math.max(0, ts - inFinalVerifySinceMs);
+          if (
+            !finalReviewAccountedInSpan &&
+            lastFinalVerifierBudgetMs !== undefined
+          ) {
+            const start = lastFinalVerifyCmdEndMs ?? inFinalVerifySinceMs;
+            finalReviewMs += Math.max(0, lastFinalVerifierBudgetMs - start);
+          }
+          inFinalVerifySinceMs = undefined;
+          lastFinalVerifyCmdEndMs = undefined;
+          lastFinalVerifierBudgetMs = undefined;
+          finalReviewAccountedInSpan = false;
+        }
+        break;
+      }
+
+      case "final_verifier_verdict": {
+        if (inFinalVerifySinceMs !== undefined && !finalReviewAccountedInSpan) {
+          const start = lastFinalVerifyCmdEndMs ?? inFinalVerifySinceMs;
+          finalReviewMs += Math.max(0, ts - start);
+          finalReviewAccountedInSpan = true;
+        }
+        break;
+      }
+
+      case "recovery_action": {
+        if (
+          ev.action === "final_verifier_skipped" &&
+          inFinalVerifySinceMs !== undefined
+        ) {
+          finalReviewAccountedInSpan = true;
+        }
+        break;
+      }
+    }
+  }
+
+  // Flush any still-open verifying/final spans at run end.
+  for (const entry of verifyingByTask.values()) {
+    if (!entry.accounted && entry.lastVerifierBudgetMs !== undefined) {
+      const start = entry.lastPerMergeCmdEndMs ?? entry.enteredAtMs;
+      verifierMs += Math.max(0, entry.lastVerifierBudgetMs - start);
+    }
+  }
+  if (inFinalVerifySinceMs !== undefined) {
+    finalVerifySpanMs += Math.max(0, endMs - inFinalVerifySinceMs);
+    if (
+      !finalReviewAccountedInSpan &&
+      lastFinalVerifierBudgetMs !== undefined
+    ) {
+      const start = lastFinalVerifyCmdEndMs ?? inFinalVerifySinceMs;
+      finalReviewMs += Math.max(0, lastFinalVerifierBudgetMs - start);
+    }
+  }
+
+  const inControllerScoutMs =
+    firstContractFrozenMs !== undefined
+      ? Math.max(0, firstContractFrozenMs - runStartMs)
+      : firstTaskActivityMs !== undefined
+        ? Math.max(0, firstTaskActivityMs - runStartMs)
+        : 0;
+
+  const outsideControllerMs =
+    typeof opts?.totalWallClockMs === "number" &&
+    Number.isFinite(opts.totalWallClockMs) &&
+    opts.totalWallClockMs >= 0
+      ? Math.max(0, Math.round(opts.totalWallClockMs - durationMs))
+      : undefined;
+
+  const preDispatchScoutMs =
+    outsideControllerMs !== undefined &&
+    typeof opts?.wallClockStartedAtMs === "number" &&
+    Number.isFinite(opts.wallClockStartedAtMs) &&
+    Number.isFinite(createdMs) &&
+    createdMs >= opts.wallClockStartedAtMs
+      ? Math.max(
+          0,
+          Math.min(
+            outsideControllerMs,
+            Math.round(createdMs - opts.wallClockStartedAtMs),
+          ),
+        )
+      : 0;
+
+  const scoutMs = Math.round(inControllerScoutMs + preDispatchScoutMs);
+
+  let waveMs = 0;
+  if (tasks.length > 0 || firstTaskActivityMs !== undefined) {
+    const waveStartMs =
+      firstContractFrozenMs ?? firstTaskActivityMs ?? runStartMs;
+    waveMs = Math.max(0, Math.round(endMs - waveStartMs - finalVerifySpanMs));
+  }
+
+  return {
+    scoutMs,
+    waveMs,
+    mergeWaitMs: Math.round(mergeWaitMs),
+    verifyCmdMs: Math.round(verifyCmdMs),
+    verifierMs: Math.round(verifierMs),
+    finalReviewMs: Math.round(finalReviewMs),
+    ...(outsideControllerMs !== undefined ? { outsideControllerMs } : {}),
+  };
+}
+
 export function extractRunMetrics(
   repoRoot: string,
   runId: string,
+  opts?: ExtractRunMetricsOptions,
 ): SwarmRunMetrics {
   const resolvedRoot = path.resolve(repoRoot);
   const runDir = getRunDir(resolvedRoot, runId);
@@ -538,6 +956,14 @@ export function extractRunMetrics(
         ? Math.max(0, endMs - createdMs)
         : 0;
 
+    const tokens = computeRunTokenBreakdown(run, events);
+    const phases = computePhaseTimingMetrics(
+      run,
+      tasks,
+      events,
+      durationMs,
+      opts,
+    );
     const review = extractAdaptiveReviewMetrics(run, tasks, events);
     const attribution = buildFailureAttribution(tasks, allBlackboard);
 
@@ -562,6 +988,8 @@ export function extractRunMetrics(
       reattachedWorkers,
       blackboardCommitted: committedBlackboard.length,
       budget: { ...run.budget },
+      tokens,
+      phases,
       durationMs,
       review,
       attribution,

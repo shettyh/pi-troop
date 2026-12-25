@@ -398,7 +398,7 @@ export class TroopStore {
       const existingActive = findActiveRun(this.repoRoot);
       if (existingActive && existingActive.id !== this.runId) {
         throw new Error(
-          `Active pi-troop run "${existingActive.id}" (${existingActive.status}) already exists in ${this.repoRoot}. Use /troop status, /troop resume, or /troop abort first.`,
+          `Active pi-troop run "${existingActive.id}" (${existingActive.status}) already exists in ${this.repoRoot}. Inspect it in the tree widget, chat with Pi to continue, or run /troop stop to abort it first.`,
         );
       }
     }
@@ -597,13 +597,44 @@ export class TroopStore {
       if (!current) {
         throw new Error(`Run "${this.runId}" does not exist`);
       }
+      const isFiniteNonNeg = (v: unknown): v is number =>
+        typeof v === "number" && Number.isFinite(v) && v >= 0;
+      const safeInt = (v: unknown): number =>
+        isFiniteNonNeg(v) ? Math.floor(v) : 0;
+      const safeFloat = (v: unknown): number => (isFiniteNonNeg(v) ? v : 0);
+
       const nextBudget: BudgetState = {
         spawnsUsed: current.budget.spawnsUsed + (incrementSpawn ? 1 : 0),
-        inputTokens: current.budget.inputTokens + (usage?.inputTokens ?? 0),
-        outputTokens: current.budget.outputTokens + (usage?.outputTokens ?? 0),
+        inputTokens: current.budget.inputTokens + safeInt(usage?.inputTokens),
+        outputTokens: current.budget.outputTokens + safeInt(usage?.outputTokens),
         estimatedCostUsd:
-          current.budget.estimatedCostUsd + (usage?.costUsd ?? 0),
+          current.budget.estimatedCostUsd + safeFloat(usage?.costUsd),
       };
+
+      if (
+        isFiniteNonNeg(current.budget.cacheReadTokens) ||
+        isFiniteNonNeg(usage?.cacheReadTokens)
+      ) {
+        nextBudget.cacheReadTokens =
+          safeInt(current.budget.cacheReadTokens) +
+          safeInt(usage?.cacheReadTokens);
+      }
+      if (
+        isFiniteNonNeg(current.budget.cacheWriteTokens) ||
+        isFiniteNonNeg(usage?.cacheWriteTokens)
+      ) {
+        nextBudget.cacheWriteTokens =
+          safeInt(current.budget.cacheWriteTokens) +
+          safeInt(usage?.cacheWriteTokens);
+      }
+      if (
+        isFiniteNonNeg(current.budget.turns) ||
+        isFiniteNonNeg(usage?.turns)
+      ) {
+        nextBudget.turns =
+          safeInt(current.budget.turns) + safeInt(usage?.turns);
+      }
+
       this.updateRun({ budget: nextBudget });
       return nextBudget;
     });
@@ -911,8 +942,8 @@ export class TroopStore {
             task_id, attempt, run_id, contract_version, base_integration_sha,
             attempt_base_sha, verified_integration_sha, worker_head_sha,
             outcome, summary, verdict_json, difficulty, model_used,
-            thinking_used, started_at, ended_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            thinking_used, usage_json, started_at, ended_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           taskId,
@@ -931,6 +962,7 @@ export class TroopStore {
           attempt.difficulty ?? null,
           attempt.modelUsed ?? null,
           attempt.thinkingUsed ?? null,
+          attempt.usage !== undefined ? JSON.stringify(attempt.usage) : null,
           attempt.startedAt,
           attempt.endedAt,
         );

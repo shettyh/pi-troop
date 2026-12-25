@@ -8,6 +8,7 @@ import {
 } from "../src/user-config.ts";
 import {
   formatCompareMarkdown,
+  parseArmConfigArgs,
   parseCompareArms,
   runCompare,
 } from "./compare.ts";
@@ -71,7 +72,7 @@ function formatHelpText(): string {
     "  node bench/cli.ts grade <scenarioId> --repo <path> [--ref <ref>] [--run-id <runId>] [--check-fp] [--json]",
     "  node bench/cli.ts smoke [scenarioId] [--json]",
     "  node bench/cli.ts scout-eval [--replay] [--case <id1,id2>] [--category <cat1,cat2>] [--model <m>] [--thinking <t>] [--concurrency <n>] [--timeout <ms>] [--pi-subagents <path>] [--out <path>] [--json]",
-    "  node bench/cli.ts compare [scenarioId1,scenarioId2] [--arms single,troop] [--model <m>] [--thinking <t>] [--timeout <ms>] [--force-swarm] [--check-fp] [--pi-subagents <path>] [--keep-repos] [--out <path>] [--json]",
+    "  node bench/cli.ts compare [scenarioId1,scenarioId2] [--arms single,troop] [--arm-config <name>=<path-or-json>]... [--model <m>] [--thinking <t>] [--timeout <ms>] [--force-swarm] [--check-fp] [--pi-subagents <path>] [--keep-repos] [--out <path>] [--json]",
     "  node bench/cli.ts help",
     "",
   ].join("\n");
@@ -146,6 +147,18 @@ function formatMetricsLines(metrics: SwarmRunMetrics): string[] {
     .map(([k, v]) => `${k}=${v}`)
     .join(", ");
 
+  const tok = metrics.tokens;
+  const cachePart =
+    tok.cacheReadTokens > 0 || tok.cacheWriteTokens > 0
+      ? ` (+${tok.cacheReadTokens}cacheRead/+${tok.cacheWriteTokens}cacheWrite, total=${tok.totalTokens})`
+      : "";
+  const turnsPart = tok.turns > 0 ? `, turns=${tok.turns}` : "";
+  const p = metrics.phases;
+  const outsidePart =
+    p.outsideControllerMs !== undefined
+      ? `, outside=${formatDuration(p.outsideControllerMs)}`
+      : "";
+
   const lines = [
     `Run Metrics (${metrics.runId}):`,
     `  Status:    ${metrics.status}`,
@@ -154,7 +167,8 @@ function formatMetricsLines(metrics: SwarmRunMetrics): string[] {
     `  Review:    policy=${rev.verifierPolicy ?? "default"}, verifiers=${rev.verifiersRun} run / ${rev.verifiersSkipped} skipped, final=${rev.finalReviewRun ? (rev.finalReviewPassed ? "pass" : "fail") : "off"}, autoRemediations=${rev.autoRemediationsUsed}, fastPath=${rev.singleAgentFastPath}`,
     `  MAST Attr: ${attr.totalFailures} failure(s)${bucketParts ? ` (${bucketParts})` : ""}${attr.falsePositiveChecks > 0 ? ` [fpChecks=${attr.falsePositiveChecks}, fpConfirmed=${attr.falsePositivesConfirmed}]` : ""}`,
     `  Stalls:    ${metrics.stallDetections}`,
-    `  Budget:    spawns=${metrics.budget.spawnsUsed}, tokens=${metrics.budget.inputTokens}in/${metrics.budget.outputTokens}out, cost=$${metrics.budget.estimatedCostUsd.toFixed(4)}`,
+    `  Budget:    spawns=${metrics.budget.spawnsUsed}, tokens=${tok.inputTokens}in/${tok.outputTokens}out${cachePart}${turnsPart}, cost=$${metrics.budget.estimatedCostUsd.toFixed(4)}`,
+    `  Phases:    scout=${formatDuration(p.scoutMs)}, wave=${formatDuration(p.waveMs)}, mergeWait=${formatDuration(p.mergeWaitMs)}, verifyCmd=${formatDuration(p.verifyCmdMs)}, verifier=${formatDuration(p.verifierMs)}, finalReview=${formatDuration(p.finalReviewMs)}${outsidePart}`,
     `  Duration:  ${formatDuration(metrics.durationMs)}`,
   ];
 
@@ -278,14 +292,17 @@ function parseFlags(
   args: readonly string[],
   valueFlags: ReadonlySet<string>,
   boolFlags: ReadonlySet<string>,
+  repeatableFlags?: ReadonlySet<string>,
 ): {
   positionals: string[];
   values: Map<string, string>;
   booleans: Set<string>;
+  repeated: Map<string, string[]>;
 } {
   const positionals: string[] = [];
   const values = new Map<string, string>();
   const booleans = new Set<string>();
+  const repeated = new Map<string, string[]>();
 
   for (let i = 0; i < args.length; i++) {
     const token = args[i]!;
@@ -297,6 +314,21 @@ function parseFlags(
           throw new Error(`Flag ${flagName} does not take a value`);
         }
         booleans.add(flagName);
+        continue;
+      }
+      if (repeatableFlags?.has(flagName)) {
+        let value: string;
+        if (eqIdx >= 0) {
+          value = token.slice(eqIdx + 1);
+        } else {
+          if (i + 1 >= args.length) {
+            throw new Error(`Missing value for flag ${flagName}`);
+          }
+          value = args[++i]!;
+        }
+        const list = repeated.get(flagName) ?? [];
+        list.push(value);
+        repeated.set(flagName, list);
         continue;
       }
       if (valueFlags.has(flagName)) {
@@ -317,7 +349,7 @@ function parseFlags(
     positionals.push(token);
   }
 
-  return { positionals, values, booleans };
+  return { positionals, values, booleans, repeated };
 }
 
 export async function runCli(
@@ -659,10 +691,11 @@ export async function runCli(
             "--out",
           ]),
           new Set(["--force-swarm", "--check-fp", "--keep-repos", "--json"]),
+          new Set(["--arm-config"]),
         );
         if (parsed.positionals.length > 1) {
           writeErr(
-            "Usage: node bench/cli.ts compare [scenarioId1,scenarioId2] [--arms single,troop] [--model <m>] [--out <path>] [--json]\n",
+            "Usage: node bench/cli.ts compare [scenarioId1,scenarioId2] [--arms single,troop] [--arm-config <name>=<path-or-json>]... [--model <m>] [--out <path>] [--json]\n",
           );
           return 1;
         }
@@ -671,7 +704,14 @@ export async function runCli(
           ?.split(",")
           .map((s) => s.trim())
           .filter(Boolean);
-        const arms = parseCompareArms(parsed.values.get("--arms"));
+        const armConfigs = parseArmConfigArgs(
+          parsed.repeated.get("--arm-config") ?? [],
+        );
+        const customArmNames = Object.keys(armConfigs);
+        const arms = parseCompareArms(
+          parsed.values.get("--arms"),
+          customArmNames,
+        );
         const thinking = parseThinkingFlag(parsed.values.get("--thinking"));
         const timeoutMs = parsePositiveIntFlag(
           parsed.values.get("--timeout"),
@@ -682,6 +722,7 @@ export async function runCli(
         const report = await runCompare({
           ...(scenarioIds && scenarioIds.length > 0 ? { scenarioIds } : {}),
           arms,
+          ...(customArmNames.length > 0 ? { armConfigs } : {}),
           ...(parsed.values.get("--model")
             ? { model: parsed.values.get("--model") }
             : {}),
@@ -695,8 +736,13 @@ export async function runCli(
           keepRepos: parsed.booleans.has("--keep-repos"),
           onArmFinished: (res, done, total) => {
             if (!jsonMode) {
+              const assertPart =
+                res.assertionsPassed !== undefined &&
+                res.assertionsTotal !== undefined
+                  ? ` (${res.assertionsPassed}/${res.assertionsTotal})`
+                  : "";
               writeErr(
-                `[compare ${done}/${total}] ${res.scenarioId} (${res.arm}): ${res.passed ? "PASS" : "FAIL"} in ${formatDuration(res.durationMs)} ($${res.estimatedCostUsd.toFixed(4)})\n`,
+                `[compare ${done}/${total}] ${res.scenarioId} (${res.arm}): ${res.passed ? "PASS" : "FAIL"}${assertPart} in ${formatDuration(res.durationMs)} ($${res.estimatedCostUsd.toFixed(4)})\n`,
               );
             }
           },

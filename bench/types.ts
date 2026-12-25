@@ -12,6 +12,7 @@ import type {
   VerifierPolicy,
   WorkerExecutionMode,
 } from "../src/types.ts";
+import type { PersistedTroopConfig } from "../src/user-config.ts";
 
 export interface ScoutTaskDraft {
   id: string;
@@ -123,6 +124,8 @@ export interface GradeResult {
   ref: string;
   commitSha: string;
   passed: boolean;
+  assertionsPassed?: number;
+  assertionsTotal?: number;
   durationMs: number;
   commands: GradeCommandOutput[];
 }
@@ -168,6 +171,25 @@ export interface AdaptiveReviewMetrics {
   singleAgentFastPath: boolean;
 }
 
+export interface PhaseTimingMetrics {
+  scoutMs: number;
+  waveMs: number;
+  mergeWaitMs: number;
+  verifyCmdMs: number;
+  verifierMs: number;
+  finalReviewMs: number;
+  outsideControllerMs?: number;
+}
+
+export interface RunTokenBreakdown {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  totalTokens: number;
+  turns: number;
+}
+
 export interface SwarmRunMetrics {
   runId: string;
   status: RunStatus;
@@ -189,6 +211,8 @@ export interface SwarmRunMetrics {
   reattachedWorkers: number;
   blackboardCommitted: number;
   budget: BudgetState;
+  tokens: RunTokenBreakdown;
+  phases: PhaseTimingMetrics;
   durationMs: number;
   review: AdaptiveReviewMetrics;
   attribution: FailureAttributionSummary;
@@ -299,15 +323,28 @@ export interface ScoutEvalReport {
   cases: ScoutEvalCaseResult[];
 }
 
-export type CompareArm = "single" | "troop";
+export type BuiltinCompareArm = "single" | "troop";
+export type CompareArm = BuiltinCompareArm | (string & {});
+
+export interface CompareArmConfigEntry {
+  name: string;
+  config: PersistedTroopConfig;
+  source?: string;
+}
 
 export interface CompareArmRunResult {
   scenarioId: string;
   arm: CompareArm;
+  baseCommit?: string;
   passed: boolean;
+  assertionsPassed?: number;
+  assertionsTotal?: number;
   durationMs: number;
   inputTokens: number;
   outputTokens: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  totalTokens?: number;
   estimatedCostUsd: number;
   turns?: number;
   exitCode: number;
@@ -323,16 +360,26 @@ export interface CompareArmSummary {
   total: number;
   passed: number;
   passRate: number;
+  assertionsPassed?: number;
+  assertionsTotal?: number;
+  assertionPassRate?: number;
   avgDurationMs: number;
   medianDurationMs: number;
   totalDurationMs: number;
   totalInputTokens: number;
   totalOutputTokens: number;
+  totalCacheReadTokens: number;
+  totalCacheWriteTokens: number;
+  totalTokens: number;
   totalEstimatedCostUsd: number;
   totalHumanInterventions: number;
   fastPathCount: number;
   speedupVsSingle?: number;
   costRatioVsSingle?: number;
+  inputTokenRatioVsSingle?: number;
+  outputTokenRatioVsSingle?: number;
+  totalTokenRatioVsSingle?: number;
+  phaseTotalsMs?: PhaseTimingMetrics;
   attributionByBucket: Record<MastFailureBucket, number>;
   falsePositivesConfirmed: number;
 }
@@ -341,6 +388,7 @@ export interface CompareScenarioRow {
   scenarioId: string;
   title: string;
   category: ScenarioCategory;
+  baseCommit?: string;
   arms: Partial<Record<CompareArm, CompareArmRunResult>>;
 }
 
@@ -349,6 +397,7 @@ export interface CompareReport {
   model?: string;
   thinking?: string;
   arms: CompareArm[];
+  armConfigs?: Record<string, PersistedTroopConfig>;
   checkFalsePositives: boolean;
   summaries: CompareArmSummary[];
   scenarios: CompareScenarioRow[];

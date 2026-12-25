@@ -108,12 +108,21 @@ describe("TroopStore SQLite WAL persistence & transactions", () => {
       assert.equal(active?.id, "run-1");
       assert.equal(listRuns(repo).length, 1);
 
-      // Second active run in same repo is rejected
+      // Second active run in same repo is rejected with current v0.14+ UX guidance (no stale deleted commands)
       const store2 = new TroopStore(repo, "run-2");
       try {
         assert.throws(
           () => store2.createRun({ goal: "Second run", baseCommit: "abc123" }),
-          /Active pi-troop run "run-1"/,
+          (err: unknown) => {
+            assert.ok(err instanceof Error);
+            assert.match(err.message, /Active pi-troop run "run-1"/);
+            assert.match(err.message, /\/troop stop/);
+            assert.doesNotMatch(
+              err.message,
+              /\/troop status|\/troop resume|\/troop abort/,
+            );
+            return true;
+          },
         );
       } finally {
         store2.close();
@@ -1314,6 +1323,230 @@ describe("Lease scheduler, anti-starvation, and merge-queue backpressure", () =>
       });
       assert.equal(patched.autoRemediationsUsed, 1);
       assert.equal(patched.lastFailureSignature, "sig-1");
+    } finally {
+      migrated.close();
+    }
+  });
+
+  it("accumulates cacheReadTokens, cacheWriteTokens, and turns in BudgetState and migrates legacy DBs + attempts.usage_json safely", () => {
+    const repo = makeTempRepo();
+    const store = new TroopStore(repo, "budget-cache-turns");
+    try {
+      store.createRun({ goal: "Cache and turn accounting", baseCommit: "abc123" });
+      store.insertTasks([
+        {
+          id: "t1",
+          title: "Task 1",
+          description: "Desc",
+          dependsOn: [],
+          ownedPaths: ["src/a.ts"],
+          acceptanceCriteria: ["ok"],
+        },
+      ]);
+
+      // 1. Legacy caller without cache/turns keeps BudgetState minimal
+      const b0 = store.addBudgetUsage(
+        { inputTokens: 100, outputTokens: 25, costUsd: 0 },
+        true,
+      );
+      assert.deepEqual(b0, {
+        spawnsUsed: 1,
+        inputTokens: 100,
+        outputTokens: 25,
+        estimatedCostUsd: 0,
+      });
+
+      // 2. Caller reporting cacheReadTokens, cacheWriteTokens, and turns accumulates them
+      const b1 = store.addBudgetUsage(
+        {
+          inputTokens: 400,
+          outputTokens: 120,
+          cacheReadTokens: 8500,
+          cacheWriteTokens: 600,
+          turns: 4,
+          costUsd: 0.015,
+        },
+        true,
+      );
+      assert.deepEqual(b1, {
+        spawnsUsed: 2,
+        inputTokens: 500,
+        outputTokens: 145,
+        cacheReadTokens: 8500,
+        cacheWriteTokens: 600,
+        turns: 4,
+        estimatedCostUsd: 0.015,
+      });
+
+      // 3. Subsequent call omitting cache/turns preserves existing totals and sanitizes bad numbers
+      const b2 = store.addBudgetUsage(
+        {
+          inputTokens: 250,
+          outputTokens: 55,
+          cacheReadTokens: Number.NaN,
+          turns: -3,
+          costUsd: 0.005,
+        },
+        false,
+      );
+      assert.equal(b2.spawnsUsed, 2);
+      assert.equal(b2.inputTokens, 750);
+      assert.equal(b2.outputTokens, 200);
+      assert.equal(b2.cacheReadTokens, 8500);
+      assert.equal(b2.cacheWriteTokens, 600);
+      assert.equal(b2.turns, 4);
+      assert.ok(Math.abs(b2.estimatedCostUsd - 0.02) < 1e-9);
+
+      // 4. Subsequent call adds more cache/turns
+      const b3 = store.addBudgetUsage(
+        {
+          inputTokens: 100,
+          outputTokens: 50,
+          cacheReadTokens: 1500,
+          cacheWriteTokens: 400,
+          turns: 2,
+          costUsd: 0,
+        },
+        true,
+      );
+      assert.equal(b3.cacheReadTokens, 10000);
+      assert.equal(b3.cacheWriteTokens, 1000);
+      assert.equal(b3.turns, 6);
+
+      // 5. Per-attempt usage persists in attempts.usage_json and survives reopen
+      store.recordAttempt("t1", {
+        ...makeAttempt(1, "integrated"),
+        usage: {
+          inputTokens: 500,
+          outputTokens: 170,
+          cacheReadTokens: 10000,
+          cacheWriteTokens: 1000,
+          turns: 6,
+          costUsd: 0.02,
+        },
+      });
+    } finally {
+      store.close();
+    }
+
+    const reopened = new TroopStore(repo, "budget-cache-turns");
+    try {
+      const run = reopened.getRun()!;
+      assert.equal(run.budget.cacheReadTokens, 10000);
+      assert.equal(run.budget.cacheWriteTokens, 1000);
+      assert.equal(run.budget.turns, 6);
+      const task = reopened.getTask("t1")!;
+      assert.deepEqual(task.attempts[0]?.usage, {
+        inputTokens: 500,
+        outputTokens: 170,
+        cacheReadTokens: 10000,
+        cacheWriteTokens: 1000,
+        turns: 6,
+        costUsd: 0.02,
+      });
+    } finally {
+      reopened.close();
+    }
+
+    // 6. Legacy SQLite DB missing attempts.usage_json & cache fields in budget_json migrates cleanly
+    const legacyRepo = makeTempRepo();
+    const initLegacy = new TroopStore(legacyRepo, "legacy-usage-mig");
+    const legacyDbPath = initLegacy.dbPath;
+    initLegacy.createRun({ goal: "Legacy usage DB", baseCommit: "abc" });
+    initLegacy.insertTasks([
+      {
+        id: "t1",
+        title: "T1",
+        description: "Desc",
+        dependsOn: [],
+        ownedPaths: ["src/a.ts"],
+        acceptanceCriteria: ["ok"],
+      },
+    ]);
+    initLegacy.close();
+
+    const raw = new DatabaseSync(legacyDbPath);
+    try {
+      raw.exec("DROP TABLE attempts;");
+      raw.exec(`
+        CREATE TABLE attempts (
+          task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          attempt INTEGER NOT NULL,
+          run_id TEXT,
+          contract_version INTEGER NOT NULL,
+          base_integration_sha TEXT NOT NULL,
+          attempt_base_sha TEXT NOT NULL,
+          verified_integration_sha TEXT,
+          worker_head_sha TEXT,
+          outcome TEXT NOT NULL,
+          summary TEXT NOT NULL,
+          verdict_json TEXT,
+          started_at TEXT NOT NULL,
+          ended_at TEXT NOT NULL,
+          PRIMARY KEY (task_id, attempt)
+        );
+      `);
+      raw
+        .prepare(
+          `INSERT INTO attempts (
+            task_id, attempt, contract_version, base_integration_sha,
+            attempt_base_sha, outcome, summary, started_at, ended_at
+          ) VALUES ('t1', 1, 1, 'aaa', 'aaa', 'worker_error', 'old attempt', '2026-01-01T00:00:00Z', '2026-01-01T00:00:10Z')`,
+        )
+        .run();
+      raw
+        .prepare("UPDATE runs SET budget_json = ? WHERE id = ?")
+        .run(
+          JSON.stringify({
+            spawnsUsed: 1,
+            inputTokens: 200,
+            outputTokens: 50,
+            estimatedCostUsd: 0.01,
+          }),
+          "legacy-usage-mig",
+        );
+    } finally {
+      raw.close();
+    }
+
+    const migrated = new TroopStore(legacyRepo, "legacy-usage-mig");
+    try {
+      const task = migrated.getTask("t1")!;
+      assert.equal(task.attempts.length, 1);
+      assert.equal(task.attempts[0]!.usage, undefined);
+
+      // Adding new cache/turn usage on top of legacy budget row works seamlessly
+      const updated = migrated.addBudgetUsage(
+        {
+          inputTokens: 300,
+          outputTokens: 80,
+          cacheReadTokens: 4200,
+          cacheWriteTokens: 150,
+          turns: 3,
+          costUsd: 0,
+        },
+        true,
+      );
+      assert.equal(updated.spawnsUsed, 2);
+      assert.equal(updated.inputTokens, 500);
+      assert.equal(updated.outputTokens, 130);
+      assert.equal(updated.cacheReadTokens, 4200);
+      assert.equal(updated.cacheWriteTokens, 150);
+      assert.equal(updated.turns, 3);
+
+      // Recording a new attempt with usage works after additive column migration
+      migrated.recordAttempt("t1", {
+        ...makeAttempt(2, "integrated"),
+        usage: {
+          inputTokens: 300,
+          outputTokens: 80,
+          cacheReadTokens: 4200,
+          cacheWriteTokens: 150,
+          turns: 3,
+          costUsd: 0,
+        },
+      });
+      assert.equal(migrated.getTask("t1")!.attempts[1]!.usage?.cacheReadTokens, 4200);
     } finally {
       migrated.close();
     }
