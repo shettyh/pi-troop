@@ -1962,4 +1962,231 @@ describe("PR 2 Wave 2B-Engine: Optional Stronger-Model Advisor", () => {
     });
     await inFlightPromise;
   });
+
+  it("resolves waitUntilSettled() promptly when abort() runs while automatic triage_counsel is in flight", async () => {
+    const { repoRoot, cacheRoot } = initTempGitRepo();
+    const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+    let triageHandle: FakeRunHandle | undefined;
+    const runner = new FakeRunnerAdapter({
+      onSpawn(req, handle) {
+        if (req.agent === "troop-worker") {
+          writeRelFile(req.cwd, "src/a.ts", "export const a = 1;\n");
+          handle.complete();
+        } else if (req.agent === "troop-advisor") {
+          // Hold triage_counsel in flight so we can call controller.abort() mid-triage
+          triageHandle = handle;
+        }
+      },
+    });
+
+    const ctrl = await TroopController.createFromPlan(
+      {
+        goal: "Abort during in-flight triage_counsel",
+        contractsMarkdown: "# Contracts\nexport const a = 1;\n",
+        tasks: [
+          {
+            id: "t1",
+            title: "Task 1",
+            description: "Write src/a.ts",
+            ownedPaths: ["src/a.ts"],
+            acceptanceCriteria: ["ok"],
+          },
+        ],
+      },
+      {
+        repoRoot,
+        worktreeManager: wm,
+        runner,
+        sessionModel: { model: "anthropic/claude-sonnet-4", thinking: "medium" },
+        config: {
+          advisorModel: { model: "anthropic/claude-opus-4-6", thinking: "high" },
+          verifierPolicy: "off",
+          finalAdversarialReview: false,
+          finalVerifyCommands: ["node -e 'process.exit(1)'"],
+          maxAutoRemediations: 0,
+        },
+      },
+    );
+    controllersToClose.push(ctrl);
+
+    const settledPromise = ctrl.waitUntilSettled();
+
+    // Wait until automatic triage_counsel advisor delegation has started
+    const deadline = Date.now() + 5_000;
+    while (!triageHandle && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.ok(triageHandle, "automatic triage_counsel advisor should be in flight");
+
+    // Abort while triage_counsel is in flight
+    await ctrl.abort();
+
+    // waitUntilSettled() MUST resolve promptly with status === "aborted" (must not hang!)
+    const settled = await Promise.race([
+      settledPromise,
+      new Promise<never>((_resolve, reject) =>
+        setTimeout(
+          () => reject(new Error("waitUntilSettled() hung after abort() during in-flight triage_counsel")),
+          3_000,
+        ),
+      ),
+    ]);
+    assert.equal(settled.status, "aborted");
+  });
+
+  it("deduplicates omitted advisor thinking against inherited session thinking without conflating distinct explicit thinking levels", async () => {
+    // (a) Omitted thinking on advisor deduplicates against sessionModel carrying active thinking
+    assert.equal(
+      modelSpecsEqual(
+        { model: "provider/opus" },
+        { model: "provider/opus", thinking: "high" },
+        "high",
+      ),
+      true,
+    );
+    // (b) Explicit advisor :high does NOT deduplicate against session :low
+    assert.equal(
+      modelSpecsEqual(
+        { model: "provider/opus", thinking: "high" },
+        { model: "provider/opus", thinking: "low" },
+        "low",
+      ),
+      false,
+    );
+    // (c) Omitted advisor thinking (inherits session "high") does NOT deduplicate against explicit attempt "low"
+    assert.equal(
+      modelSpecsEqual(
+        { model: "provider/opus" },
+        { model: "provider/opus", thinking: "low" },
+        "high",
+      ),
+      false,
+    );
+
+    // End-to-end controller triage_counsel check:
+    // Case 1: advisor = { model: "provider/opus" } (no thinking) vs sessionModel = { model: "provider/opus", thinking: "high" } -> skipped (0 advisor spawns)
+    {
+      const { repoRoot, cacheRoot } = initTempGitRepo();
+      const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+      let advisorSpawns = 0;
+      const runner = new FakeRunnerAdapter({
+        onSpawn(req, handle) {
+          if (req.agent === "troop-worker") {
+            writeRelFile(req.cwd, "src/a.ts", "export const a = 1;\n");
+            handle.complete();
+          } else if (req.agent === "troop-advisor") {
+            advisorSpawns++;
+            handle.complete({
+              structuredOutput: {
+                mode: "triage_counsel",
+                summary: "Should not run",
+                recommendations: [],
+                confidence: "low",
+              },
+            });
+          }
+        },
+      });
+      const ctrl = await TroopController.createFromPlan(
+        {
+          goal: "Inherited thinking dedup skip",
+          contractsMarkdown: "# Contracts\n",
+          tasks: [
+            {
+              id: "t1",
+              title: "T1",
+              description: "Write src/a.ts",
+              ownedPaths: ["src/a.ts"],
+              acceptanceCriteria: ["ok"],
+            },
+          ],
+        },
+        {
+          repoRoot,
+          worktreeManager: wm,
+          runner,
+          sessionModel: { model: "provider/opus", thinking: "high" },
+          config: {
+            advisorModel: { model: "provider/opus" },
+            verifierPolicy: "off",
+            finalAdversarialReview: false,
+            finalVerifyCommands: ["node -e 'process.exit(1)'"],
+            maxAutoRemediations: 0,
+          },
+        },
+      );
+      controllersToClose.push(ctrl);
+      const paused = await ctrl.waitUntilSettled();
+      assert.equal(paused.status, "paused");
+      assert.equal(paused.pauseReason, "final_verify_failed");
+      assert.equal(
+        advisorSpawns,
+        0,
+        "omitted advisor thinking must deduplicate against identical session model + thinking",
+      );
+    }
+
+    // Case 2: advisor = { model: "provider/opus", thinking: "high" } vs sessionModel = { model: "provider/opus", thinking: "low" } -> runs (1 advisor spawn)
+    {
+      const { repoRoot, cacheRoot } = initTempGitRepo();
+      const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+      let advisorSpawns = 0;
+      const runner = new FakeRunnerAdapter({
+        onSpawn(req, handle) {
+          if (req.agent === "troop-worker") {
+            writeRelFile(req.cwd, "src/a.ts", "export const a = 1;\n");
+            handle.complete();
+          } else if (req.agent === "troop-advisor") {
+            advisorSpawns++;
+            handle.complete({
+              structuredOutput: {
+                mode: "triage_counsel",
+                summary: "Higher thinking level diagnosed root cause.",
+                recommendations: ["Fix failing script"],
+                confidence: "high",
+              },
+            });
+          }
+        },
+      });
+      const ctrl = await TroopController.createFromPlan(
+        {
+          goal: "Distinct explicit thinking runs advisor",
+          contractsMarkdown: "# Contracts\n",
+          tasks: [
+            {
+              id: "t1",
+              title: "T1",
+              description: "Write src/a.ts",
+              ownedPaths: ["src/a.ts"],
+              acceptanceCriteria: ["ok"],
+            },
+          ],
+        },
+        {
+          repoRoot,
+          worktreeManager: wm,
+          runner,
+          sessionModel: { model: "provider/opus", thinking: "low" },
+          config: {
+            advisorModel: { model: "provider/opus", thinking: "high" },
+            verifierPolicy: "off",
+            finalAdversarialReview: false,
+            finalVerifyCommands: ["node -e 'process.exit(1)'"],
+            maxAutoRemediations: 0,
+          },
+        },
+      );
+      controllersToClose.push(ctrl);
+      const paused = await ctrl.waitUntilSettled();
+      assert.equal(paused.status, "paused");
+      assert.equal(paused.pauseReason, "final_verify_failed");
+      assert.equal(
+        advisorSpawns,
+        1,
+        "explicit :high advisor must NOT deduplicate against :low session model",
+      );
+    }
+  });
 });

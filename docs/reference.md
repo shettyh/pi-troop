@@ -249,7 +249,7 @@ Consults the read-only `troop-advisor` model configured in `models.advisor` (`~/
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `mode` | `"plan_critique" \| "stuck_diagnosis" \| "triage_counsel"` | No | Consultation mode: pre-dispatch contract/DAG critique, stuck-task diagnosis, or cross-task pause triage. |
-| `question` / `goal` | `string` | Yes | Specific question, wave goal, or failure context for the advisor to evaluate. |
+| `question` / `goal` | `string` | No | Optional specific question, wave goal, or failure context for the advisor to evaluate (defaults to active wave context when omitted). |
 | `contractsMd` | `string` | No | Optional proposed or active shared contracts markdown for review. |
 | `tasks` | `Array<object>` | No | Optional proposed task graph for `plan_critique`. |
 | `taskId` | `string` | No | Optional task ID to focus `stuck_diagnosis` on an active wave task. |

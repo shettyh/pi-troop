@@ -2986,7 +2986,7 @@ export class TroopController {
     const advisorSpec = resolveAdvisorModel(current.config);
     if (!advisorSpec) return false;
 
-    if (modelSpecsEqual(advisorSpec, this.sessionModel)) {
+    if (modelSpecsEqual(advisorSpec, this.sessionModel, this.sessionModel?.thinking)) {
       return false;
     }
 
@@ -3176,7 +3176,10 @@ export class TroopController {
           }
 
           const live = this.requireRun();
-          if (isRunTerminal(live.status)) return;
+          if (isRunTerminal(live.status)) {
+            this.maybeResolveSettled(live);
+            return;
+          }
           const effectiveReason = this.pendingDrainPauseReason ?? reason;
           this.pendingDrainPauseReason = null;
           this.commitTransitionToPausedLocked(effectiveReason);
@@ -3204,7 +3207,10 @@ export class TroopController {
             durationMs,
           });
           const live = this.requireRun();
-          if (isRunTerminal(live.status)) return;
+          if (isRunTerminal(live.status)) {
+            this.maybeResolveSettled(live);
+            return;
+          }
           const effectiveReason = this.pendingDrainPauseReason ?? reason;
           this.pendingDrainPauseReason = null;
           this.commitTransitionToPausedLocked(effectiveReason);

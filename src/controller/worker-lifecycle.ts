@@ -49,6 +49,7 @@ import {
 export function modelSpecsEqual(
   a: RoleModelOverride | undefined,
   b: RoleModelOverride | undefined,
+  inheritedThinking?: string,
 ): boolean {
   const normModel = (m: string | undefined): string | undefined => {
     const trimmed = m?.trim();
@@ -58,10 +59,17 @@ export function modelSpecsEqual(
     const trimmed = t?.trim().toLowerCase();
     return trimmed && trimmed.length > 0 ? trimmed : undefined;
   };
-  return (
-    normModel(a?.model) === normModel(b?.model) &&
-    normThinking(a?.thinking) === normThinking(b?.thinking)
-  );
+  const modelA = normModel(a?.model);
+  const modelB = normModel(b?.model);
+  if (modelA !== modelB) return false;
+  const fallbackThinking = normThinking(inheritedThinking);
+  const thinkingA =
+    normThinking(a?.thinking) ??
+    (modelA !== undefined ? fallbackThinking : undefined);
+  const thinkingB =
+    normThinking(b?.thinking) ??
+    (modelB !== undefined ? fallbackThinking : undefined);
+  return thinkingA === thinkingB;
 }
 
 export function resolveAttemptModelSpec(
@@ -182,7 +190,7 @@ export function evaluateStuckTaskAdvisorEligibility(
       : undefined;
   const nextAttemptSpec = rawNextSpec ?? sessionModel;
 
-  if (modelSpecsEqual(advisorSpec, lastAttemptSpec)) {
+  if (modelSpecsEqual(advisorSpec, lastAttemptSpec, sessionModel?.thinking)) {
     return {
       shouldConsult: false,
       reason: "dedup_matches_last_attempt",
@@ -191,7 +199,7 @@ export function evaluateStuckTaskAdvisorEligibility(
       nextAttemptSpec,
     };
   }
-  if (modelSpecsEqual(advisorSpec, nextAttemptSpec)) {
+  if (modelSpecsEqual(advisorSpec, nextAttemptSpec, sessionModel?.thinking)) {
     return {
       shouldConsult: false,
       reason: "dedup_matches_next_attempt",
