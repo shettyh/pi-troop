@@ -1363,4 +1363,81 @@ describe("evaluatePerTaskReviewGate", () => {
     assert.equal(isContractPath("src/protocol/wire.ts"), true);
     assert.equal(isFileReferencedInContracts("src/app.ts", "See `src/app.ts`."), true);
   });
+
+  it("evaluateFinalReviewSkip and selectReviewLenses use untruncated changedFiles/numstat and fail closed when diffTruncated without file inventory", () => {
+    const docsOnlyPatch = makeFileDiff("docs/aaa-large.md", [
+      "# Massive docs section",
+      "Details...",
+    ]);
+
+    // 1. Prod file omitted past 64 KiB inline patch -> MUST NOT skip as docs_or_tests_only
+    const hiddenProdKeep = evaluateFinalReviewSkip({
+      tasks: [
+        { id: "t1", status: "integrated", attempts: [] },
+        { id: "t2", status: "integrated", attempts: [] },
+      ],
+      contractVersion: 1,
+      diffText: docsOnlyPatch,
+      changedFiles: ["docs/aaa-large.md", "src/auth/session.ts"],
+      numstat: [
+        { path: "docs/aaa-large.md", addedLines: 2000, deletedLines: 0 },
+        { path: "src/auth/session.ts", addedLines: 40, deletedLines: 5 },
+      ],
+      diffTruncated: true,
+    });
+    assert.equal(hiddenProdKeep.shouldSkip, false);
+    assert.equal(hiddenProdKeep.metrics.hasProdChanges, true);
+    assert.equal(hiddenProdKeep.metrics.addedLines, 2040);
+    assert.equal(hiddenProdKeep.metrics.deletedLines, 5);
+    assert.ok(hiddenProdKeep.metrics.changedFiles.includes("src/auth/session.ts"));
+
+    // 2. Truncated patch WITHOUT untruncated changedFiles/numstat -> fail closed (never false-skip!)
+    const truncatedNoInventory = evaluateFinalReviewSkip({
+      tasks: [{ id: "t1", status: "integrated", attempts: [] }],
+      contractVersion: 1,
+      diffText: docsOnlyPatch,
+      diffTruncated: true,
+    });
+    assert.equal(truncatedNoInventory.shouldSkip, false);
+
+    // 3. Truncated patch with explicit empty changedFiles -> still fail closed!
+    const truncatedEmptyInventory = evaluateFinalReviewSkip({
+      tasks: [{ id: "t1", status: "integrated", attempts: [] }],
+      contractVersion: 1,
+      diffText: docsOnlyPatch,
+      changedFiles: [],
+      numstat: [],
+      diffTruncated: true,
+    });
+    assert.equal(truncatedEmptyInventory.shouldSkip, false);
+
+    // 4. Truncated patch where full untruncated numstat proves ONLY docs/tests changed -> legitimate skip
+    const genuinelyDocsOnlyLarge = evaluateFinalReviewSkip({
+      tasks: [{ id: "t1", status: "integrated", attempts: [] }],
+      contractVersion: 1,
+      diffText: docsOnlyPatch,
+      changedFiles: ["docs/aaa-large.md", "docs/bbb-appendix.md"],
+      numstat: [
+        { path: "docs/aaa-large.md", addedLines: 2000, deletedLines: 0 },
+        { path: "docs/bbb-appendix.md", addedLines: 500, deletedLines: 0 },
+      ],
+      diffTruncated: true,
+    });
+    assert.equal(genuinelyDocsOnlyLarge.shouldSkip, true);
+    assert.equal(genuinelyDocsOnlyLarge.reason, "docs_or_tests_only");
+
+    // 5. selectReviewLenses sees security path & prod line count from untruncated numstat past 64 KiB
+    const lenses = selectReviewLenses({
+      changedFiles: ["docs/aaa-large.md", "src/auth/session.ts"],
+      numstat: [
+        { path: "docs/aaa-large.md", addedLines: 2000, deletedLines: 0 },
+        { path: "src/auth/session.ts", addedLines: 35, deletedLines: 0 },
+      ],
+      diffText: docsOnlyPatch,
+      diffTruncated: true,
+      isFinalReview: true,
+    });
+    assert.ok(lenses.includes("security"));
+    assert.ok(lenses.includes("contracts"));
+  });
 });
