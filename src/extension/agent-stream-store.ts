@@ -10,7 +10,8 @@ export type AgentStreamRole =
   | "scout"
   | "worker"
   | "verifier"
-  | "final_verifier";
+  | "final_verifier"
+  | "advisor";
 
 export type AgentStreamStatus =
   | "queued"

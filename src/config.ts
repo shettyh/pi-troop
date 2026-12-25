@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { isPlainObject } from "./io.ts";
 import type {
+  ModelThinkingSpec,
   ProposalPolicy,
   RoleModelOverride,
   RunConfig,
@@ -99,7 +100,10 @@ export const VALID_ROLES = Object.freeze([
   "troop-scout",
   "troop-worker",
   "troop-verifier",
+  "troop-advisor",
 ] as const satisfies readonly TroopRole[]);
+
+export const DEFAULT_MAX_ADVISOR_CALLS_PER_RUN = 3;
 
 /** Maximum timeoutMs accepted by both pi-subagents delegation and RPC spawn paths (INT32_MAX, ~24.85 days). */
 export const MAX_SUBAGENT_TIMEOUT_MS = 2_147_483_647;
@@ -119,6 +123,7 @@ export const DEFAULT_RUN_CONFIG: Readonly<RunConfig> = Object.freeze({
   maxVerifierRetries: 1,
   maxAutoRemediations: 5,
   maxAutoAmendments: 3,
+  maxAdvisorCallsPerRun: DEFAULT_MAX_ADVISOR_CALLS_PER_RUN,
   stallTimeoutMs: 300_000,
   perMergeVerifyCommands: Object.freeze([]) as unknown as string[],
   finalVerifyCommands: Object.freeze([]) as unknown as string[],
@@ -206,6 +211,91 @@ export function validateToolBudget(
   return { hard };
 }
 
+const DISALLOWED_ADVISOR_MODEL_TOKENS = new Set(["inherit", "none", "off"]);
+
+function validateAndCloneAdvisorModel(
+  raw: unknown,
+  fieldLabel = "advisorModel",
+): ModelThinkingSpec | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isPlainObject(raw)) {
+    throw new Error(
+      `Invalid "${fieldLabel}": expected an object with "model" and optional "thinking"`,
+    );
+  }
+  for (const field of Object.keys(raw)) {
+    if (field !== "model" && field !== "thinking") {
+      throw new Error(
+        `Unknown field "${field}" in "${fieldLabel}" (expected "model" or "thinking")`,
+      );
+    }
+  }
+  if (raw.model === undefined) {
+    if (raw.thinking !== undefined) {
+      throw new Error(
+        `Invalid "${fieldLabel}": thinking requires an explicit model override (advisor defaults to "off" and cannot inherit)`,
+      );
+    }
+    return undefined;
+  }
+  if (typeof raw.model !== "string" || raw.model.trim().length === 0) {
+    throw new Error(
+      `Invalid "${fieldLabel}.model": expected a non-empty string`,
+    );
+  }
+  const model = raw.model.trim();
+  if (/\s/.test(model)) {
+    throw new Error(
+      `Invalid "${fieldLabel}.model": model name must not contain whitespace`,
+    );
+  }
+  if (DISALLOWED_ADVISOR_MODEL_TOKENS.has(model.toLowerCase())) {
+    throw new Error(
+      `Invalid "${fieldLabel}.model": "${model}" is not a valid advisor model (leave advisorModel unset to disable; advisor never inherits default/session model)`,
+    );
+  }
+  const entry: ModelThinkingSpec = { model };
+  if (raw.thinking !== undefined) {
+    if (typeof raw.thinking !== "string" || raw.thinking.trim().length === 0) {
+      throw new Error(
+        `Invalid "${fieldLabel}.thinking": expected a non-empty string`,
+      );
+    }
+    entry.thinking = raw.thinking.trim().toLowerCase();
+  }
+  return entry;
+}
+
+/**
+ * Resolves the explicit advisor model spec from a RunConfig.
+ * CRITICAL INVARIANT: returns `undefined` (off) unless an explicit advisor
+ * model is configured — NEVER falls back to `models.default`, worker,
+ * verifier, scout, or the active Pi session model.
+ */
+export function resolveAdvisorModel(
+  config: Pick<RunConfig, "advisorModel" | "roleModels"> | undefined,
+): ModelThinkingSpec | undefined {
+  if (!config) return undefined;
+  if (config.advisorModel?.model) {
+    return {
+      model: config.advisorModel.model,
+      ...(config.advisorModel.thinking !== undefined
+        ? { thinking: config.advisorModel.thinking }
+        : {}),
+    };
+  }
+  const roleEntry = config.roleModels?.["troop-advisor"];
+  if (roleEntry?.model) {
+    return {
+      model: roleEntry.model,
+      ...(roleEntry.thinking !== undefined
+        ? { thinking: roleEntry.thinking }
+        : {}),
+    };
+  }
+  return undefined;
+}
+
 function cloneRoleModels(
   roleModels: Partial<Record<TroopRole, RoleModelOverride>> | undefined,
 ): Partial<Record<TroopRole, RoleModelOverride>> | undefined {
@@ -213,7 +303,14 @@ function cloneRoleModels(
   const result: Partial<Record<TroopRole, RoleModelOverride>> = {};
   for (const role of VALID_ROLES) {
     const override = roleModels[role];
-    if (override) {
+    if (!override) continue;
+    if (role === "troop-advisor") {
+      const validated = validateAndCloneAdvisorModel(
+        override,
+        'roleModels["troop-advisor"]',
+      );
+      if (validated) result[role] = validated;
+    } else {
       result[role] = { ...override };
     }
   }
@@ -401,6 +498,12 @@ export function resolveRunConfig(partial?: Partial<RunConfig>): RunConfig {
     partial?.maxAutoAmendments ?? DEFAULT_RUN_CONFIG.maxAutoAmendments ?? 3,
     "maxAutoAmendments",
   );
+  const maxAdvisorCallsPerRun = assertNonNegativeInteger(
+    partial?.maxAdvisorCallsPerRun ??
+      DEFAULT_RUN_CONFIG.maxAdvisorCallsPerRun ??
+      DEFAULT_MAX_ADVISOR_CALLS_PER_RUN,
+    "maxAdvisorCallsPerRun",
+  );
   const maxProposedTasksPerRun = assertNonNegativeInteger(
     partial?.maxProposedTasksPerRun ??
       DEFAULT_RUN_CONFIG.maxProposedTasksPerRun,
@@ -465,6 +568,7 @@ export function resolveRunConfig(partial?: Partial<RunConfig>): RunConfig {
       partial?.maxVerifierRetries ?? DEFAULT_RUN_CONFIG.maxVerifierRetries,
     maxAutoRemediations,
     maxAutoAmendments,
+    maxAdvisorCallsPerRun,
     stallTimeoutMs:
       partial?.stallTimeoutMs ?? DEFAULT_RUN_CONFIG.stallTimeoutMs,
     perMergeVerifyCommands: [
@@ -578,6 +682,20 @@ export function resolveRunConfig(partial?: Partial<RunConfig>): RunConfig {
   );
   if (complexityModels !== undefined) {
     config.complexityModels = complexityModels;
+  }
+  // Advisor defaults to `undefined` (`off`) and NEVER inherits `models.default`
+  // or other roles. Only an explicit `advisorModel` (or explicit
+  // `roleModels["troop-advisor"]`) activates it.
+  const advisorModel =
+    validateAndCloneAdvisorModel(partial?.advisorModel, "advisorModel") ??
+    (roleModels?.["troop-advisor"]
+      ? validateAndCloneAdvisorModel(
+          roleModels["troop-advisor"],
+          'roleModels["troop-advisor"]',
+        )
+      : undefined);
+  if (advisorModel !== undefined) {
+    config.advisorModel = advisorModel;
   }
 
   return config;

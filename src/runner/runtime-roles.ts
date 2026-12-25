@@ -1,6 +1,7 @@
 import { fileURLToPath } from "node:url";
 import { MAX_SUBAGENT_TIMEOUT_MS } from "../config.ts";
 import {
+  TROOP_ADVISOR_SYSTEM_PROMPT,
   TROOP_SCOUT_SYSTEM_PROMPT,
   TROOP_VERIFIER_SYSTEM_PROMPT,
   TROOP_WORKER_SYSTEM_PROMPT,
@@ -108,6 +109,15 @@ export function buildTroopRuntimeRoleDefinitions(
       subagentOnlyExtensions: [workerToolsPath],
       acceptanceRole: "writer",
     },
+    "troop-advisor": {
+      ...BASE_ROLE_DEFAULTS,
+      description:
+        "Read-only stronger-model pi-troop advisor for plan critique, stuck-task root-cause diagnosis, and pause triage counsel",
+      systemPrompt: TROOP_ADVISOR_SYSTEM_PROMPT,
+      tools: ["read", "grep", "find", "ls"],
+      subagentOnlyExtensions: [],
+      acceptanceRole: "read-only",
+    },
   };
 }
 
@@ -136,6 +146,7 @@ export function registerTroopRuntimeRoles(
     "troop-scout",
     "troop-verifier",
     "troop-worker",
+    "troop-advisor",
   ];
 
   for (const name of roles) {

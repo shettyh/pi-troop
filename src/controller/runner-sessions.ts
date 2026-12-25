@@ -1,7 +1,9 @@
 import { isTerminalRunnerState } from "../runner/common.ts";
 import type {
+  ActiveAdvisorActivity,
   ActiveVerifierActivity,
   ActiveWorkerActivity,
+  AdvisorConsultationMode,
   AgentTelemetryEvent,
   RunnerAdapter,
   RunnerEvent,
@@ -22,6 +24,22 @@ function sanitizeActivityText(raw: string, maxLen: number): string {
   return `${collapsed.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
 }
 
+function inferAdvisorModeFromNodeId(
+  nodeId: string,
+): AdvisorConsultationMode | undefined {
+  const lower = nodeId.toLowerCase();
+  if (lower.includes("plan_critique") || lower.includes("plan-critique")) {
+    return "plan_critique";
+  }
+  if (lower.includes("stuck_diagnosis") || lower.includes("stuck-diagnosis")) {
+    return "stuck_diagnosis";
+  }
+  if (lower.includes("triage_counsel") || lower.includes("triage-counsel")) {
+    return "triage_counsel";
+  }
+  return undefined;
+}
+
 interface PendingDelegationWaiter {
   requestId: string;
   nodeId: string;
@@ -29,9 +47,11 @@ interface PendingDelegationWaiter {
   role: TroopRole;
   taskId?: string;
   isFinal?: boolean;
+  advisorMode?: AdvisorConsultationMode;
   agentNodeId?: string;
   label: string;
   model?: string;
+  thinking?: string;
   resolve: (event: RunnerEvent) => void;
 }
 
@@ -119,6 +139,10 @@ export class RunnerSessionTracker {
   private readonly verifierActivitiesByRequest = new Map<
     string,
     ActiveVerifierActivity
+  >();
+  private readonly advisorActivitiesByRequest = new Map<
+    string,
+    ActiveAdvisorActivity
   >();
   private readonly watchdogsByRequest = new Map<string, ChildWatchdogEntry>();
   private readonly watchdogRequestByRunId = new Map<string, string>();
@@ -289,6 +313,15 @@ export class RunnerSessionTracker {
     return out;
   }
 
+  getActiveAdvisorActivities(): Record<string, ActiveAdvisorActivity> {
+    const out: Record<string, ActiveAdvisorActivity> = {};
+    for (const act of this.advisorActivitiesByRequest.values()) {
+      const key = act.agentNodeId in out ? act.requestId : act.agentNodeId;
+      out[key] = { ...act };
+    }
+    return out;
+  }
+
   findActiveRunIdForTask(taskId: string): string | undefined {
     for (const meta of this.activeWorkersByRequest.values()) {
       if (meta.taskId === taskId && meta.runnerRunId) {
@@ -362,12 +395,16 @@ export class RunnerSessionTracker {
   }
 
   // -------------------------------------------------------------------------
-  // One-Shot Delegations (Scout / Verifier)
+  // One-Shot Delegations (Scout / Verifier / Advisor)
   // -------------------------------------------------------------------------
 
   async runDelegation(
     req: SpawnRequest,
-    opts?: { signal?: AbortSignal },
+    opts?: {
+      signal?: AbortSignal;
+      taskId?: string;
+      advisorMode?: AdvisorConsultationMode;
+    },
   ): Promise<RunnerEvent> {
     const signal = opts?.signal;
     if (signal?.aborted || this.isClosed()) {
@@ -395,18 +432,27 @@ export class RunnerSessionTracker {
     const isFinalVerifier =
       req.agent === "troop-verifier" &&
       (req.nodeId === "final" || req.nodeId.startsWith("final:"));
+    const isAdvisor = req.agent === "troop-advisor";
     const taskIdFromNode =
-      req.agent === "troop-verifier" && !isFinalVerifier
+      opts?.taskId ??
+      (req.agent === "troop-verifier" && !isFinalVerifier
         ? req.nodeId.split(":")[0]
-        : undefined;
-    const verifierAgentNodeId =
+        : undefined);
+    const advisorMode = isAdvisor
+      ? (opts?.advisorMode ?? inferAdvisorModeFromNodeId(req.nodeId))
+      : undefined;
+    const agentNodeId =
       req.agent === "troop-verifier"
         ? isFinalVerifier
           ? "verifier:final"
           : taskIdFromNode
             ? `verifier:${taskIdFromNode}`
             : undefined
-        : undefined;
+        : isAdvisor
+          ? req.nodeId.startsWith("advisor:")
+            ? req.nodeId
+            : `advisor:${req.nodeId}`
+          : undefined;
     const label = req.label ?? `${req.agent}:${req.nodeId}`;
     const waiter: PendingDelegationWaiter = {
       requestId: req.requestId,
@@ -414,37 +460,58 @@ export class RunnerSessionTracker {
       role: req.agent,
       taskId: taskIdFromNode,
       isFinal: isFinalVerifier,
-      agentNodeId: verifierAgentNodeId,
+      ...(advisorMode ? { advisorMode } : {}),
+      agentNodeId,
       label,
       ...(req.model ? { model: req.model } : {}),
+      ...(req.thinking ? { thinking: req.thinking } : {}),
       resolve: resolveWaiter,
     };
     this.pendingDelegations.set(req.requestId, waiter);
-    if (verifierAgentNodeId) {
+    if (req.agent === "troop-verifier" && agentNodeId) {
       const now = new Date().toISOString();
       this.verifierActivitiesByRequest.set(req.requestId, {
-        agentNodeId: verifierAgentNodeId,
+        agentNodeId,
         ...(taskIdFromNode ? { taskId: taskIdFromNode } : {}),
         ...(isFinalVerifier ? { isFinal: true } : {}),
         startedAt: now,
         lastActivityAt: now,
         ...(req.model ? { model: req.model } : {}),
       });
-      this.emitTelemetry({
-        kind: "runner_event",
-        agentNodeId: verifierAgentNodeId,
-        role: isFinalVerifier ? "final_verifier" : "verifier",
-        label,
-        ...(taskIdFromNode ? { taskId: taskIdFromNode } : {}),
-        ...(req.model ? { model: req.model } : {}),
-        event: {
+      this.emitDelegationTelemetry(
+        waiter,
+        {
           type: "started",
           runId: req.requestId,
           requestId: req.requestId,
           nodeId: req.nodeId,
         },
-        timestamp: now,
+        now,
+      );
+      this.scheduleActivityChange(true);
+    } else if (isAdvisor && agentNodeId) {
+      const now = new Date().toISOString();
+      this.advisorActivitiesByRequest.set(req.requestId, {
+        agentNodeId,
+        requestId: req.requestId,
+        ...(advisorMode ? { mode: advisorMode } : {}),
+        ...(taskIdFromNode ? { taskId: taskIdFromNode } : {}),
+        label,
+        startedAt: now,
+        lastActivityAt: now,
+        ...(req.model ? { model: req.model } : {}),
+        ...(req.thinking ? { thinking: req.thinking } : {}),
       });
+      this.emitDelegationTelemetry(
+        waiter,
+        {
+          type: "started",
+          runId: req.requestId,
+          requestId: req.requestId,
+          nodeId: req.nodeId,
+        },
+        now,
+      );
       this.scheduleActivityChange(true);
     }
     this.armStallWatchdog({
@@ -457,10 +524,13 @@ export class RunnerSessionTracker {
     const onAbort = () => {
       this.clearStallWatchdog(req.requestId, waiter.runId);
       this.pendingDelegations.delete(req.requestId);
-      this.verifierActivitiesByRequest.delete(req.requestId);
+      const removedActivity = this.clearDelegationActivity(req.requestId);
       if (waiter.runId) {
         this.pendingDelegationByRunId.delete(waiter.runId);
         void this.runner.stop(waiter.runId).catch(() => {});
+      }
+      if (removedActivity) {
+        this.scheduleActivityChange(true);
       }
       const stoppedEv: RunnerEvent = {
         type: "stopped",
@@ -469,18 +539,7 @@ export class RunnerSessionTracker {
         nodeId: req.nodeId,
         error: "Aborted",
       };
-      if (waiter.agentNodeId) {
-        this.emitTelemetry({
-          kind: "runner_event",
-          agentNodeId: waiter.agentNodeId,
-          role: waiter.isFinal ? "final_verifier" : "verifier",
-          label: waiter.label,
-          ...(waiter.taskId ? { taskId: waiter.taskId } : {}),
-          ...(waiter.model ? { model: waiter.model } : {}),
-          event: stoppedEv,
-          timestamp: new Date().toISOString(),
-        });
-      }
+      this.emitDelegationTelemetry(waiter, stoppedEv);
       resolveWaiter(stoppedEv);
     };
     signal?.addEventListener("abort", onAbort, { once: true });
@@ -492,14 +551,19 @@ export class RunnerSessionTracker {
       signal?.removeEventListener("abort", onAbort);
       this.clearStallWatchdog(req.requestId, waiter.runId);
       this.pendingDelegations.delete(req.requestId);
-      this.verifierActivitiesByRequest.delete(req.requestId);
-      return {
+      const removedActivity = this.clearDelegationActivity(req.requestId);
+      if (removedActivity) {
+        this.scheduleActivityChange(true);
+      }
+      const failedEv: RunnerEvent = {
         type: "failed",
         runId: "",
         requestId: req.requestId,
         nodeId: req.nodeId,
         error: err instanceof Error ? err.message : String(err),
       };
+      this.emitDelegationTelemetry(waiter, failedEv);
+      return failedEv;
     }
 
     void spawnPromise.then(
@@ -510,8 +574,11 @@ export class RunnerSessionTracker {
         if (needsStop || settled) {
           this.clearStallWatchdog(req.requestId, runId);
           this.pendingDelegations.delete(req.requestId);
-          this.verifierActivitiesByRequest.delete(req.requestId);
+          const removedActivity = this.clearDelegationActivity(req.requestId);
           this.pendingDelegationByRunId.delete(runId);
+          if (removedActivity) {
+            this.scheduleActivityChange(true);
+          }
           if (needsStop) {
             void this.runner.stop(runId).catch(() => {});
           }
@@ -532,17 +599,22 @@ export class RunnerSessionTracker {
       (err) => {
         this.clearStallWatchdog(req.requestId, waiter.runId);
         this.pendingDelegations.delete(req.requestId);
-        this.verifierActivitiesByRequest.delete(req.requestId);
+        const removedActivity = this.clearDelegationActivity(req.requestId);
         if (waiter.runId) {
           this.pendingDelegationByRunId.delete(waiter.runId);
         }
-        resolveWaiter({
+        if (removedActivity) {
+          this.scheduleActivityChange(true);
+        }
+        const failedEv: RunnerEvent = {
           type: "failed",
           runId: waiter.runId ?? "",
           requestId: req.requestId,
           nodeId: req.nodeId,
           error: err instanceof Error ? err.message : String(err),
-        });
+        };
+        this.emitDelegationTelemetry(waiter, failedEv);
+        resolveWaiter(failedEv);
       },
     );
 
@@ -589,6 +661,7 @@ export class RunnerSessionTracker {
     this.unsubscribeRunner = undefined;
     this.workerActivitiesByRequest.clear();
     this.verifierActivitiesByRequest.clear();
+    this.advisorActivitiesByRequest.clear();
 
     for (const waiter of this.pendingDelegations.values()) {
       waiter.resolve({
@@ -658,6 +731,41 @@ export class RunnerSessionTracker {
     } catch {
       // Telemetry listeners must never destabilize runner session tracking.
     }
+  }
+
+  private clearDelegationActivity(requestId: string): boolean {
+    const hadVerifier = this.verifierActivitiesByRequest.delete(requestId);
+    const hadAdvisor = this.advisorActivitiesByRequest.delete(requestId);
+    return hadVerifier || hadAdvisor;
+  }
+
+  private emitDelegationTelemetry(
+    waiter: PendingDelegationWaiter,
+    event: RunnerEvent,
+    timestamp = new Date().toISOString(),
+  ): void {
+    if (!waiter.agentNodeId) return;
+    const telemetryRole =
+      waiter.role === "troop-advisor"
+        ? "advisor"
+        : waiter.role === "troop-verifier"
+          ? waiter.isFinal
+            ? "final_verifier"
+            : "verifier"
+          : undefined;
+    if (!telemetryRole) return;
+    this.emitTelemetry({
+      kind: "runner_event",
+      agentNodeId: waiter.agentNodeId,
+      role: telemetryRole,
+      label: waiter.label,
+      ...(waiter.taskId ? { taskId: waiter.taskId } : {}),
+      ...(waiter.advisorMode ? { advisorMode: waiter.advisorMode } : {}),
+      ...(waiter.model ? { model: waiter.model } : {}),
+      ...(waiter.thinking ? { thinking: waiter.thinking } : {}),
+      event,
+      timestamp,
+    });
   }
 
   private resolveActiveWorkerMeta(event: RunnerEvent): ActiveWorkerMeta | undefined {
@@ -754,7 +862,7 @@ export class RunnerSessionTracker {
         return;
       }
 
-      // Forward progress for one-shot verifier delegations too.
+      // Forward progress for one-shot verifier and advisor delegations too.
       const delegationReqId =
         (event.requestId && this.pendingDelegations.has(event.requestId)
           ? event.requestId
@@ -779,23 +887,31 @@ export class RunnerSessionTracker {
           }
           this.scheduleActivityChange();
         }
-        if (waiter?.agentNodeId) {
-          this.emitTelemetry({
-            kind: "runner_event",
-            agentNodeId: waiter.agentNodeId,
-            role: waiter.isFinal ? "final_verifier" : "verifier",
-            label: waiter.label,
-            ...(waiter.taskId ? { taskId: waiter.taskId } : {}),
-            ...(waiter.model ? { model: waiter.model } : {}),
-            event,
-            timestamp: now,
-          });
+        const aAct = this.advisorActivitiesByRequest.get(delegationReqId);
+        if (aAct) {
+          aAct.lastActivityAt = now;
+          aAct.stalled = false;
+          if (cleanToolName !== undefined) {
+            aAct.toolName = cleanToolName;
+          } else if (cleanAction !== undefined) {
+            aAct.toolName = undefined;
+          }
+          if (cleanAction !== undefined) {
+            aAct.currentAction = cleanAction;
+          }
+          if (cleanOutput !== undefined) {
+            aAct.recentOutput = cleanOutput;
+          }
+          this.scheduleActivityChange();
+        }
+        if (waiter) {
+          this.emitDelegationTelemetry(waiter, event, now);
         }
       }
       return;
     }
 
-    // 1. Resolve one-shot delegation waiters (scout/verifier) outside any lock.
+    // 1. Resolve one-shot delegation waiters (scout/verifier/advisor) outside any lock.
     const waiterReqId =
       (event.requestId && this.pendingDelegations.has(event.requestId)
         ? event.requestId
@@ -803,25 +919,17 @@ export class RunnerSessionTracker {
     if (waiterReqId) {
       this.clearStallWatchdog(waiterReqId, event.runId);
       const waiter = this.pendingDelegations.get(waiterReqId);
-      this.verifierActivitiesByRequest.delete(waiterReqId);
+      const removedActivity = this.clearDelegationActivity(waiterReqId);
+      if (removedActivity) {
+        this.scheduleActivityChange(true);
+      }
       if (waiter) {
         this.pendingDelegations.delete(waiterReqId);
         if (waiter.runId) {
           this.pendingDelegationByRunId.delete(waiter.runId);
         }
         this.pendingDelegationByRunId.delete(event.runId);
-        if (waiter.agentNodeId) {
-          this.emitTelemetry({
-            kind: "runner_event",
-            agentNodeId: waiter.agentNodeId,
-            role: waiter.isFinal ? "final_verifier" : "verifier",
-            label: waiter.label,
-            ...(waiter.taskId ? { taskId: waiter.taskId } : {}),
-            ...(waiter.model ? { model: waiter.model } : {}),
-            event,
-            timestamp: new Date().toISOString(),
-          });
-        }
+        this.emitDelegationTelemetry(waiter, event);
         waiter.resolve(event);
       }
       return;
@@ -1259,17 +1367,30 @@ export class RunnerSessionTracker {
           timestamp: new Date().toISOString(),
         });
         this.scheduleActivityChange(true);
+      } else {
+        const aAct = this.advisorActivitiesByRequest.get(requestId);
+        if (aAct) {
+          aAct.stalled = true;
+          this.emitTelemetry({
+            kind: "stalled",
+            agentNodeId: aAct.agentNodeId,
+            stalled: true,
+            timestamp: new Date().toISOString(),
+          });
+          this.scheduleActivityChange(true);
+        }
       }
     }
     this.onStallDetected(this.buildStallInfo(currentRecord, isRpcDetached));
 
     // Arm Stage 2 hard-recycle timer for wedged workers (healthy siblings stay
-    // untouched) as well as wedged verifier and scout delegations.
+    // untouched) as well as wedged verifier, scout, and advisor delegations.
     const canStage2Recycle =
       currentRecord.role === "troop-worker"
         ? Boolean(this.onStallRecycle)
         : currentRecord.role === "troop-verifier" ||
-          currentRecord.role === "troop-scout";
+          currentRecord.role === "troop-scout" ||
+          currentRecord.role === "troop-advisor";
     if (
       canStage2Recycle &&
       this.watchdogsByRequest.get(requestId)?.stallStage === 1
@@ -1290,7 +1411,8 @@ export class RunnerSessionTracker {
     if (
       record.role !== "troop-worker" &&
       record.role !== "troop-verifier" &&
-      record.role !== "troop-scout"
+      record.role !== "troop-scout" &&
+      record.role !== "troop-advisor"
     ) {
       return;
     }
@@ -1324,28 +1446,27 @@ export class RunnerSessionTracker {
       return;
     }
 
-    // Cleanly abort/recycle wedged one-shot delegations (troop-verifier / troop-scout)
+    // Cleanly abort/recycle wedged one-shot delegations (troop-verifier / troop-scout / troop-advisor)
     // so runDelegation settles instead of hanging indefinitely.
     const waiter = this.pendingDelegations.get(requestId);
     const runIdToStop = waiter?.runId ?? currentRecord.runnerRunId;
 
     this.clearStallWatchdog(requestId, runIdToStop);
     this.pendingDelegations.delete(requestId);
-    const hadVerifierActivity =
-      this.verifierActivitiesByRequest.delete(requestId);
+    const hadDelegationActivity = this.clearDelegationActivity(requestId);
     if (waiter?.runId) {
       this.pendingDelegationByRunId.delete(waiter.runId);
     }
     if (currentRecord.runnerRunId) {
       this.pendingDelegationByRunId.delete(currentRecord.runnerRunId);
     }
-    if (hadVerifierActivity) {
+    if (hadDelegationActivity) {
       this.scheduleActivityChange(true);
     }
 
     if (runIdToStop) {
       void this.runner.stop(runIdToStop).catch(() => {
-        // Best-effort cancellation of wedged verifier/scout delegation.
+        // Best-effort cancellation of wedged delegation.
       });
     }
 
@@ -1358,18 +1479,7 @@ export class RunnerSessionTracker {
         nodeId: waiter.nodeId,
         error: `Stalled ${currentRecord.role} "${currentRecord.label}" recycled after ${idleSec}s without progress`,
       };
-      if (waiter.agentNodeId) {
-        this.emitTelemetry({
-          kind: "runner_event",
-          agentNodeId: waiter.agentNodeId,
-          role: waiter.isFinal ? "final_verifier" : "verifier",
-          label: waiter.label,
-          ...(waiter.taskId ? { taskId: waiter.taskId } : {}),
-          ...(waiter.model ? { model: waiter.model } : {}),
-          event: recycledEv,
-          timestamp: new Date().toISOString(),
-        });
-      }
+      this.emitDelegationTelemetry(waiter, recycledEv);
       waiter.resolve(recycledEv);
     }
 

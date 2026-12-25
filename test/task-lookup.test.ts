@@ -130,6 +130,7 @@ describe("role and spawn label formatters", () => {
     assert.equal(formatShortRoleLabel("troop-scout"), "scout");
     assert.equal(formatShortRoleLabel("troop-worker"), "worker");
     assert.equal(formatShortRoleLabel("troop-verifier"), "review");
+    assert.equal(formatShortRoleLabel("troop-advisor"), "advisor");
   });
 
   it("formats worker spawn labels", () => {

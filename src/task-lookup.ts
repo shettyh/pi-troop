@@ -95,6 +95,8 @@ export function formatShortRoleLabel(role: TroopRole): string {
       return "worker";
     case "troop-verifier":
       return "review";
+    case "troop-advisor":
+      return "advisor";
   }
 }
 

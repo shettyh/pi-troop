@@ -91,6 +91,7 @@ describe("user-config paths & atomic global load/save", () => {
       "worker.medium": "default",
       "worker.hard": "default",
       "verifier.model": "default",
+      "advisor.model": "default",
     });
 
     const savedPath = saveGlobalConfig(
@@ -163,6 +164,7 @@ describe("models-only schema, default fallback & role overrides", () => {
       "troop-worker": { model: "anthropic/claude-sonnet-4", thinking: "high" },
       "troop-verifier": { model: "openai/gpt-5", thinking: "xhigh" },
     });
+    assert.equal(eff.config.advisorModel, undefined);
     assert.deepEqual(eff.sources, {
       model: "global",
       "scout.model": "global",
@@ -171,6 +173,7 @@ describe("models-only schema, default fallback & role overrides", () => {
       "worker.medium": "default",
       "worker.hard": "default",
       "verifier.model": "global",
+      "advisor.model": "default",
     });
   });
 
@@ -423,11 +426,20 @@ describe("parseModelThinkingSpec & key mutation helpers", () => {
       "worker.medium",
       "worker.hard",
       "verifier.model",
+      "advisor.model",
     ]);
-    assert.deepEqual([...MODEL_SLOTS], ["default", "scout", "worker", "verifier"]);
+    assert.deepEqual([...MODEL_SLOTS], [
+      "default",
+      "scout",
+      "worker",
+      "verifier",
+      "advisor",
+    ]);
     assert.equal(isConfigurableKey("model"), true);
+    assert.equal(isConfigurableKey("advisor.model"), true);
     assert.equal(isConfigurableKey("default.model"), false);
     assert.equal(resolveConfigurableKey("default.model"), "model");
+    assert.equal(resolveConfigurableKey("advisor"), "advisor.model");
     assert.equal(resolveConfigurableKey("worker.model"), "worker.model");
     assert.equal(resolveConfigurableKey("profile"), null);
 
