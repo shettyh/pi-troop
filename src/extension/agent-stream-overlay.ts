@@ -15,6 +15,10 @@ import {
   visibleWidth,
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
+import {
+  formatAdvisorModeLabel,
+  formatModelThinkingLabel,
+} from "../cli/format.ts";
 import { formatDurationMs, formatUsd } from "../format-utils.ts";
 import type {
   AgentStreamEntry,
@@ -117,8 +121,11 @@ function roleGlyphAndTone(meta: AgentStreamMeta | undefined): {
   if (!meta) return { glyph: "●", tone: "muted" };
   if (meta.stalled) return { glyph: "⚠", tone: "warning" };
   if (meta.status === "failed") return { glyph: "✗", tone: "error" };
-  if (meta.status === "completed") return { glyph: "✓", tone: "success" };
+  if (meta.status === "completed") {
+    return { glyph: meta.role === "advisor" ? "✦" : "✓", tone: "success" };
+  }
   if (meta.status === "stopped") return { glyph: "–", tone: "dim" };
+  if (meta.role === "advisor") return { glyph: "✦", tone: "accent" };
   if (meta.role === "scout") return { glyph: "⌕", tone: "accent" };
   if (meta.role === "verifier" || meta.role === "final_verifier") {
     return { glyph: "◆", tone: "accent" };
@@ -131,19 +138,44 @@ function formatRoleBadge(meta: AgentStreamMeta | undefined): string {
   const base =
     meta.role === "final_verifier"
       ? "final-verifier"
-      : meta.role;
+      : meta.role === "advisor"
+        ? meta.advisorMode
+          ? `advisor (${formatAdvisorModeLabel(meta.advisorMode)})`
+          : "advisor"
+        : meta.role;
   const shortTier = (t: AgentStreamMeta["tier"]) =>
     t === "easy" ? "easy" : t === "medium" ? "med" : t === "hard" ? "hard" : undefined;
   const tierPart = shortTier(meta.tier);
   const escPart = meta.escalatedFrom ? shortTier(meta.escalatedFrom) : undefined;
   const tierLabel =
     tierPart && escPart ? `${tierPart} ↑${escPart}` : tierPart;
-  const modelLabel =
-    meta.model && meta.thinking ? `${meta.model}:${meta.thinking}` : meta.model;
+  const modelLabel = formatModelThinkingLabel(meta.model, meta.thinking);
   if (tierLabel && modelLabel) return `${base} [${tierLabel}: ${modelLabel}]`;
   if (tierLabel) return `${base} [${tierLabel}]`;
   if (modelLabel) return `${base} [${modelLabel}]`;
   return base;
+}
+
+function isGenericAdvisorLabel(
+  label: string,
+  meta: AgentStreamMeta | undefined,
+): boolean {
+  if (!meta || meta.role !== "advisor") return false;
+  const lower = label.toLowerCase();
+  if (
+    lower === "advisor" ||
+    lower.startsWith("troop-advisor:") ||
+    lower.startsWith("advisor:")
+  ) {
+    return true;
+  }
+  if (meta.advisorMode) {
+    const modeLabel = formatAdvisorModeLabel(meta.advisorMode).toLowerCase();
+    if (lower === `advisor (${modeLabel})` || lower === `advisor ${modeLabel}`) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function renderStreamEntryLines(
@@ -549,7 +581,7 @@ export class AgentStreamOverlayComponent implements Component, Focusable {
     const counterText =
       ids.length > 1 && pos >= 0 ? ` ${pos + 1}/${ids.length} ` : "";
 
-    const label = sanitizeLine(meta?.label ?? this.currentAgentNodeId);
+    const rawLabel = sanitizeLine(meta?.label ?? this.currentAgentNodeId);
     const roleBadge = formatRoleBadge(meta);
     const attemptPart =
       meta?.attempt !== undefined && meta.attempt > 1
@@ -564,7 +596,12 @@ export class AgentStreamOverlayComponent implements Component, Focusable {
         ? ` · ${formatUsd(meta.estimatedCostUsd)}`
         : "";
 
-    const headerPlain = `${glyph} ${label} ── ${roleBadge}${attemptPart}${statusPart}${elapsedPart}${costPart}`;
+    const headerSubject = isGenericAdvisorLabel(rawLabel, meta)
+      ? meta?.taskId
+        ? `${sanitizeLine(meta.taskId)} ── ${roleBadge}`
+        : roleBadge
+      : `${rawLabel} ── ${roleBadge}`;
+    const headerPlain = `${glyph} ${headerSubject}${attemptPart}${statusPart}${elapsedPart}${costPart}`;
     const counterWidth = visibleWidth(counterText);
     const headerMaxCols = Math.max(10, width - 6 - counterWidth);
     const clippedHeader =

@@ -9,6 +9,7 @@ import {
 } from "./config.ts";
 import { isPlainObject, writeFileAtomic } from "./io.ts";
 import type {
+  ModelThinkingSpec,
   RoleModelOverride,
   RunConfig,
   TroopRole,
@@ -21,7 +22,13 @@ export const VALID_THINKING_LEVELS = Object.freeze([
 export type ThinkingLevelValue = (typeof VALID_THINKING_LEVELS)[number];
 const VALID_THINKING_SET = new Set<string>(VALID_THINKING_LEVELS);
 
-export const MODEL_SLOTS = Object.freeze(["default", "scout", "worker", "verifier"] as const);
+export const MODEL_SLOTS = Object.freeze([
+  "default",
+  "scout",
+  "worker",
+  "verifier",
+  "advisor",
+] as const);
 export type ModelSlot = (typeof MODEL_SLOTS)[number];
 const MODEL_SLOT_SET = new Set<string>(MODEL_SLOTS);
 
@@ -37,6 +44,7 @@ export const CONFIGURABLE_KEYS = Object.freeze([
   "worker.medium",
   "worker.hard",
   "verifier.model",
+  "advisor.model",
 ] as const);
 export type ConfigurableKey = (typeof CONFIGURABLE_KEYS)[number];
 
@@ -57,20 +65,27 @@ const KEY_TO_TARGET: Readonly<Record<string, SlotTarget>> = Object.freeze({
   "worker.hard": { kind: "worker", tier: "hard" },
   "worker.hard.model": { kind: "worker", tier: "hard" },
   "verifier.model": { kind: "role", slot: "verifier" },
+  "advisor.model": { kind: "role", slot: "advisor" },
+  advisor: { kind: "role", slot: "advisor" },
 });
 
-const ROLE_SLOTS: ReadonlyArray<readonly [Exclude<ModelSlot, "default">, TroopRole]> =
-  Object.freeze([
-    ["scout", "troop-scout"],
-    ["worker", "troop-worker"],
-    ["verifier", "troop-verifier"],
-  ]);
+// Roles that inherit `models.default` (and otherwise the active Pi session model).
+// `advisor` is intentionally excluded: it defaults to `off` (`undefined`) and
+// NEVER inherits `models.default` or the active Pi session model.
+const INHERITING_ROLE_SLOTS: ReadonlyArray<
+  readonly [Exclude<ModelSlot, "default" | "advisor">, Exclude<TroopRole, "troop-advisor">]
+> = Object.freeze([
+  ["scout", "troop-scout"],
+  ["worker", "troop-worker"],
+  ["verifier", "troop-verifier"],
+]);
 
 const LEGACY_ROLE_TO_SLOT: Readonly<Record<TroopRole, Exclude<ModelSlot, "default">>> =
   Object.freeze({
     "troop-scout": "scout",
     "troop-worker": "worker",
     "troop-verifier": "verifier",
+    "troop-advisor": "advisor",
   });
 
 /**
@@ -89,7 +104,7 @@ export const RETIRED_PERSISTED_KEYS: ReadonlySet<string> = new Set<string>([
 ]);
 
 const RETIRED_THINKING_KEYS = new Set<string>([
-  "scout.thinking", "worker.thinking", "verifier.thinking",
+  "scout.thinking", "worker.thinking", "verifier.thinking", "advisor.thinking",
 ]);
 
 export interface PersistedWorkerTierModelsConfig {
@@ -108,6 +123,7 @@ export interface PersistedModelsConfig {
   scout?: string;
   worker?: PersistedWorkerModelsConfig;
   verifier?: string;
+  advisor?: string;
 }
 
 export interface PersistedTroopConfig {
@@ -196,6 +212,7 @@ export function resolveConfigurableKey(key: string): ConfigurableKey | null {
   if (key === "worker.easy.model") return "worker.easy";
   if (key === "worker.medium.model") return "worker.medium";
   if (key === "worker.hard.model") return "worker.hard";
+  if (key === "advisor") return "advisor.model";
   return isConfigurableKey(key) ? key : null;
 }
 
@@ -275,6 +292,37 @@ export function hasTieredWorkerModels(
   );
 }
 
+function normalizeAdvisorModelSpecString(
+  raw: unknown,
+  fieldLabel: string,
+  prefix: string,
+): string | undefined {
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    throw new Error(
+      `${prefix}Invalid ${fieldLabel}: expected a non-empty model string (provider/model[:thinking]) or "off"`,
+    );
+  }
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower === "off" || lower === "none") return undefined;
+  if (lower === "inherit") {
+    throw new Error(
+      `${prefix}Invalid ${fieldLabel}: advisor defaults to "off" and cannot inherit the default or session model (use "off" to disable, or specify provider/model[:thinking])`,
+    );
+  }
+  const lastColon = trimmed.lastIndexOf(":");
+  if (lastColon !== -1) {
+    const suffix = trimmed.slice(lastColon + 1).trim().toLowerCase();
+    const modelPart = trimmed.slice(0, lastColon).trim();
+    if (VALID_THINKING_SET.has(suffix) && modelPart.toLowerCase() === "off") {
+      throw new Error(
+        `${prefix}Invalid ${fieldLabel}: cannot attach ":${suffix}" to "${modelPart}" (use "off" alone to disable)`,
+      );
+    }
+  }
+  return normalizeModelSpecString(raw, fieldLabel, prefix);
+}
+
 function normalizeModelSpecString(
   raw: unknown,
   fieldLabel: string,
@@ -318,7 +366,18 @@ function migrateLegacyRoleModels(
     }
     const slot = LEGACY_ROLE_TO_SLOT[roleKey as TroopRole];
     if (roleVal.model !== undefined) {
-      let specStr = normalizeModelSpecString(roleVal.model, `"roleModels.${roleKey}.model"`, prefix);
+      let specStr =
+        slot === "advisor"
+          ? normalizeAdvisorModelSpecString(
+              roleVal.model,
+              `"roleModels.${roleKey}.model"`,
+              prefix,
+            )
+          : normalizeModelSpecString(
+              roleVal.model,
+              `"roleModels.${roleKey}.model"`,
+              prefix,
+            );
       if (roleVal.thinking !== undefined) {
         if (typeof roleVal.thinking !== "string" || !isValidThinkingLevel(roleVal.thinking)) {
           throw new Error(
@@ -409,10 +468,19 @@ export function validatePersistedConfig(
       if (slot === "worker") {
         const normalizedWorker = normalizeWorkerModelsConfig(val, prefix);
         if (normalizedWorker !== undefined) models.worker = normalizedWorker;
+      } else if (slot === "advisor") {
+        const normalizedAdvisor = normalizeAdvisorModelSpecString(
+          val,
+          '"models.advisor"',
+          prefix,
+        );
+        if (normalizedAdvisor !== undefined) {
+          models.advisor = normalizedAdvisor;
+        }
       } else {
         const normalized = normalizeModelSpecString(val, `"models.${slot}"`, prefix);
         if (normalized !== undefined) {
-          models[slot as Exclude<ModelSlot, "worker">] = normalized;
+          models[slot as Exclude<ModelSlot, "worker" | "advisor">] = normalized;
         }
       }
     }
@@ -463,16 +531,43 @@ export function saveGlobalConfig(
 }
 
 /**
- * Expands `{ default?, scout?, worker?, verifier? }` into per-role overrides.
+ * Resolves the optional `models.advisor` specification into a `ModelThinkingSpec`.
+ * CRITICAL INVARIANT: when `models.advisor` is omitted/unset (or `"off"`/`"none"`),
+ * this ALWAYS returns `undefined` (`off`) — NEVER inherits `models.default` or
+ * the active Pi session model.
+ */
+export function resolveAdvisorModelSpec(
+  models: PersistedModelsConfig | undefined,
+): ModelThinkingSpec | undefined {
+  const rawSpec = models?.advisor;
+  if (!rawSpec) return undefined;
+  const normalized = normalizeAdvisorModelSpecString(
+    rawSpec,
+    '"models.advisor"',
+    "",
+  );
+  if (!normalized) return undefined;
+  const parsed = parseModelThinkingSpec(normalized);
+  if (parsed.clear || !parsed.model) return undefined;
+  return {
+    model: parsed.model,
+    ...(parsed.thinking !== undefined ? { thinking: parsed.thinking } : {}),
+  };
+}
+
+/**
+ * Expands `{ default?, scout?, worker?, verifier?, advisor? }` into per-role overrides.
  * Omitting `:thinking` leaves `thinking` undefined so `pi-subagents` inherits
  * Pi's active session thinking consistently in delegation and `rpc_detached`.
+ * Note: `troop-advisor` NEVER inherits `models.default` — it is only populated
+ * when `models.advisor` is explicitly configured.
  */
 export function resolveRoleModels(
   models: PersistedModelsConfig | undefined,
 ): Partial<Record<TroopRole, RoleModelOverride>> | undefined {
   if (!models) return undefined;
   const out: Partial<Record<TroopRole, RoleModelOverride>> = {};
-  for (const [slot, role] of ROLE_SLOTS) {
+  for (const [slot, role] of INHERITING_ROLE_SLOTS) {
     const rawSpec =
       slot === "worker"
         ? (getWorkerDefaultModelSpec(models.worker) ?? models.default)
@@ -485,6 +580,10 @@ export function resolveRoleModels(
         ...(parsed.thinking !== undefined ? { thinking: parsed.thinking } : {}),
       };
     }
+  }
+  const advisorSpec = resolveAdvisorModelSpec(models);
+  if (advisorSpec) {
+    out["troop-advisor"] = { ...advisorSpec };
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }
@@ -519,9 +618,11 @@ export function loadEffectiveConfig(opts?: UserConfigOptions): EffectiveConfigRe
   const loaded = readGlobalConfigFile(globalConfigPath);
   const roleModels = resolveRoleModels(loaded.config.models);
   const workerTierModels = resolveWorkerTierModels(loaded.config.models);
+  const advisorModel = resolveAdvisorModelSpec(loaded.config.models);
   const overrides: Partial<RunConfig> = {
     ...(roleModels ? { roleModels } : {}),
     ...(workerTierModels ? { workerTierModels } : {}),
+    ...(advisorModel ? { advisorModel } : {}),
   };
   const config = resolveRunConfig(overrides);
   const models = loaded.config.models;
@@ -544,6 +645,7 @@ export function loadEffectiveConfig(opts?: UserConfigOptions): EffectiveConfigRe
       "worker.hard":
         getWorkerTierModelSpec(models?.worker, "hard") !== undefined ? "global" : "default",
       "verifier.model": models?.verifier !== undefined ? "global" : "default",
+      "advisor.model": models?.advisor !== undefined ? "global" : "default",
     },
     warnings: loaded.warnings,
   };
@@ -575,7 +677,10 @@ export function setPersistedConfigKey(
   rawValue: string,
 ): PersistedTroopConfig {
   const target = assertTargetForKey(key);
-  const normalized = normalizeModelSpecString(rawValue, `"${key}"`, "");
+  const normalized =
+    target.kind === "role" && target.slot === "advisor"
+      ? normalizeAdvisorModelSpecString(rawValue, `"${key}"`, "")
+      : normalizeModelSpecString(rawValue, `"${key}"`, "");
   const models: PersistedModelsConfig = { ...cfg.models };
   if (target.kind === "worker") {
     const nextWorker = updateWorkerSlot(models.worker, target.tier, normalized);

@@ -14,11 +14,18 @@ import {
   formatUsd,
   shortSha,
 } from "../format-utils.ts";
-import type { PauseReason, TaskStatus } from "../types.ts";
+import type {
+  AdvisorRecord,
+  AdvisorRecordStatus,
+  PauseReason,
+  TaskStatus,
+} from "../types.ts";
 import type { ApplyIntegrationStrategy } from "../worktree.ts";
 import {
+  emitAdvisorMilestone as emitAdvisorScrollbackMilestone,
   emitTroopMilestone,
   emitTroopWakeup,
+  type AdvisorTroopEvent,
   type TroopWakeupDetails,
 } from "./scrollback.ts";
 import {
@@ -32,6 +39,73 @@ import {
 
 function countTasks(snapshot: TroopStatusSnapshotLike) {
   return countTasksByStatus(snapshot.tasks);
+}
+
+function formatAdvisorModelLabel(
+  model: string | undefined,
+  thinking: string | undefined,
+): string | undefined {
+  if (!model?.trim()) return undefined;
+  const m = model.trim();
+  const t = thinking?.trim();
+  return t ? `${m}:${t}` : m;
+}
+
+export function findLatestCompletedTriageAdvice(
+  records: readonly AdvisorRecord[] | undefined,
+): AdvisorRecord | undefined {
+  if (!records || records.length === 0) return undefined;
+  for (let i = records.length - 1; i >= 0; i--) {
+    const rec = records[i];
+    if (
+      rec &&
+      rec.mode === "triage_counsel" &&
+      rec.status === "completed" &&
+      rec.advice !== undefined
+    ) {
+      return rec;
+    }
+  }
+  return undefined;
+}
+
+export function formatAdvisorTriageWakeupLines(
+  snapshot: TroopStatusSnapshotLike,
+): string[] {
+  const rec = findLatestCompletedTriageAdvice(snapshot.recentAdvisorRecords);
+  if (!rec?.advice) return [];
+  const adv = rec.advice;
+  const modelLabel = formatAdvisorModelLabel(rec.model, rec.thinking);
+  const meta = modelLabel
+    ? `${modelLabel}, confidence: ${adv.confidence}`
+    : `confidence: ${adv.confidence}`;
+  const lines: string[] = [
+    "",
+    `Advisor Triage Counsel (${meta}):`,
+    `Summary: ${adv.summary.slice(0, 400)}`,
+  ];
+  if (adv.rootCause?.trim()) {
+    lines.push(`Root cause: ${adv.rootCause.trim().slice(0, 400)}`);
+  }
+  if (adv.recommendations.length > 0) {
+    lines.push("Recommendations:");
+    for (const item of adv.recommendations.slice(0, 5)) {
+      lines.push(`- ${item.slice(0, 240)}`);
+    }
+  }
+  if (adv.contractGaps && adv.contractGaps.length > 0) {
+    lines.push("Contract gaps:");
+    for (const gap of adv.contractGaps.slice(0, 4)) {
+      lines.push(`- ${gap.slice(0, 240)}`);
+    }
+  }
+  if (adv.riskFlags && adv.riskFlags.length > 0) {
+    lines.push("Risk flags:");
+    for (const flag of adv.riskFlags.slice(0, 4)) {
+      lines.push(`- ${flag.slice(0, 240)}`);
+    }
+  }
+  return lines;
 }
 
 export async function applyAutoWithFallback(
@@ -204,6 +278,10 @@ export function buildWakeupContent(
     } else if (snapshot.lastDiagnostic?.trim()) {
       lines.push(`Diagnostic: ${snapshot.lastDiagnostic.trim().slice(0, 500)}`);
     }
+    const advisorLines = formatAdvisorTriageWakeupLines(snapshot);
+    if (advisorLines.length > 0) {
+      lines.push(...advisorLines);
+    }
   } else if (snapshot.run.status === "failed" && snapshot.lastDiagnostic?.trim()) {
     lines.push(`Diagnostic: ${snapshot.lastDiagnostic.trim().slice(0, 500)}`);
   }
@@ -299,6 +377,7 @@ export class TroopLifecycleCoordinator {
   private observedRunId: string | null = null;
   private observedPendingProposals = 0;
   private observedTaskStatuses = new Map<string, TaskStatus>();
+  private observedAdvisorStatuses = new Map<string, AdvisorRecordStatus>();
   private planEmittedRunIds = new Set<string>();
   private finalVerifyEmittedRunIds = new Set<string>();
   private inFlightTerminal = new Map<
@@ -321,6 +400,7 @@ export class TroopLifecycleCoordinator {
     this.observedRunId = null;
     this.observedPendingProposals = 0;
     this.observedTaskStatuses.clear();
+    this.observedAdvisorStatuses.clear();
     this.planEmittedRunIds.clear();
     this.finalVerifyEmittedRunIds.clear();
     this.inFlightTerminal.clear();
@@ -372,6 +452,10 @@ export class TroopLifecycleCoordinator {
     });
   }
 
+  emitAdvisorMilestone(event: AdvisorTroopEvent): void {
+    emitAdvisorScrollbackMilestone(this.host.pi, event);
+  }
+
   clearWarmState(): void {
     this.generation++;
     if (this.observedRunId) {
@@ -381,6 +465,7 @@ export class TroopLifecycleCoordinator {
     this.observedRunId = null;
     this.observedPendingProposals = 0;
     this.observedTaskStatuses.clear();
+    this.observedAdvisorStatuses.clear();
     this.handledPauseKey = null;
     this.lastLanding = null;
     this.warmSnapshot = null;
@@ -396,6 +481,7 @@ export class TroopLifecycleCoordinator {
     this.handledTerminal.delete(`${runId}:failed`);
     this.handledPauseKey = null;
     this.lastLanding = null;
+    this.observedAdvisorStatuses.clear();
   }
 
   getWarmSnapshot(): TroopStatusSnapshotLike | null {
@@ -423,6 +509,7 @@ export class TroopLifecycleCoordinator {
       this.observedRunId = null;
       this.observedPendingProposals = 0;
       this.observedTaskStatuses.clear();
+      this.observedAdvisorStatuses.clear();
       this.handledPauseKey = null;
       return;
     }
@@ -431,6 +518,9 @@ export class TroopLifecycleCoordinator {
     this.observedPendingProposals = snapshot.pendingProposalsCount ?? 0;
     this.observedTaskStatuses = new Map(
       snapshot.tasks.map((t) => [t.id, t.status]),
+    );
+    this.observedAdvisorStatuses = new Map(
+      (snapshot.recentAdvisorRecords ?? []).map((r) => [r.requestId, r.status]),
     );
 
     if (snapshot.run.status !== "aborted") {
@@ -524,6 +614,9 @@ export class TroopLifecycleCoordinator {
     this.observedTaskStatuses = new Map(
       snapshot.tasks.map((t) => [t.id, t.status]),
     );
+    this.observedAdvisorStatuses = new Map(
+      (snapshot.recentAdvisorRecords ?? []).map((r) => [r.requestId, r.status]),
+    );
   }
 
   emitUndoMilestone(runId: string, res: UndoIntegrationResultLike): void {
@@ -559,6 +652,9 @@ export class TroopLifecycleCoordinator {
     const prevTaskStatuses = sameRun
       ? new Map(this.observedTaskStatuses)
       : new Map<string, TaskStatus>();
+    const prevAdvisorStatuses = sameRun
+      ? new Map(this.observedAdvisorStatuses)
+      : new Map<string, AdvisorRecordStatus>();
 
     const counts = countTasks(snapshot);
 
@@ -595,6 +691,64 @@ export class TroopLifecycleCoordinator {
             totalTasks: counts.total,
           });
         }
+      }
+    }
+
+    // 2b. Advisor consultation transitions -> scrollback milestones
+    for (const rec of snapshot.recentAdvisorRecords ?? []) {
+      const prevStatus = prevAdvisorStatuses.get(rec.requestId);
+      if (prevStatus === rec.status) continue;
+      if (rec.status === "running" && prevStatus === undefined) {
+        this.emitAdvisorMilestone({
+          schemaVersion: 1,
+          timestamp: rec.startedAt,
+          runId: snapshot.run.id,
+          type: "advisor_started",
+          requestId: rec.requestId,
+          mode: rec.mode,
+          ...(rec.taskId ? { taskId: rec.taskId } : {}),
+          ...(rec.attempt !== undefined ? { attempt: rec.attempt } : {}),
+          ...(rec.model ? { model: rec.model } : {}),
+          ...(rec.thinking ? { thinking: rec.thinking } : {}),
+        });
+      } else if (rec.status === "completed") {
+        this.emitAdvisorMilestone({
+          schemaVersion: 1,
+          timestamp: rec.endedAt ?? rec.startedAt,
+          runId: snapshot.run.id,
+          type: "advisor_completed",
+          requestId: rec.requestId,
+          mode: rec.mode,
+          ...(rec.taskId ? { taskId: rec.taskId } : {}),
+          ...(rec.attempt !== undefined ? { attempt: rec.attempt } : {}),
+          ...(rec.model ? { model: rec.model } : {}),
+          ...(rec.thinking ? { thinking: rec.thinking } : {}),
+          ...(rec.summary ? { summary: rec.summary } : {}),
+          ...(rec.advice?.confidence
+            ? { confidence: rec.advice.confidence }
+            : {}),
+          ...(rec.advice
+            ? { recommendationsCount: rec.advice.recommendations.length }
+            : {}),
+          ...(rec.durationMs !== undefined ? { durationMs: rec.durationMs } : {}),
+          ...(rec.usage ? { usage: rec.usage } : {}),
+        });
+      } else if (rec.status === "failed") {
+        this.emitAdvisorMilestone({
+          schemaVersion: 1,
+          timestamp: rec.endedAt ?? rec.startedAt,
+          runId: snapshot.run.id,
+          type: "advisor_failed",
+          requestId: rec.requestId,
+          mode: rec.mode,
+          ...(rec.taskId ? { taskId: rec.taskId } : {}),
+          ...(rec.attempt !== undefined ? { attempt: rec.attempt } : {}),
+          ...(rec.model ? { model: rec.model } : {}),
+          ...(rec.thinking ? { thinking: rec.thinking } : {}),
+          error: rec.error ?? "Advisor consultation failed",
+          ...(rec.durationMs !== undefined ? { durationMs: rec.durationMs } : {}),
+          ...(rec.usage ? { usage: rec.usage } : {}),
+        });
       }
     }
 
@@ -683,6 +837,9 @@ export class TroopLifecycleCoordinator {
     this.observedPendingProposals = nextPending;
     this.observedTaskStatuses = new Map(
       snapshot.tasks.map((t) => [t.id, t.status]),
+    );
+    this.observedAdvisorStatuses = new Map(
+      (snapshot.recentAdvisorRecords ?? []).map((r) => [r.requestId, r.status]),
     );
 
     // 6. Terminal handling (completed / failed) — idempotent & in-flight guarded

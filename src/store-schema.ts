@@ -4,6 +4,10 @@ import {
   resolveRunConfig,
 } from "./config.ts";
 import type {
+  AdvisorAdvice,
+  AdvisorConsultationMode,
+  AdvisorRecord,
+  AdvisorRecordStatus,
   AttemptOutcome,
   BlackboardEntry,
   BlackboardEntryKind,
@@ -41,6 +45,7 @@ CREATE TABLE IF NOT EXISTS runs (
   applied_head_sha TEXT,
   auto_remediations_used INTEGER NOT NULL DEFAULT 0,
   auto_amendments_used INTEGER NOT NULL DEFAULT 0,
+  advisor_calls_used INTEGER NOT NULL DEFAULT 0,
   last_failure_signature TEXT,
   config_json TEXT NOT NULL,
   budget_json TEXT NOT NULL,
@@ -162,6 +167,27 @@ CREATE TABLE IF NOT EXISTS proposal_holds (
 
 CREATE INDEX IF NOT EXISTS idx_proposal_holds_target
   ON proposal_holds(target_task_id);
+
+CREATE TABLE IF NOT EXISTS advisor_records (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  request_id TEXT NOT NULL UNIQUE,
+  mode TEXT NOT NULL,
+  task_id TEXT,
+  attempt INTEGER,
+  status TEXT NOT NULL,
+  model TEXT,
+  thinking TEXT,
+  started_at TEXT NOT NULL,
+  ended_at TEXT,
+  duration_ms INTEGER,
+  advice_json TEXT,
+  summary TEXT,
+  error TEXT,
+  usage_json TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_advisor_records_task
+  ON advisor_records(task_id, attempt);
 `;
 
 export interface RunRow {
@@ -180,6 +206,7 @@ export interface RunRow {
   applied_head_sha?: string | null;
   auto_remediations_used?: number | null;
   auto_amendments_used?: number | null;
+  advisor_calls_used?: number | null;
   last_failure_signature?: string | null;
   config_json: string;
   budget_json: string;
@@ -269,6 +296,24 @@ export interface ProposalRow {
   updated_at: string;
 }
 
+export interface AdvisorRecordRow {
+  seq: number;
+  request_id: string;
+  mode: string;
+  task_id: string | null;
+  attempt: number | null;
+  status: string;
+  model: string | null;
+  thinking: string | null;
+  started_at: string;
+  ended_at: string | null;
+  duration_ms: number | null;
+  advice_json: string | null;
+  summary: string | null;
+  error: string | null;
+  usage_json: string | null;
+}
+
 export function ensureAdditiveColumns(db: DatabaseSync): void {
   const existingByTable = new Map<string, Set<string>>();
   const ensureColumn = (table: string, column: string, definition: string) => {
@@ -291,6 +336,7 @@ export function ensureAdditiveColumns(db: DatabaseSync): void {
   ensureColumn("runs", "applied_head_sha", "TEXT");
   ensureColumn("runs", "auto_remediations_used", "INTEGER NOT NULL DEFAULT 0");
   ensureColumn("runs", "auto_amendments_used", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumn("runs", "advisor_calls_used", "INTEGER NOT NULL DEFAULT 0");
   ensureColumn("runs", "last_failure_signature", "TEXT");
   ensureColumn("tasks", "retry_context_json", "TEXT");
   ensureColumn("tasks", "steering_notes_json", "TEXT");
@@ -426,6 +472,12 @@ export function rowToSwarmRun(row: RunRow): SwarmRun {
     typeof row.auto_amendments_used === "number" &&
     Number.isFinite(row.auto_amendments_used)
       ? row.auto_amendments_used
+      : 0;
+  run.advisorCallsUsed =
+    typeof row.advisor_calls_used === "number" &&
+    Number.isFinite(row.advisor_calls_used) &&
+    row.advisor_calls_used >= 0
+      ? Math.floor(row.advisor_calls_used)
       : 0;
   if (
     typeof row.last_failure_signature === "string" &&
@@ -585,4 +637,59 @@ export function rowToProposedTask(row: ProposalRow): ProposedTask {
     proposal.admittedTaskId = row.admitted_task_id;
   }
   return proposal;
+}
+
+export function rowToAdvisorRecord(row: AdvisorRecordRow): AdvisorRecord {
+  const record: AdvisorRecord = {
+    requestId: row.request_id,
+    mode: row.mode as AdvisorConsultationMode,
+    status: row.status as AdvisorRecordStatus,
+    startedAt: row.started_at,
+  };
+  if (typeof row.task_id === "string" && row.task_id.length > 0) {
+    record.taskId = row.task_id;
+  }
+  if (typeof row.attempt === "number" && Number.isFinite(row.attempt)) {
+    record.attempt = Math.floor(row.attempt);
+  }
+  if (typeof row.model === "string" && row.model.length > 0) {
+    record.model = row.model;
+  }
+  if (typeof row.thinking === "string" && row.thinking.length > 0) {
+    record.thinking = row.thinking;
+  }
+  if (typeof row.ended_at === "string" && row.ended_at.length > 0) {
+    record.endedAt = row.ended_at;
+  }
+  if (
+    typeof row.duration_ms === "number" &&
+    Number.isFinite(row.duration_ms) &&
+    row.duration_ms >= 0
+  ) {
+    record.durationMs = Math.floor(row.duration_ms);
+  }
+  if (typeof row.advice_json === "string" && row.advice_json.length > 0) {
+    try {
+      record.advice = JSON.parse(row.advice_json) as AdvisorAdvice;
+    } catch {
+      // Ignore corrupted advice JSON on read.
+    }
+  }
+  if (typeof row.summary === "string" && row.summary.length > 0) {
+    record.summary = row.summary;
+  }
+  if (typeof row.error === "string" && row.error.length > 0) {
+    record.error = row.error;
+  }
+  if (typeof row.usage_json === "string" && row.usage_json.length > 0) {
+    try {
+      const parsedUsage = normalizePersistedRunUsage(JSON.parse(row.usage_json));
+      if (parsedUsage) {
+        record.usage = parsedUsage;
+      }
+    } catch {
+      // Ignore corrupted usage JSON on read.
+    }
+  }
+  return record;
 }

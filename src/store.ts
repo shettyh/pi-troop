@@ -28,11 +28,13 @@ import type { PathMatchOptions } from "./paths.ts";
 import {
   SCHEMA_SQL,
   ensureAdditiveColumns,
+  rowToAdvisorRecord,
   rowToAttempt,
   rowToBlackboardEntry,
   rowToProposedTask,
   rowToSwarmRun,
   rowToTaskNode,
+  type AdvisorRecordRow,
   type AttemptRow,
   type BlackboardRow,
   type ProposalRow,
@@ -40,6 +42,9 @@ import {
   type TaskRow,
 } from "./store-schema.ts";
 import type {
+  AdvisorConsultationMode,
+  AdvisorRecord,
+  AdvisorRecordStatus,
   BlackboardEntry,
   BlackboardEntryKind,
   BlackboardEntryStatus,
@@ -84,6 +89,7 @@ export interface CreateRunInput {
   appliedHeadSha?: string;
   autoRemediationsUsed?: number;
   autoAmendmentsUsed?: number;
+  advisorCallsUsed?: number;
   lastFailureSignature?: string;
   contractVersion?: number;
   contractSha256?: string;
@@ -103,6 +109,7 @@ export interface UpdateRunPatch {
   appliedHeadSha?: string | null;
   autoRemediationsUsed?: number;
   autoAmendmentsUsed?: number;
+  advisorCallsUsed?: number;
   lastFailureSignature?: string | null;
   config?: RunConfig;
   budget?: BudgetState;
@@ -217,6 +224,14 @@ export interface ListProposalsOptions {
   status?: ProposalStatus;
   taskId?: string;
   attempt?: number;
+}
+
+export interface ListAdvisorRecordsOptions {
+  limit?: number;
+  taskId?: string;
+  attempt?: number;
+  mode?: AdvisorConsultationMode;
+  status?: AdvisorRecordStatus;
 }
 
 export interface UpdateProposalStatusPatch {
@@ -424,6 +439,7 @@ export class TroopStore {
       status,
       autoRemediationsUsed: input.autoRemediationsUsed ?? 0,
       autoAmendmentsUsed: input.autoAmendmentsUsed ?? 0,
+      advisorCallsUsed: input.advisorCallsUsed ?? 0,
       createdAt: now,
       updatedAt: now,
       config,
@@ -463,8 +479,9 @@ export class TroopStore {
             expected_integration_sha, contract_version, contract_sha256,
             status, pause_reason, target_branch, pre_apply_head_sha,
             applied_head_sha, auto_remediations_used, auto_amendments_used,
-            last_failure_signature, config_json, budget_json, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            advisor_calls_used, last_failure_signature, config_json, budget_json,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           run.id,
@@ -482,6 +499,7 @@ export class TroopStore {
           run.appliedHeadSha ?? null,
           run.autoRemediationsUsed ?? 0,
           run.autoAmendmentsUsed ?? 0,
+          run.advisorCallsUsed ?? 0,
           run.lastFailureSignature ?? null,
           JSON.stringify(run.config),
           JSON.stringify(run.budget),
@@ -520,6 +538,8 @@ export class TroopStore {
           patch.autoRemediationsUsed ?? current.autoRemediationsUsed ?? 0,
         autoAmendmentsUsed:
           patch.autoAmendmentsUsed ?? current.autoAmendmentsUsed ?? 0,
+        advisorCallsUsed:
+          patch.advisorCallsUsed ?? current.advisorCallsUsed ?? 0,
         config: patch.config ?? current.config,
         budget: patch.budget ?? current.budget,
         updatedAt,
@@ -562,6 +582,7 @@ export class TroopStore {
             applied_head_sha = ?,
             auto_remediations_used = ?,
             auto_amendments_used = ?,
+            advisor_calls_used = ?,
             last_failure_signature = ?,
             config_json = ?,
             budget_json = ?,
@@ -580,6 +601,7 @@ export class TroopStore {
           next.appliedHeadSha ?? null,
           next.autoRemediationsUsed ?? 0,
           next.autoAmendmentsUsed ?? 0,
+          next.advisorCallsUsed ?? 0,
           next.lastFailureSignature ?? null,
           JSON.stringify(next.config),
           JSON.stringify(next.budget),
@@ -638,6 +660,112 @@ export class TroopStore {
       this.updateRun({ budget: nextBudget });
       return nextBudget;
     });
+  }
+
+  // -------------------------------------------------------------------------
+  // Advisor Records
+  // -------------------------------------------------------------------------
+
+  upsertAdvisorRecord(record: AdvisorRecord): AdvisorRecord {
+    return this.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO advisor_records (
+            request_id, mode, task_id, attempt, status, model, thinking,
+            started_at, ended_at, duration_ms, advice_json, summary, error,
+            usage_json
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(request_id) DO UPDATE SET
+            mode = excluded.mode,
+            task_id = excluded.task_id,
+            attempt = excluded.attempt,
+            status = excluded.status,
+            model = excluded.model,
+            thinking = excluded.thinking,
+            started_at = excluded.started_at,
+            ended_at = excluded.ended_at,
+            duration_ms = excluded.duration_ms,
+            advice_json = excluded.advice_json,
+            summary = excluded.summary,
+            error = excluded.error,
+            usage_json = excluded.usage_json`,
+        )
+        .run(
+          record.requestId,
+          record.mode,
+          record.taskId ?? null,
+          record.attempt ?? null,
+          record.status,
+          record.model ?? null,
+          record.thinking ?? null,
+          record.startedAt,
+          record.endedAt ?? null,
+          record.durationMs ?? null,
+          record.advice !== undefined ? JSON.stringify(record.advice) : null,
+          record.summary ?? null,
+          record.error ?? null,
+          record.usage !== undefined ? JSON.stringify(record.usage) : null,
+        );
+
+      const loaded = this.getAdvisorRecord(record.requestId);
+      if (!loaded) {
+        throw new Error(
+          `Failed to reload persisted advisor record "${record.requestId}"`,
+        );
+      }
+      return loaded;
+    });
+  }
+
+  getAdvisorRecord(requestId: string): AdvisorRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM advisor_records WHERE request_id = ?")
+      .get(requestId) as AdvisorRecordRow | undefined;
+    return row ? rowToAdvisorRecord(row) : undefined;
+  }
+
+  listAdvisorRecords(opts?: ListAdvisorRecordsOptions): AdvisorRecord[] {
+    const conditions: string[] = [];
+    const params: (string | number)[] = [];
+
+    if (opts?.taskId !== undefined) {
+      conditions.push("task_id = ?");
+      params.push(opts.taskId);
+    }
+    if (opts?.attempt !== undefined) {
+      conditions.push("attempt = ?");
+      params.push(opts.attempt);
+    }
+    if (opts?.mode !== undefined) {
+      conditions.push("mode = ?");
+      params.push(opts.mode);
+    }
+    if (opts?.status !== undefined) {
+      conditions.push("status = ?");
+      params.push(opts.status);
+    }
+
+    const where =
+      conditions.length > 0 ? ` WHERE ${conditions.join(" AND ")}` : "";
+    if (
+      opts?.limit !== undefined &&
+      typeof opts.limit === "number" &&
+      Number.isFinite(opts.limit) &&
+      opts.limit > 0
+    ) {
+      const safeLimit = Math.floor(opts.limit);
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM (SELECT * FROM advisor_records${where} ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC`,
+        )
+        .all(...params, safeLimit) as unknown as AdvisorRecordRow[];
+      return rows.map(rowToAdvisorRecord);
+    }
+
+    const rows = this.db
+      .prepare(`SELECT * FROM advisor_records${where} ORDER BY seq ASC`)
+      .all(...params) as unknown as AdvisorRecordRow[];
+    return rows.map(rowToAdvisorRecord);
   }
 
   // -------------------------------------------------------------------------

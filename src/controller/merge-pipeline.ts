@@ -960,6 +960,7 @@ export async function runMergeLane(
           exitCode: failedCmd?.exitCode,
           commandOutput: output,
           dirtyPaths: verifyRes.dirtyPaths,
+          diffSummary: diffText.slice(0, 4000),
         },
       });
       return;

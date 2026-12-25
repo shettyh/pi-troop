@@ -31,7 +31,54 @@ export type TaskStatus =
   | "blocked"
   | "skipped";
 
-export type TroopRole = "troop-scout" | "troop-worker" | "troop-verifier";
+export type TroopRole =
+  | "troop-scout"
+  | "troop-worker"
+  | "troop-verifier"
+  | "troop-advisor";
+
+export type RunnerRole = TroopRole;
+
+export type AdvisorConsultationMode =
+  | "plan_critique"
+  | "stuck_diagnosis"
+  | "triage_counsel";
+
+export type AdvisorConfidence = "high" | "medium" | "low";
+
+export interface AdvisorAdvice {
+  mode: AdvisorConsultationMode;
+  summary: string;
+  rootCause?: string;
+  recommendations: string[];
+  contractGaps?: string[];
+  riskFlags?: string[];
+  confidence: AdvisorConfidence;
+}
+
+export type AdvisorRecordStatus = "running" | "completed" | "failed";
+
+export interface AdvisorRecord {
+  requestId: string;
+  mode: AdvisorConsultationMode;
+  taskId?: string;
+  attempt?: number;
+  status: AdvisorRecordStatus;
+  model?: string;
+  thinking?: string;
+  startedAt: string;
+  endedAt?: string;
+  durationMs?: number;
+  advice?: AdvisorAdvice;
+  summary?: string;
+  error?: string;
+  usage?: RunUsage;
+}
+
+export interface ModelThinkingSpec {
+  model: string;
+  thinking?: string;
+}
 
 export interface ToolBudget {
   soft?: number;
@@ -105,6 +152,8 @@ export interface RunConfig {
   roleModels?: Partial<Record<TroopRole, RoleModelOverride>>;
   workerTierModels?: Partial<Record<WorkerDifficulty, RoleModelOverride>>;
   complexityModels?: Partial<Record<TaskComplexity, RoleModelOverride>>;
+  advisorModel?: ModelThinkingSpec;
+  maxAdvisorCallsPerRun?: number;
 }
 
 export interface BudgetState {
@@ -133,6 +182,7 @@ export interface SwarmRun {
   appliedHeadSha?: string;
   autoRemediationsUsed?: number;
   autoAmendmentsUsed?: number;
+  advisorCallsUsed?: number;
   lastFailureSignature?: string;
   createdAt: string;
   updatedAt: string;
@@ -192,6 +242,7 @@ export interface WorkerRetryContext {
   dirtyPaths?: readonly string[];
   diffSummary?: string;
   contractAmendedNote?: string;
+  advisorGuidance?: string;
 }
 
 export interface TaskAttempt {
@@ -329,14 +380,31 @@ export interface ActiveVerifierActivity {
   stalled?: boolean;
 }
 
+export interface ActiveAdvisorActivity {
+  agentNodeId: string;
+  requestId: string;
+  mode?: AdvisorConsultationMode;
+  taskId?: string;
+  label?: string;
+  startedAt: string;
+  lastActivityAt: string;
+  currentAction?: string;
+  toolName?: string;
+  recentOutput?: string;
+  model?: string;
+  thinking?: string;
+  stalled?: boolean;
+}
+
 export type AgentTelemetryEvent =
   | {
       kind: "runner_event";
       agentNodeId: string;
-      role: "scout" | "worker" | "verifier" | "final_verifier";
+      role: "scout" | "worker" | "verifier" | "final_verifier" | "advisor";
       label?: string;
       taskId?: string;
       scoutId?: string;
+      advisorMode?: AdvisorConsultationMode;
       attempt?: number;
       model?: string;
       thinking?: string;
@@ -417,6 +485,9 @@ export interface TroopStatusSnapshot {
   pendingContractBlockersCount?: number;
   activeWorkerActivities?: Record<string, ActiveWorkerActivity>;
   activeVerifierActivities?: Record<string, ActiveVerifierActivity>;
+  activeAdvisorActivities?: Record<string, ActiveAdvisorActivity>;
+  advisorCalls?: number;
+  recentAdvisorRecords?: AdvisorRecord[];
   lastDiagnostic?: string;
   activeVerifyingTaskId?: string;
   triageContext?: TroopTriageContext;
@@ -751,6 +822,41 @@ export type TroopEvent =
       contractSummary?: string;
       resumed: boolean;
       isAutonomousTurn?: boolean;
+    })
+  | (TroopEventBase & {
+      type: "advisor_started";
+      requestId: string;
+      mode: AdvisorConsultationMode;
+      taskId?: string;
+      attempt?: number;
+      model?: string;
+      thinking?: string;
+    })
+  | (TroopEventBase & {
+      type: "advisor_completed";
+      requestId: string;
+      mode: AdvisorConsultationMode;
+      taskId?: string;
+      attempt?: number;
+      model?: string;
+      thinking?: string;
+      summary?: string;
+      confidence?: AdvisorConfidence;
+      recommendationsCount?: number;
+      durationMs?: number;
+      usage?: RunUsage;
+    })
+  | (TroopEventBase & {
+      type: "advisor_failed";
+      requestId: string;
+      mode: AdvisorConsultationMode;
+      taskId?: string;
+      attempt?: number;
+      model?: string;
+      thinking?: string;
+      error: string;
+      durationMs?: number;
+      usage?: RunUsage;
     })
   | (TroopEventBase & {
       type: "error";

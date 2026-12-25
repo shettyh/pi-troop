@@ -7,6 +7,7 @@ import {
   matchesKey,
 } from "@earendil-works/pi-tui";
 import type { TroopStatusSnapshotLike } from "../cli-format.ts";
+import { formatAdvisorModeLabel } from "../cli/format.ts";
 import type { AgentTelemetryEvent } from "../types.ts";
 import { openAgentStreamOverlay } from "./agent-stream-overlay.ts";
 import {
@@ -270,7 +271,8 @@ export class TroopTreeController {
     if (!ctx || !ctx.hasUI) return;
 
     const scouts = this.store.listScouts();
-    if (!this.currentSnapshot && scouts.length === 0) {
+    const advisors = this.store.listAdvisors();
+    if (!this.currentSnapshot && scouts.length === 0 && advisors.length === 0) {
       this.unmountWidget(ctx);
       return;
     }
@@ -280,6 +282,7 @@ export class TroopTreeController {
       snapshot: this.currentSnapshot,
       landing: this.currentLanding,
       scouts,
+      advisors,
       hasFinalVerifierStream: this.store.has(FINAL_VERIFIER_AGENT_NODE_ID),
     });
   }
@@ -289,18 +292,25 @@ export class TroopTreeController {
     event: AgentTelemetryEvent,
   ): void {
     this.store.applyTelemetryEvent(event);
-    if (event.kind === "runner_event" && event.role === "scout") {
+    if (
+      event.kind === "runner_event" &&
+      (event.role === "scout" || event.role === "advisor")
+    ) {
       this.refresh(ctx ?? this.mountedCtx, this.currentSnapshot, this.currentLanding);
     } else if (this.widget && !this.widget.isEmpty()) {
       this.widget.update({
         scouts: this.store.listScouts(),
+        advisors: this.store.listAdvisors(),
         hasFinalVerifierStream: this.store.has(FINAL_VERIFIER_AGENT_NODE_ID),
       });
     }
   }
 
   beginNewRun(): void {
-    this.store.clear({ preserveScouts: true });
+    this.store.clear({
+      preserveScouts: true,
+      preserveAdvisors: this.currentSnapshot === null,
+    });
   }
 
   clearAll(ctx: ExtensionContext | null): void {
@@ -428,6 +438,93 @@ export class TroopTreeController {
             : `verifier ${target}`,
           taskId: target,
           status: task?.status === "verifying" ? "running" : "completed",
+        });
+      }
+    } else if (agentNodeId.startsWith("advisor:")) {
+      const rawId = agentNodeId.slice("advisor:".length);
+      const act =
+        snap.activeAdvisorActivities?.[agentNodeId] ??
+        snap.activeAdvisorActivities?.[rawId] ??
+        Object.values(snap.activeAdvisorActivities ?? {}).find(
+          (a) => a.agentNodeId === agentNodeId || a.requestId === rawId,
+        );
+      const rec = snap.recentAdvisorRecords?.find(
+        (r) =>
+          `advisor:${r.requestId}` === agentNodeId || r.requestId === rawId,
+      );
+      if (act) {
+        this.store.upsertAgent(agentNodeId, {
+          role: "advisor",
+          label:
+            act.label ||
+            (act.mode
+              ? `advisor (${formatAdvisorModeLabel(act.mode)})`
+              : "advisor"),
+          ...(act.mode ? { advisorMode: act.mode } : {}),
+          ...(act.requestId ? { requestId: act.requestId } : {}),
+          ...(act.taskId ? { taskId: act.taskId } : {}),
+          ...(act.model ? { model: act.model } : {}),
+          ...(act.thinking ? { thinking: act.thinking } : {}),
+          status: "running",
+          startedAt: act.startedAt,
+          lastActivityAt: act.lastActivityAt,
+          ...(act.currentAction ? { currentAction: act.currentAction } : {}),
+          ...(act.toolName ? { toolName: act.toolName } : {}),
+          ...(act.stalled !== undefined ? { stalled: act.stalled } : {}),
+        });
+      } else if (rec) {
+        const status =
+          rec.status === "running"
+            ? "running"
+            : rec.status === "completed"
+              ? "completed"
+              : "failed";
+        this.store.upsertAgent(agentNodeId, {
+          role: "advisor",
+          label: `advisor (${formatAdvisorModeLabel(rec.mode)})`,
+          advisorMode: rec.mode,
+          requestId: rec.requestId,
+          ...(rec.taskId ? { taskId: rec.taskId } : {}),
+          ...(rec.attempt !== undefined ? { attempt: rec.attempt } : {}),
+          ...(rec.model ? { model: rec.model } : {}),
+          ...(rec.thinking ? { thinking: rec.thinking } : {}),
+          status,
+          startedAt: rec.startedAt,
+          ...(rec.endedAt ? { endedAt: rec.endedAt } : {}),
+          lastActivityAt: rec.endedAt ?? rec.startedAt,
+          ...(rec.error ? { error: rec.error } : {}),
+          ...(rec.usage?.costUsd !== undefined
+            ? { estimatedCostUsd: rec.usage.costUsd }
+            : {}),
+        });
+        if (rec.advice) {
+          this.store.appendEntry(agentNodeId, {
+            ts: rec.endedAt ?? rec.startedAt,
+            kind: "output",
+            text: [
+              `Summary (${rec.advice.confidence} confidence): ${rec.advice.summary}`,
+              ...(rec.advice.rootCause
+                ? [`Root cause: ${rec.advice.rootCause}`]
+                : []),
+              ...rec.advice.recommendations.map((r, i) => `${i + 1}. ${r}`),
+            ].join("\n"),
+          });
+        } else if (rec.summary) {
+          this.store.appendEntry(agentNodeId, {
+            ts: rec.endedAt ?? rec.startedAt,
+            kind: "output",
+            text: rec.summary,
+          });
+        } else if (rec.error) {
+          this.store.appendEntry(agentNodeId, {
+            ts: rec.endedAt ?? rec.startedAt,
+            kind: "error",
+            text: rec.error,
+          });
+        }
+      } else {
+        this.store.upsertAgent(agentNodeId, {
+          role: "advisor",
         });
       }
     }

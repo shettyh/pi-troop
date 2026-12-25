@@ -22,6 +22,8 @@ import { truncateAtWordBoundary } from "../src/controller/bridge-host.ts";
 import { summarizePassedVerifyCommands } from "../src/controller/merge-pipeline.ts";
 import { computeUnifiedDiff } from "../src/diff-util.ts";
 import {
+  ADVISOR_ADVICE_JSON_SCHEMA,
+  TROOP_ADVISOR_SYSTEM_PROMPT,
   TROOP_SCOUT_SYSTEM_PROMPT,
   TROOP_VERIFIER_SYSTEM_PROMPT,
   TROOP_WORKER_SYSTEM_PROMPT,
@@ -185,9 +187,16 @@ describe("JSON schemas & system prompts", () => {
     );
     assert.ok(verifierBytes > 100 && verifierBytes <= 64 * 1024);
     assert.equal(VERIFIER_VERDICT_JSON_SCHEMA.type, "object");
+
+    const advisorBytes = Buffer.byteLength(
+      JSON.stringify(ADVISOR_ADVICE_JSON_SCHEMA),
+      "utf8",
+    );
+    assert.ok(advisorBytes > 100 && advisorBytes <= 64 * 1024);
+    assert.equal(ADVISOR_ADVICE_JSON_SCHEMA.type, "object");
   });
 
-  it("includes key guardrails in role system prompts (RFC-0004 read-only scout researcher + worker/verifier)", () => {
+  it("includes key guardrails in role system prompts (RFC-0004 read-only scout researcher + worker/verifier/advisor)", () => {
     assert.match(TROOP_SCOUT_SYSTEM_PROMPT, /read-only codebase researcher/i);
     assert.match(TROOP_SCOUT_SYSTEM_PROMPT, /read, grep, find, and ls/i);
     assert.match(TROOP_SCOUT_SYSTEM_PROMPT, /Relevant Files/i);
@@ -205,6 +214,12 @@ describe("JSON schemas & system prompts", () => {
     assert.match(TROOP_VERIFIER_SYSTEM_PROMPT, /Deterministic Verification Already Passed/);
     assert.match(TROOP_VERIFIER_SYSTEM_PROMPT, /concrete, realistic, reproducible defects/i);
     assert.match(TROOP_VERIFIER_SYSTEM_PROMPT, /speculative, adversarial-caller hypotheticals/i);
+    assert.match(TROOP_ADVISOR_SYSTEM_PROMPT, /read-only stronger-model/i);
+    assert.match(TROOP_ADVISOR_SYSTEM_PROMPT, /read, grep, find, and ls/i);
+    assert.match(TROOP_ADVISOR_SYSTEM_PROMPT, /plan_critique/);
+    assert.match(TROOP_ADVISOR_SYSTEM_PROMPT, /stuck_diagnosis/);
+    assert.match(TROOP_ADVISOR_SYSTEM_PROMPT, /triage_counsel/);
+    assert.match(TROOP_ADVISOR_SYSTEM_PROMPT, /AdvisorAdvice/);
   });
 });
 
@@ -1954,8 +1969,13 @@ describe("PiSubagentsAdapter, registerTroopRuntimeRoles & FleetRunsPublisher", (
     assert.equal(res.ok, true);
     assert.deepEqual(
       registered.map((r) => r.name),
-      ["troop-scout", "troop-verifier", "troop-worker"],
+      ["troop-scout", "troop-verifier", "troop-worker", "troop-advisor"],
     );
+
+    const advisor = registered.find((r) => r.name === "troop-advisor")!;
+    assert.deepEqual(advisor.definition.tools, ["read", "grep", "find", "ls"]);
+    assert.deepEqual(advisor.definition.subagentOnlyExtensions, []);
+    assert.equal(advisor.definition.acceptanceRole, "read-only");
 
     const worker = registered.find((r) => r.name === "troop-worker")!;
     assert.ok(worker.definition.tools.includes("troop_blackboard_read"));
@@ -1981,6 +2001,7 @@ describe("PiSubagentsAdapter, registerTroopRuntimeRoles & FleetRunsPublisher", (
     res.dispose();
     res.dispose(); // idempotent
     assert.deepEqual(disposed.sort(), [
+      "troop-advisor",
       "troop-scout",
       "troop-verifier",
       "troop-worker",

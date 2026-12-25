@@ -37,7 +37,7 @@ This reference covers how `pi-troop` orchestrates swarms in Pi, the 3 `/troop` s
 | Command | Description |
 | --- | --- |
 | `/troop <goal>` | Sends `<goal>` to Pi's main window to orchestrate a swarm wave — or steers/updates the active wave if one is already running. Any plain-English multi-word text (including leading verbs or embedded `--flags`) parses cleanly as a goal. Bare `/troop` shows active wave status or a 3-line usage hint when idle. |
-| `/troop models` | Opens the unified model selection overlay (`Scout`, `Verifier`, `Workers` default + `Easy`/`Medium`/`Hard` tiers) saved in `~/.pi/agent/troop.json`. |
+| `/troop models` | Opens the unified model selection overlay (`Default`, `Scout`, `Verifier`, `Workers` default + `Easy`/`Medium`/`Hard` tiers, and optional `Advisor` off by default) saved in `~/.pi/agent/troop.json`. |
 | `/troop stop` | Immediately aborts any active wave and cleans up temporary worktrees and branches (deterministic 0-LLM kill switch). |
 
 ---
@@ -50,6 +50,7 @@ While scouts or a wave are active, `pi-troop` mounts a persistent, focusable tre
 
 - **Root:** `● Troop(<goal>)  ████░░░░ done/total · N active · M verifying · $cost   Alt+T tree`
 - **Scouts:** Live `⌕ scout · <topic>` rows while scouting; automatically collapses to `▸ ✓ scouts (N/N)` once a wave dispatches (still expandable to inspect scout streams).
+- **Advisor:** First-class `✦ advisor [model]` rows shown only when `models.advisor` is configured and an advisor consultation is active or ran (`plan critique`, `stuck diagnosis`, `triage`); selectable to inspect in the read-only live stream overlay. Renders zero rows when disabled or unused.
 - **Phase groups:** Collapsible `▾ Phase N (done/total)` headers shown only when tasks carry `phase`; otherwise tasks appear flat directly under the root.
 - **Worker tasks:** Status glyph (`●` running, `◆` verifying, `⧗` queued for merge, `✓` integrated, `○` pending, `⚠` stalled/blocked, `✗` failed), task ID & title, optional `[easy]`/`[med]`/`[hard]` badge (shown only when tiered worker models are configured or a task escalated), attempt `#N` (when `> 1`), live current action, and elapsed time.
 - **Child sub-nodes:** Live `◆ verifier` (showing live verifier actions) and `⇄ merge` nodes under active/merging tasks, plus `◆ final-verify` during final verification.
@@ -72,7 +73,7 @@ While scouts or a wave are active, `pi-troop` mounts a persistent, focusable tre
 
 ## Model Configuration & Tiered Worker Routing
 
-By default (`{}` or missing `~/.pi/agent/troop.json`), **all roles inherit your active Pi session model and reasoning level**.
+By default (`{}` or missing `~/.pi/agent/troop.json`), **all standard roles (`scout`, `verifier`, `worker`) inherit your active Pi session model and reasoning level**, while the optional stronger-model **`advisor` defaults to `off`** (zero extra calls, cost, or UI rows unless explicitly set).
 
 ### File Format (`~/.pi/agent/troop.json`)
 
@@ -84,7 +85,8 @@ By default (`{}` or missing `~/.pi/agent/troop.json`), **all roles inherit your 
     "worker": {
       "easy": "anthropic/claude-haiku-4-5",
       "hard": "anthropic/claude-opus-4-6:high"
-    }
+    },
+    "advisor": "anthropic/claude-opus-4-6:high"
   }
 }
 ```
@@ -94,17 +96,26 @@ By default (`{}` or missing `~/.pi/agent/troop.json`), **all roles inherit your 
   - `scout` → `models.scout ?? models.default ?? <session>`
   - `verifier` → `models.verifier ?? models.default ?? <session>`
   - `worker(tier)` → `models.worker[tier] ?? models.worker.default ?? models.default ?? <session>`
-  - In the example above, `easy` tasks run on Haiku, `medium` tasks inherit the main session model, and `hard` tasks run on Opus with `high` reasoning.
+  - `advisor` → `models.advisor` only (**default `off`** — never inherits `models.default` or the active Pi session model; set `"off"` or clear it to disable)
+  - In the example above, `easy` tasks run on Haiku, `medium` tasks inherit the main session model, `hard` tasks run on Opus with `high` reasoning, and the read-only advisor consults Opus with `high` reasoning when invoked.
 - **Reasoning / thinking overrides:** Values use `provider/model` or `provider/model:<level>` (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Reasoning is **only allowed when a model is explicitly overridden** — standalone `:thinking` without a model ID on an inherited slot is rejected.
 
 ### Managing Models with `/troop models`
 
 Run `/troop models` to open the overlay picker:
 
-- Shows `Scout`, `Verifier`, `Workers (default)`, `Easy`, `Medium`, `Hard`, and `Reset all to inherit`.
-- Inherited slots display `inherit (<active session model>)` (or `inherit → Workers`) and never prompt for reasoning.
-- Selecting a reasoning-capable model override offers a 1-keypress reasoning picker; non-reasoning models save immediately.
-- Press `r` on an explicitly overridden reasoning-capable slot to adjust reasoning, `Backspace` to clear back to `inherit`, and `Esc` when done.
+- Shows `Default (all roles)`, `Scout`, `Verifier`, `Workers (default)`, `Easy`, `Medium`, `Hard`, `Advisor (off by default)`, and `Reset all to inherit` (plus any non-fatal config migration warnings).
+- Standard inherited slots display `inherit (<active session model>)` (or `inherit → Workers`) and never prompt for reasoning. `Advisor (off by default)` displays `off` when unset and offers `Off (disabled)` as its clear option so `troop.json` stays minimal.
+- Type inside the model picker to filter available models; selecting a reasoning-capable model override offers a 1-keypress reasoning picker, while non-reasoning models save immediately.
+- Press `r` on an explicitly overridden reasoning-capable slot to adjust reasoning, `Backspace` to clear back to `inherit` (or `off` for Advisor), and `Esc` when done.
+
+### Optional Stronger-Model Advisor (`models.advisor`)
+
+When `models.advisor` is configured, `pi-troop` enables a read-only `troop-advisor` role (`read`, `grep`, `find`, `ls` — no edit or shell tools) for high-leverage guidance without silently overriding `models.verifier`:
+
+- **Explicit consultation (`troop_advise`):** Ask Pi in chat (e.g. *"ask the advisor to critique this plan"*) for pre-dispatch `plan_critique`, `stuck_diagnosis`, or `triage_counsel`.
+- **Automatic stuck-task diagnosis & pause triage:** On repeat task retries (`attempt >= 2` or verifier rejection/escalation retries) and recoverable cross-task pauses, the controller can consult the advisor within the per-run call cap (default `3`) and `maxBudgetUsd`, automatically skipping redundant calls when `models.advisor` matches the failing or promoted `(model, thinking)` spec.
+- **Observability:** Every advisor call streams live as a `✦ advisor [model]` row in the tree widget and read-only stream overlay, emits compact zero-token `✦ [troop] advisor (...)` scrollback milestones, and accounts usage in run budget and `troop_inspect` status/logs.
 
 ### Deterministic Difficulty Classification & Auto-Escalation
 
@@ -156,7 +167,7 @@ If any check fails, undo refuses safely and provides the exact `git revert` comm
 
 ## Orchestrator Tools
 
-`pi-troop` registers 5 tools in your main Pi session (never inside spawned subagents). Pi calls these automatically as you talk — you rarely need to reference them directly.
+`pi-troop` registers 6 tools in your main Pi session (never inside spawned subagents). Pi calls these automatically as you talk — you rarely need to reference them directly.
 
 ### 1. `troop_scout` (Read-Only Parallel Research)
 
@@ -230,6 +241,19 @@ Applies one or more live updates to an active or paused wave atomically. Support
 | `stopActive` | `boolean` | No | Stop running workers immediately on `"pause"`. |
 | `force` | `boolean` | No | On `"stop"`, also delete temporary worktrees and branches. |
 | `wait` | `boolean` | No | On `"resume"`, wait until settled (default `true` in headless `pi -p` mode). |
+
+### 6. `troop_advise` (Optional Stronger-Model Consultation)
+
+Consults the read-only `troop-advisor` model configured in `models.advisor` (`~/.pi/agent/troop.json` or `/troop models`) for structured second-opinion guidance. When `models.advisor` is unset (`off`), returns a clean non-error notice without spawning any subagent or falling back to the session model.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `mode` | `"plan_critique" \| "stuck_diagnosis" \| "triage_counsel"` | No | Consultation mode: pre-dispatch contract/DAG critique, stuck-task diagnosis, or cross-task pause triage. |
+| `question` / `goal` | `string` | No | Optional specific question, wave goal, or failure context for the advisor to evaluate (defaults to active wave context when omitted). |
+| `contractsMd` | `string` | No | Optional proposed or active shared contracts markdown for review. |
+| `tasks` | `Array<object>` | No | Optional proposed task graph for `plan_critique`. |
+| `taskId` | `string` | No | Optional task ID to focus `stuck_diagnosis` on an active wave task. |
+| `context` | `string` | No | Optional extra error logs, verifier feedback, or repository notes. |
 
 ---
 

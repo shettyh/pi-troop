@@ -28,7 +28,7 @@ In any Git repo inside Pi, run `/troop <goal>` or chat naturally:
 - **Auto fast path** — Small tasks stay solo in Pi; parallelizable work fans out in isolated worktrees and lands safely.
 - **Steer in chat** — Adjust running tasks, check status or diffs, or undo the last wave.
 - **Live tree** — Press `↓` (empty editor) or `Alt+T` to browse agents, `Enter` for a live stream, `Esc` or `/back` to return.
-- **Zero-config models** — Inherits your active Pi model by default; override via `/troop models`.
+- **Zero-config models** — Inherits your active Pi model by default; override per role or opt into a stronger read-only `Advisor` (off by default) via `/troop models`.
 
 ## Commands
 
@@ -37,7 +37,7 @@ In any Git repo inside Pi, run `/troop <goal>` or chat naturally:
 | Command | Description |
 | --- | --- |
 | `/troop <goal>` | Start a wave or steer the active one. Bare `/troop` shows status or usage. |
-| `/troop models` | Pick models for `Scout`, `Verifier`, and `Workers` (`default`, `Easy`, `Medium`, `Hard`). |
+| `/troop models` | Pick models for `Default`, `Scout`, `Verifier`, `Workers` (`default`, `Easy`, `Medium`, `Hard`), and optional `Advisor` (off by default). |
 | `/troop stop` | Abort the active wave and clean up worktrees and branches. |
 
 See the **[Reference](https://github.com/shettyh/pi-troop/blob/main/docs/reference.md)** for tree controls, tiered routing, verification/landing, orchestrator tools, and storage.

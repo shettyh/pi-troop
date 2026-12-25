@@ -3,14 +3,20 @@ import {
   formatReviewLensesForPrompt,
   parseDiffReviewMetrics,
 } from "../review-policy.ts";
+import { formatAdvisorOutputInstructions } from "./schemas.ts";
 import type {
+  AdvisorAdvice,
   BlackboardEntry,
+  PauseReason,
   ProposedTask,
   ReviewLens,
   SwarmRun,
   TaskAttempt,
   TaskNode,
+  TaskRisk,
+  TroopTriageContext,
   VerifierVerdict,
+  WorkerDifficulty,
   WorkerRetryContext,
 } from "../types.ts";
 
@@ -214,6 +220,7 @@ export interface WorkerPromptInput {
   retryContext?: WorkerRetryContext;
   contractAmendedNote?: string;
   steeringNotes?: readonly string[];
+  advisorGuidance?: string;
 }
 
 function formatVerdictForPrompt(verdict: VerifierVerdict): string {
@@ -539,6 +546,13 @@ export function buildWorkerPrompt(input: WorkerPromptInput): string {
   );
   if (retrySection) sections.push(retrySection);
 
+  const advisorGuidanceSection = buildAdvisorGuidanceSection(
+    input.advisorGuidance ?? input.retryContext?.advisorGuidance,
+  );
+  if (advisorGuidanceSection) {
+    sections.push(advisorGuidanceSection);
+  }
+
   const steeringNotes = (input.steeringNotes ?? task.steeringNotes ?? [])
     .map((n) => n.trim())
     .filter((n) => n.length > 0);
@@ -839,5 +853,525 @@ export function buildScoutResearchPrompt(
     ].join("\n"),
   );
 
+  return sections.join("\n\n");
+}
+
+const MAX_ADVISOR_GUIDANCE_ITEMS = 8;
+const MAX_ADVISOR_HISTORY_ATTEMPTS = 6;
+
+/**
+ * Formats structured `AdvisorAdvice` (or pre-formatted guidance text) into a
+ * concise markdown section suitable for injecting into worker retry prompts.
+ * Returns `null` when guidance is absent or empty.
+ */
+export function buildAdvisorGuidanceSection(
+  advice: AdvisorAdvice | string | undefined,
+  opts?: { model?: string },
+): string | null {
+  if (advice === undefined) return null;
+
+  if (typeof advice === "string") {
+    const trimmed = advice.trim();
+    if (trimmed.length === 0) return null;
+    if (/^##\s+Advisor Guidance\b/i.test(trimmed)) {
+      return truncateText(trimmed, MAX_PROMPT_SNIPPET_CHARS);
+    }
+    const header = opts?.model?.trim()
+      ? `## Advisor Guidance (${opts.model.trim()})`
+      : "## Advisor Guidance (Tactical Retry Notes)";
+    return [
+      header,
+      "A read-only advisor diagnosed the prior failure(s). Apply this guidance strictly within your assigned `ownedPaths` and the frozen contract:",
+      truncateText(trimmed, MAX_PROMPT_SNIPPET_CHARS),
+    ].join("\n\n");
+  }
+
+  const summary = advice.summary.trim();
+  const rootCause = advice.rootCause?.trim();
+  const recommendations = advice.recommendations
+    .map((r) => r.trim())
+    .filter((r) => r.length > 0)
+    .slice(0, MAX_ADVISOR_GUIDANCE_ITEMS);
+  const contractGaps = (advice.contractGaps ?? [])
+    .map((g) => g.trim())
+    .filter((g) => g.length > 0)
+    .slice(0, MAX_ADVISOR_GUIDANCE_ITEMS);
+  const riskFlags = (advice.riskFlags ?? [])
+    .map((f) => f.trim())
+    .filter((f) => f.length > 0)
+    .slice(0, MAX_ADVISOR_GUIDANCE_ITEMS);
+
+  if (
+    !summary &&
+    !rootCause &&
+    recommendations.length === 0 &&
+    contractGaps.length === 0 &&
+    riskFlags.length === 0
+  ) {
+    return null;
+  }
+
+  const modelPrefix = opts?.model?.trim() ? `${opts.model.trim()}, ` : "";
+  const lines: string[] = [
+    `## Advisor Guidance (${modelPrefix}confidence: ${advice.confidence})`,
+    "A read-only advisor reviewed the prior failure(s). Use this tactical guidance alongside the frozen contract, acceptance criteria, and your strict `ownedPaths` scope:",
+  ];
+
+  if (summary) {
+    lines.push(`**Summary:** ${summary}`);
+  }
+  if (rootCause) {
+    lines.push(`**Root Cause:** ${rootCause}`);
+  }
+  if (recommendations.length > 0) {
+    lines.push(
+      `**Recommended Actions:**\n${recommendations.map((r, i) => `${i + 1}. ${r}`).join("\n")}`,
+    );
+  }
+  if (contractGaps.length > 0) {
+    lines.push(
+      `**Potential Contract Gaps (post \`contract_blocker\` if confirmed instead of hacking around them):**\n${contractGaps.map((g) => `- ${g}`).join("\n")}`,
+    );
+  }
+  if (riskFlags.length > 0) {
+    lines.push(
+      `**Watch Out For:**\n${riskFlags.map((f) => `- ${f}`).join("\n")}`,
+    );
+  }
+
+  return truncateText(lines.join("\n\n"), MAX_PROMPT_SNIPPET_CHARS);
+}
+
+export interface PlanCritiqueTaskInput {
+  id: string;
+  title: string;
+  phase?: string;
+  description: string;
+  dependsOn: readonly string[];
+  ownedPaths: readonly string[];
+  acceptanceCriteria: readonly string[];
+  verifyCommands?: readonly string[];
+  skipPerMergeVerify?: boolean;
+  skipVerifier?: boolean;
+  difficulty?: WorkerDifficulty;
+  risk?: TaskRisk;
+}
+
+export interface PlanCritiqueAdvisorPromptInput {
+  goal: string;
+  contractsMarkdown: string;
+  tasks: readonly PlanCritiqueTaskInput[];
+  subdirPrefix?: string;
+  perMergeVerifyCommands?: readonly string[];
+  finalVerifyCommands?: readonly string[];
+  focusQuestion?: string;
+  scoutSummary?: string;
+}
+
+export function buildPlanCritiqueAdvisorPrompt(
+  input: PlanCritiqueAdvisorPromptInput,
+): string {
+  const sections: string[] = [
+    "# Pre-Dispatch Plan & Contract Critique",
+    "Audit this proposed wave plan and frozen contract before workers launch. Use read-only tools (`read`, `grep`, `find`, `ls`) to verify key repository files, call sites, and types against the plan. Report only concrete, high-signal contract gaps, DAG/ownership hazards, and actionable plan improvements.",
+    `## Goal\n${input.goal.trim()}`,
+  ];
+
+  if (input.focusQuestion?.trim()) {
+    sections.push(`## Specific Focus Question\n${input.focusQuestion.trim()}`);
+  }
+
+  if (input.subdirPrefix?.trim()) {
+    sections.push(
+      `## Monorepo Subdirectory Context\nActive subdirectory prefix: \`${input.subdirPrefix.trim()}\`. Cite all paths as canonical repo-root-relative POSIX paths.`,
+    );
+  }
+
+  sections.push(
+    `## Proposed Frozen Contract\n${truncateText(input.contractsMarkdown.trim(), MAX_PROMPT_DIFF_CHARS)}`,
+  );
+
+  if (input.tasks.length > 0) {
+    const taskBlocks = input.tasks.map((task) => {
+      const deps =
+        task.dependsOn.length > 0 ? task.dependsOn.join(", ") : "none";
+      const meta: string[] = [];
+      if (task.phase) meta.push(`phase=${task.phase}`);
+      if (task.difficulty) meta.push(`difficulty=${task.difficulty}`);
+      if (task.risk) meta.push(`risk=${task.risk}`);
+      if (task.skipPerMergeVerify) meta.push("skipPerMergeVerify=true");
+      if (task.skipVerifier) meta.push("skipVerifier=true");
+      const metaSuffix = meta.length > 0 ? ` | ${meta.join(", ")}` : "";
+      const criteria = task.acceptanceCriteria
+        .map((c) => `  - ${c}`)
+        .join("\n");
+      const verifyLine =
+        task.verifyCommands && task.verifyCommands.length > 0
+          ? `\n  - verifyCommands: ${task.verifyCommands.map((c) => `\`${c}\``).join(", ")}`
+          : "";
+      return [
+        `- **${task.id}** — "${task.title}" | dependsOn: ${deps}${metaSuffix}`,
+        `  - ownedPaths: ${task.ownedPaths.map((p) => `\`${p}\``).join(", ")}`,
+        `  - description: ${truncateText(task.description.trim(), 1_200)}`,
+        `  - acceptanceCriteria:\n${criteria}${verifyLine}`,
+      ].join("\n");
+    });
+    sections.push(
+      `## Proposed Task DAG (${input.tasks.length} tasks)\n${taskBlocks.join("\n\n")}`,
+    );
+  } else {
+    sections.push("## Proposed Task DAG\n(No tasks supplied yet.)");
+  }
+
+  const verifyLines: string[] = [];
+  if (input.perMergeVerifyCommands && input.perMergeVerifyCommands.length > 0) {
+    verifyLines.push(
+      `- perMergeVerifyCommands: ${input.perMergeVerifyCommands.map((c) => `\`${c}\``).join(", ")}`,
+    );
+  }
+  if (input.finalVerifyCommands && input.finalVerifyCommands.length > 0) {
+    verifyLines.push(
+      `- finalVerifyCommands: ${input.finalVerifyCommands.map((c) => `\`${c}\``).join(", ")}`,
+    );
+  }
+  if (verifyLines.length > 0) {
+    sections.push(`## Planned Verification Commands\n${verifyLines.join("\n")}`);
+  }
+
+  if (input.scoutSummary?.trim()) {
+    sections.push(
+      `## Prior Scout Findings\n${truncateText(input.scoutSummary.trim(), MAX_PROMPT_SNIPPET_CHARS)}`,
+    );
+  }
+
+  sections.push(
+    [
+      "## Critique Checklist",
+      "- **Contract completeness**: Are exported symbol names, parameter orders, return types, error cases, and shared invariants unambiguous in `contracts.md`?",
+      "- **Ownership & hidden call sites**: Do any tasks miss required callers, barrel exports, or test files outside their `ownedPaths`? Flag concrete unowned call sites.",
+      "- **DAG dependencies & parallelism**: Are there missing `dependsOn` edges, overlapping concurrent edits, or unnecessary serialization?",
+      "- **Verification & breaking-refactor seams**: Are `skipPerMergeVerify` tasks safely paired with downstream repair tasks and full final checks?",
+      "- Put concrete `contracts.md` omissions/contradictions in `contractGaps`, integration/ownership hazards in `riskFlags`, and ordered plan edits in `recommendations`.",
+    ].join("\n"),
+  );
+
+  sections.push(formatAdvisorOutputInstructions("plan_critique"));
+  return sections.join("\n\n");
+}
+
+function formatAttemptHistoryEntry(attempt: TaskAttempt): string {
+  const metaParts: string[] = [
+    `attempt #${attempt.attempt}`,
+    attempt.outcome,
+    `contract v${attempt.contractVersion}`,
+  ];
+  if (attempt.difficulty) metaParts.push(`tier=${attempt.difficulty}`);
+  if (attempt.modelUsed) {
+    metaParts.push(
+      attempt.thinkingUsed
+        ? `model=${attempt.modelUsed}:${attempt.thinkingUsed}`
+        : `model=${attempt.modelUsed}`,
+    );
+  }
+  const lines: string[] = [
+    `- **${metaParts.join(" | ")}**`,
+    `  Summary: ${truncateText(attempt.summary.trim() || "(no summary)", 1_500)}`,
+  ];
+  if (attempt.verdict) {
+    const verdictText = formatVerdictForPrompt(attempt.verdict);
+    if (verdictText.trim().length > 0) {
+      lines.push(
+        `  Verifier verdict:\n${truncateText(verdictText, 2_000)
+          .split("\n")
+          .map((l) => `    ${l}`)
+          .join("\n")}`,
+      );
+    }
+  }
+  return lines.join("\n");
+}
+
+export interface StuckTaskAdvisorPromptInput {
+  run: SwarmRun;
+  task: TaskNode;
+  contractsMarkdown: string;
+  allTasks: readonly TaskNode[];
+  blackboardEntries: readonly BlackboardEntry[];
+  retryContext?: WorkerRetryContext;
+  diffText?: string;
+  subdirPrefix?: string;
+  focusQuestion?: string;
+}
+
+export function buildStuckTaskAdvisorPrompt(
+  input: StuckTaskAdvisorPromptInput,
+): string {
+  const { run, task, contractsMarkdown, allTasks, blackboardEntries } = input;
+  const sections: string[] = [
+    "# Stuck-Task Root-Cause Diagnosis & Tactical Retry Guidance",
+    "A worker task has failed repeatedly. Inspect the failure history, frozen contract, and relevant repository files (read-only via `read`, `grep`, `find`, `ls`) to pinpoint the exact root cause and produce concise, concrete, in-scope tactical guidance for the next worker retry.",
+    `## Goal\n${run.goal.trim()}`,
+    `## Frozen Contract (v${run.contractVersion})\n${truncateText(contractsMarkdown.trim(), MAX_PROMPT_DIFF_CHARS)}`,
+  ];
+
+  if (input.subdirPrefix?.trim()) {
+    sections.push(
+      `## Monorepo Subdirectory Context\nActive subdirectory prefix: \`${input.subdirPrefix.trim()}\`. All paths are canonical repo-root-relative POSIX paths.`,
+    );
+  }
+
+  const taskBlock = [
+    `## Stuck Task: ${task.id} — ${task.title}`,
+    task.description.trim(),
+    `### Owned Paths (Strict Worker Scope)\n${task.ownedPaths.map((p) => `- \`${p}\``).join("\n")}`,
+    `### Acceptance Criteria\n${task.acceptanceCriteria.map((c) => `- ${c}`).join("\n")}`,
+    `### Task State\n- status: ${task.status}\n- attempts recorded: ${task.attempts.length}\n- skipPerMergeVerify: ${Boolean(task.skipPerMergeVerify)}`,
+  ];
+  sections.push(taskBlock.join("\n\n"));
+
+  const recentAttempts = task.attempts.slice(-MAX_ADVISOR_HISTORY_ATTEMPTS);
+  if (recentAttempts.length > 0) {
+    sections.push(
+      `## Attempt Failure History\n${recentAttempts.map(formatAttemptHistoryEntry).join("\n")}`,
+    );
+  }
+
+  if (input.retryContext) {
+    const rc = input.retryContext;
+    const evidence: string[] = [];
+    if (rc.failedCommand) {
+      const code =
+        rc.exitCode !== undefined ? ` (exit code ${rc.exitCode})` : "";
+      evidence.push(`- Failing command: \`${rc.failedCommand}\`${code}`);
+    }
+    if (rc.commandOutput?.trim()) {
+      evidence.push(
+        `- Command output:\n\`\`\`\n${truncateText(rc.commandOutput.trim(), MAX_PROMPT_SNIPPET_CHARS)}\n\`\`\``,
+      );
+    }
+    if (rc.violatingPaths && rc.violatingPaths.length > 0) {
+      evidence.push(
+        `- Out-of-scope violating paths: ${rc.violatingPaths.map((p) => `\`${p}\``).join(", ")}`,
+      );
+    }
+    if (rc.conflictingPaths && rc.conflictingPaths.length > 0) {
+      evidence.push(
+        `- Conflicting paths: ${rc.conflictingPaths.map((p) => `\`${p}\``).join(", ")}`,
+      );
+    }
+    if (rc.conflictDiff?.trim()) {
+      evidence.push(
+        `- Conflict hunks:\n\`\`\`\n${truncateText(rc.conflictDiff.trim(), MAX_PROMPT_SNIPPET_CHARS)}\n\`\`\``,
+      );
+    }
+    if (rc.dirtyPaths && rc.dirtyPaths.length > 0) {
+      evidence.push(
+        `- Unexpected dirty paths: ${rc.dirtyPaths.map((p) => `\`${p}\``).join(", ")}`,
+      );
+    }
+    if (rc.diffSummary?.trim()) {
+      evidence.push(
+        `- Candidate diff summary:\n\`\`\`\n${truncateText(rc.diffSummary.trim(), MAX_PROMPT_SNIPPET_CHARS)}\n\`\`\``,
+      );
+    }
+    if (evidence.length > 0) {
+      sections.push(`## Latest Failure Evidence\n${evidence.join("\n\n")}`);
+    }
+  }
+
+  if (input.diffText?.trim()) {
+    sections.push(
+      `## Candidate / Current Diff\n\`\`\`diff\n${truncateText(input.diffText.trim(), MAX_PROMPT_DIFF_CHARS)}\n\`\`\``,
+    );
+  }
+
+  if (allTasks.length > 0) {
+    sections.push(
+      `## Task DAG & Ownership Map (Worker Cannot Edit Sibling Files)\n${allTasks.map((t) => formatTaskSummaryLine(t)).join("\n")}`,
+    );
+  }
+
+  const visibleEntries = blackboardEntries
+    .filter((e) => e.status !== "discarded")
+    .slice(-MAX_PROMPT_BLACKBOARD_ENTRIES);
+  if (visibleEntries.length > 0) {
+    sections.push(
+      `## Relevant Blackboard Entries\n${formatBlackboardLines(visibleEntries, true).join("\n")}`,
+    );
+  }
+
+  if (input.focusQuestion?.trim()) {
+    sections.push(`## Specific Focus Question\n${input.focusQuestion.trim()}`);
+  }
+
+  sections.push(
+    [
+      "## Diagnostic Guardrails",
+      "- Identify the concrete technical `rootCause` (not just restating the error message).",
+      "- Keep `recommendations` directly executable by the retry worker strictly inside `task.ownedPaths` (referencing exact files, symbols, and checks).",
+      "- NEVER advise the worker to edit unowned sibling files. If an out-of-scope edit is genuinely required, advise calling `troop_propose_task` or record the issue under `contractGaps` / `riskFlags`.",
+      "- If `contracts.md` contains an actual contradiction or omission blocking a valid fix, document it clearly in `contractGaps`.",
+    ].join("\n"),
+  );
+
+  sections.push(formatAdvisorOutputInstructions("stuck_diagnosis"));
+  return sections.join("\n\n");
+}
+
+export interface TriageAdvisorPromptInput {
+  run: SwarmRun;
+  tasks: readonly TaskNode[];
+  contractsMarkdown: string;
+  blackboardEntries: readonly BlackboardEntry[];
+  pauseReason?: PauseReason;
+  triageContext?: TroopTriageContext;
+  pendingProposals?: readonly ProposedTask[];
+  lastDiagnostic?: string;
+  diffStat?: string;
+  subdirPrefix?: string;
+  focusQuestion?: string;
+}
+
+export function buildTriageAdvisorPrompt(
+  input: TriageAdvisorPromptInput,
+): string {
+  const { run, tasks, contractsMarkdown, blackboardEntries } = input;
+  const pauseReason =
+    input.pauseReason ?? input.triageContext?.pauseReason ?? run.pauseReason;
+  const sections: string[] = [
+    "# Cross-Task Pause Triage & Recovery Counsel",
+    "The swarm run is paused and needs cross-task triage counsel for the main-window orchestrator. Inspect relevant integrated files, contracts, and failure evidence (read-only via `read`, `grep`, `find`, `ls`) and recommend the minimal, safest recovery plan (contract amendment, targeted DAG mutations via `troop_update`, proposal resolution, or user escalation).",
+  ];
+
+  const overviewLines: string[] = [
+    `- Run ID: \`${run.id}\``,
+    `- Goal: ${run.goal.trim()}`,
+    `- Status: \`${run.status}\``,
+    ...(pauseReason ? [`- Pause Reason: \`${pauseReason}\``] : []),
+    `- Contract Version: v${run.contractVersion}`,
+    `- Integration Tip: \`${run.expectedIntegrationSha}\``,
+  ];
+  if (input.triageContext) {
+    const tc = input.triageContext;
+    overviewLines.push(
+      `- Auto-remediations: ${tc.remediationsUsed}/${tc.maxAutoRemediations} (${tc.remediationsRemaining} remaining)`,
+      `- Auto-amendments: ${tc.amendmentsUsed}/${tc.maxAutoAmendments} (${tc.amendmentsRemaining} remaining)`,
+      `- Stagnated: ${tc.stagnated}`,
+      `- Human Decision Required: ${tc.humanDecisionRequired}`,
+    );
+    if (tc.failureSignature) {
+      overviewLines.push(`- Failure Signature: \`${tc.failureSignature}\``);
+    }
+  }
+  sections.push(`## Run Overview & Pause State\n${overviewLines.join("\n")}`);
+
+  if (input.focusQuestion?.trim()) {
+    sections.push(`## Specific Focus Question\n${input.focusQuestion.trim()}`);
+  }
+
+  if (input.subdirPrefix?.trim()) {
+    sections.push(
+      `## Monorepo Subdirectory Context\nActive subdirectory prefix: \`${input.subdirPrefix.trim()}\`. Cite all paths as canonical repo-root-relative POSIX paths.`,
+    );
+  }
+
+  sections.push(
+    `## Frozen Contract (v${run.contractVersion})\n${truncateText(contractsMarkdown.trim(), MAX_PROMPT_DIFF_CHARS)}`,
+  );
+
+  if (tasks.length > 0) {
+    const taskLines = tasks.map((t) => formatTaskSummaryLine(t, true));
+    sections.push(
+      `## Task DAG Status (${tasks.length} tasks)\n${taskLines.join("\n")}`,
+    );
+
+    const troubledTasks = tasks.filter(
+      (t) =>
+        t.status === "failed" ||
+        t.status === "blocked" ||
+        t.attempts.some((a) => isFailureOutcome(a.outcome) || a.outcome === "contract_blocked"),
+    );
+    if (troubledTasks.length > 0) {
+      const diagBlocks = troubledTasks.map((t) => {
+        const recent = t.attempts.slice(-3);
+        const attemptsText =
+          recent.length > 0
+            ? recent.map(formatAttemptHistoryEntry).join("\n")
+            : "- (no attempts recorded)";
+        return `### Task \`${t.id}\` [${t.status}] — ${t.title}\n${attemptsText}`;
+      });
+      sections.push(
+        `## Task Failure & Blocker Diagnostics\n${diagBlocks.join("\n\n")}`,
+      );
+    }
+  }
+
+  if (input.triageContext && input.triageContext.failedTasks.length > 0) {
+    const failedSummary = input.triageContext.failedTasks
+      .map(
+        (ft) =>
+          `- \`${ft.id}\` ("${ft.title}")${ft.lastAttemptOutcome ? ` [${ft.lastAttemptOutcome}]` : ""}: ${truncateText(ft.reason, 800)}`,
+      )
+      .join("\n");
+    sections.push(`## Triage Failed Task Summary\n${failedSummary}`);
+  }
+
+  const blockerMap = new Map<string, BlackboardEntry>();
+  for (const entry of input.triageContext?.pendingContractBlockers ?? []) {
+    blockerMap.set(entry.id, entry);
+  }
+  for (const entry of blackboardEntries) {
+    if (entry.kind === "contract_blocker" && entry.status !== "discarded") {
+      blockerMap.set(entry.id, entry);
+    }
+  }
+  if (blockerMap.size > 0) {
+    sections.push(
+      `## Pending Contract Blockers\n${formatBlackboardLines([...blockerMap.values()], true).join("\n")}`,
+    );
+  }
+
+  const pendingProposals = (input.pendingProposals ?? []).filter(
+    (p) => p.status === "pending",
+  );
+  if (pendingProposals.length > 0) {
+    sections.push(
+      `## Pending Task Proposals\n${pendingProposals.map(formatProposalForVerifier).join("\n")}`,
+    );
+  }
+
+  const diagnostic =
+    input.lastDiagnostic?.trim() || input.triageContext?.diagnostic?.trim();
+  if (diagnostic) {
+    sections.push(
+      `## Latest Run / Final-Verify Diagnostic\n\`\`\`\n${truncateText(diagnostic, MAX_PROMPT_SNIPPET_CHARS)}\n\`\`\``,
+    );
+  }
+
+  if (input.diffStat?.trim()) {
+    sections.push(
+      `## Integrated Diff Stat (${run.baseCommit}..${run.expectedIntegrationSha})\n\`\`\`text\n${truncateText(input.diffStat.trim(), MAX_PROMPT_SNIPPET_CHARS)}\n\`\`\``,
+    );
+  }
+
+  const visibleEntries = blackboardEntries
+    .filter((e) => e.status !== "discarded")
+    .slice(-MAX_PROMPT_BLACKBOARD_ENTRIES);
+  if (visibleEntries.length > 0) {
+    sections.push(
+      `## Recent Blackboard Entries\n${formatBlackboardLines(visibleEntries, true).join("\n")}`,
+    );
+  }
+
+  sections.push(
+    [
+      "## Triage Counsel Guidelines",
+      "- Distinguish clearly between: (1) a `contracts.md` flaw/omission requiring an amendment (`contractGaps`), (2) a task-scoped or upstream bug fixable via targeted `troop_update` retry/edit/follow-up task, and (3) a genuine product/architecture ambiguity requiring user input.",
+      "- Reference exact task IDs, canonical repo-relative file paths, and minimal blast-radius actions in `recommendations`.",
+      "- Call out regression, cascading-reset, or stagnation risks in `riskFlags`.",
+    ].join("\n"),
+  );
+
+  sections.push(formatAdvisorOutputInstructions("triage_counsel"));
   return sections.join("\n\n");
 }

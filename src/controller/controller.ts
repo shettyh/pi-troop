@@ -1,8 +1,12 @@
+import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import {
+  DEFAULT_MAX_ADVISOR_CALLS_PER_RUN,
+  VALID_ROLES,
   assertValidId,
   generateRunId,
+  resolveAdvisorModel,
   resolveRunConfig,
   sha256,
 } from "../config.ts";
@@ -17,27 +21,44 @@ import {
 import { formatDurationMs } from "../format-utils.ts";
 import { writeFileAtomic } from "../io.ts";
 import {
+  ADVISOR_ADVICE_JSON_SCHEMA,
+  buildAdvisorGuidanceSection,
+  buildPlanCritiqueAdvisorPrompt,
+  buildStuckTaskAdvisorPrompt,
+  buildTriageAdvisorPrompt,
+  formatAdvisorOutputInstructions,
+  parseAdvisorAdvice,
+  type PlanCritiqueTaskInput,
+} from "../prompts.ts";
+import {
   arbitrateDeferredProposals,
   buildProposalDiagnostics,
   type ProposalArbitrationResult,
 } from "../proposals.ts";
 import { updateRepoMemoryFromRun } from "../repo-memory.ts";
 import { TroopStore, findActiveRun, getRunDir, isRunTerminal } from "../store.ts";
+import { resolveTaskByRef } from "../task-lookup.ts";
 import type {
+  AdvisorAdvice,
+  AdvisorConsultationMode,
+  AdvisorRecord,
   BlackboardEntry,
   BudgetState,
+  ModelThinkingSpec,
   PauseReason,
   ProposalSpliceDiagnostics,
   ProposalStatus,
   RunConfig,
   RunUsage,
   RunnerAdapter,
+  SpawnRequest,
   SteerTaskResult,
   SwarmRun,
   TaskInspection,
   TaskNode,
   TroopCompletionSummary,
   TroopEvent,
+  TroopRole,
   TroopStatusSnapshot,
   TroopTriageContext,
   UndoApplyResult,
@@ -88,7 +109,9 @@ import {
   checkCeilingsLocked,
   dispatchReadyTasksLocked,
   handleWorkerTerminalEvent,
+  modelSpecsEqual,
   recordWorkerInterruptedLocked,
+  type StuckTaskAdvisorRequest,
 } from "./worker-lifecycle.ts";
 
 const LAST_DIAGNOSTIC_FILENAME = "last-diagnostic.txt";
@@ -102,6 +125,78 @@ const HUMAN_CHECKPOINT_PAUSE_REASONS: ReadonlySet<PauseReason> = new Set([
   "setup_required",
   "integrity_error",
 ]);
+const RECOVERABLE_TRIAGE_ADVISOR_PAUSE_REASONS: ReadonlySet<PauseReason> =
+  new Set([
+    "contract_amendment",
+    "verifier_escalation",
+    "final_verify_failed",
+    "task_failed",
+  ]);
+const RECENT_ADVISOR_RECORDS_LIMIT = 12;
+
+export interface ConsultAdvisorInput {
+  mode: AdvisorConsultationMode;
+  goal?: string;
+  question?: string;
+  contractsMd?: string;
+  tasks?: readonly PlanCritiqueTaskInput[];
+  taskId?: string;
+  context?: string;
+  perMergeVerifyCommands?: readonly string[];
+  finalVerifyCommands?: readonly string[];
+  advisorModelOverride?: ModelThinkingSpec;
+  signal?: AbortSignal;
+}
+
+export interface ConsultAdvisorResult {
+  ok: boolean;
+  disabled?: boolean;
+  skippedReason?: "advisor_off" | "maxBudgetUsd" | "spawn_ceiling" | "closed";
+  requestId?: string;
+  mode: AdvisorConsultationMode;
+  taskId?: string;
+  model?: string;
+  thinking?: string;
+  advice?: AdvisorAdvice;
+  record?: AdvisorRecord;
+  error?: string;
+  durationMs?: number;
+  usage?: RunUsage;
+}
+
+function formatAdvisorModelSpec(spec: ModelThinkingSpec): string {
+  return spec.thinking ? `${spec.model}:${spec.thinking}` : spec.model;
+}
+
+function formatAdvisorModeLabel(mode: AdvisorConsultationMode): string {
+  if (mode === "plan_critique") return "plan critique";
+  if (mode === "stuck_diagnosis") return "stuck diagnosis";
+  return "triage counsel";
+}
+
+function combineAbortSignals(
+  a: AbortSignal,
+  b: AbortSignal | undefined,
+): { signal: AbortSignal; cleanup: () => void } {
+  if (!b) {
+    return { signal: a, cleanup: () => {} };
+  }
+  const ac = new AbortController();
+  if (a.aborted || b.aborted) {
+    ac.abort();
+    return { signal: ac.signal, cleanup: () => {} };
+  }
+  const onAbort = () => ac.abort();
+  a.addEventListener("abort", onAbort, { once: true });
+  b.addEventListener("abort", onAbort, { once: true });
+  return {
+    signal: ac.signal,
+    cleanup: () => {
+      a.removeEventListener("abort", onAbort);
+      b.removeEventListener("abort", onAbort);
+    },
+  };
+}
 
 function computeFailureSignature(
   kind: string,
@@ -150,6 +245,11 @@ export class TroopController {
   private lastEscalation?: EscalationContext;
   private readonly consecutiveVerifierErrorTasks = new Set<string>();
   private readonly stoppingTaskIds = new Set<string>();
+  private readonly advisingTaskIds = new Set<string>();
+  private readonly activeAdvisorPromises = new Set<Promise<void>>();
+  private sessionModel?: ModelThinkingSpec;
+  private triageAdvisorPromise: Promise<void> | null = null;
+  private lastTriageAdvisorPauseSignature?: string;
 
   private mergeLanePromise: Promise<void> | null = null;
   private finalVerifyPromise: Promise<void> | null = null;
@@ -163,7 +263,7 @@ export class TroopController {
     runId: string,
     store: TroopStore,
     worktree: WorktreeManager,
-    opts: TroopControllerOptions,
+    opts: TroopControllerOptions & { sessionModel?: ModelThinkingSpec },
   ) {
     this.runId = runId;
     this.repoRoot = worktree.repoRoot;
@@ -173,6 +273,7 @@ export class TroopController {
     this.onStateChange = opts.onStateChange;
     this.onAlert = opts.onAlert;
     this.onAgentTelemetry = opts.onAgentTelemetry;
+    this.sessionModel = opts.sessionModel;
     this.verifierRetryBackoffMs =
       typeof opts.verifierRetryBackoffMs === "number" &&
       Number.isFinite(opts.verifierRetryBackoffMs) &&
@@ -330,7 +431,12 @@ export class TroopController {
         return runIds;
       },
       isMergeLaneActive: () => this.mergeLanePromise !== null,
-      getExtraHeldTaskIds: () => this.stoppingTaskIds,
+      getExtraHeldTaskIds: () => {
+        if (this.advisingTaskIds.size === 0) return this.stoppingTaskIds;
+        const merged = new Set(this.stoppingTaskIds);
+        for (const id of this.advisingTaskIds) merged.add(id);
+        return merged;
+      },
       markTaskStopping: (taskId) => {
         this.stoppingTaskIds.add(taskId);
       },
@@ -369,7 +475,7 @@ export class TroopController {
 
   static async createFromPlan(
     plan: CreateFromPlanInput,
-    opts: CreateFromPlanOptions,
+    opts: CreateFromPlanOptions & { sessionModel?: ModelThinkingSpec },
   ): Promise<TroopController> {
     if (!plan || typeof plan !== "object" || Array.isArray(plan)) {
       throw new Error("Plan must be an object with goal, contractsMarkdown, and tasks");
@@ -611,7 +717,7 @@ export class TroopController {
   }
 
   static async openActive(
-    opts: TroopControllerOptions,
+    opts: TroopControllerOptions & { sessionModel?: ModelThinkingSpec },
   ): Promise<TroopController | null> {
     const worktree = await TroopController.resolveWorktreeManager(opts);
     const active = findActiveRun(worktree.repoRoot);
@@ -624,7 +730,7 @@ export class TroopController {
 
   static async openRun(
     runId: string,
-    opts: TroopControllerOptions,
+    opts: TroopControllerOptions & { sessionModel?: ModelThinkingSpec },
   ): Promise<TroopController> {
     assertValidId(runId, "runId");
     const worktree = await TroopController.resolveWorktreeManager(opts);
@@ -644,12 +750,25 @@ export class TroopController {
     return controller;
   }
 
+  setSessionModel(spec: ModelThinkingSpec | undefined): void {
+    this.sessionModel = spec
+      ? {
+          model: spec.model,
+          ...(spec.thinking !== undefined ? { thinking: spec.thinking } : {}),
+        }
+      : undefined;
+  }
+
   // -------------------------------------------------------------------------
   // Atomic Live-DAG Mutations & Blackboard
   // -------------------------------------------------------------------------
 
-  mutateDag(mutation: MutateDagInput): Promise<MutateDagResult> {
-    return mutateDagImpl(this.host, mutation);
+  async mutateDag(mutation: MutateDagInput): Promise<MutateDagResult> {
+    const res = await mutateDagImpl(this.host, mutation);
+    if (res.ok && res.resumed && !mutation.isAutonomousTurn) {
+      this.lastTriageAdvisorPauseSignature = undefined;
+    }
+    return res;
   }
 
   getBlackboard(opts?: { taskId?: string; limit?: number }): BlackboardEntry[] {
@@ -675,6 +794,9 @@ export class TroopController {
       const run = this.requireRun();
       if (run.status !== "running") {
         this.maybeResolveSettled(run);
+        return;
+      }
+      if (this.triageAdvisorPromise) {
         return;
       }
 
@@ -777,7 +899,10 @@ export class TroopController {
           }
         }
 
-        await dispatchReadyTasksLocked(this.host);
+        await dispatchReadyTasksLocked(this.host, {
+          getSessionModel: () => this.sessionModel,
+          startStuckTaskAdvisor: (req) => this.startStuckTaskAdvisorLocked(req),
+        });
       }
 
       // 2. Check drain completion or quiescence.
@@ -794,7 +919,9 @@ export class TroopController {
           activeWorkerCount === 0 &&
           verifyingCount === 0 &&
           !this.mergeLanePromise &&
-          !this.finalVerifyPromise
+          !this.finalVerifyPromise &&
+          !this.triageAdvisorPromise &&
+          this.activeAdvisorPromises.size === 0
         ) {
           const reason = this.pendingDrainPauseReason;
           this.pendingDrainPauseReason = null;
@@ -813,6 +940,8 @@ export class TroopController {
         verifyingCount === 0 &&
         !this.mergeLanePromise &&
         !this.finalVerifyPromise &&
+        !this.triageAdvisorPromise &&
+        this.activeAdvisorPromises.size === 0 &&
         mergeEligibleCount === 0
       ) {
         const actionablePendingProposals = this.store
@@ -905,7 +1034,11 @@ export class TroopController {
         }
 
         const anyReady = afterTasks.some((t) => t.status === "ready");
-        if (!anyReady && this.stoppingTaskIds.size === 0) {
+        if (
+          !anyReady &&
+          this.stoppingTaskIds.size === 0 &&
+          this.advisingTaskIds.size === 0
+        ) {
           const stuckTasks = nonSkipped.filter(
             (t) => t.status !== "integrated",
           );
@@ -928,7 +1061,9 @@ export class TroopController {
       this.closed ||
       (isSettledRunStatus(run.status) &&
         !this.mergeLanePromise &&
-        !this.finalVerifyPromise)
+        !this.finalVerifyPromise &&
+        !this.triageAdvisorPromise &&
+        this.activeAdvisorPromises.size === 0)
     ) {
       return Promise.resolve(run);
     }
@@ -987,7 +1122,9 @@ export class TroopController {
       if (
         activeCount === 0 &&
         !this.mergeLanePromise &&
-        !this.finalVerifyPromise
+        !this.finalVerifyPromise &&
+        !this.triageAdvisorPromise &&
+        this.activeAdvisorPromises.size === 0
       ) {
         const pending = this.pendingDrainPauseReason ?? reason;
         this.pendingDrainPauseReason = null;
@@ -1104,6 +1241,7 @@ export class TroopController {
       }
 
       this.pendingDrainPauseReason = null;
+      this.lastTriageAdvisorPauseSignature = undefined;
       this.verifyAbortController = new AbortController();
       this.consecutiveVerifierErrorTasks.clear();
       this.clearLastDiagnostic();
@@ -1711,6 +1849,11 @@ export class TroopController {
     const activeWorkerActivities = this.sessions.getActiveWorkerActivities();
     const activeVerifierActivities =
       this.sessions.getActiveVerifierActivities();
+    const activeAdvisorActivities = this.sessions.getActiveAdvisorActivities();
+    const advisorCalls = run.advisorCallsUsed ?? 0;
+    const recentAdvisorRecords = this.store.listAdvisorRecords({
+      limit: RECENT_ADVISOR_RECORDS_LIMIT,
+    });
     const activeVerifyingTaskId = tasks.find(
       (t) => t.status === "verifying",
     )?.id;
@@ -1733,6 +1876,11 @@ export class TroopController {
       ...(Object.keys(activeVerifierActivities).length > 0
         ? { activeVerifierActivities }
         : {}),
+      ...(Object.keys(activeAdvisorActivities).length > 0
+        ? { activeAdvisorActivities }
+        : {}),
+      ...(advisorCalls > 0 ? { advisorCalls } : {}),
+      ...(recentAdvisorRecords.length > 0 ? { recentAdvisorRecords } : {}),
       ...(lastDiagnostic !== undefined ? { lastDiagnostic } : {}),
       ...(activeVerifyingTaskId !== undefined
         ? { activeVerifyingTaskId }
@@ -1986,9 +2134,15 @@ export class TroopController {
         costUsd: costDelta,
       };
 
+      const auditRole: TroopRole = (
+        VALID_ROLES as readonly string[]
+      ).includes(trimmedSource)
+        ? (trimmedSource as TroopRole)
+        : "troop-scout";
+
       this.appendAudit({
         type: "budget_updated",
-        role: "troop-scout",
+        role: auditRole,
         runnerRunId: trimmedSource,
         usage: auditUsage,
         totalBudget: updated.budget,
@@ -2023,9 +2177,12 @@ export class TroopController {
     await this.bridgeHost.uninstall();
 
     await Promise.allSettled(
-      [this.mergeLanePromise, this.finalVerifyPromise].filter(
-        Boolean,
-      ) as Promise<void>[],
+      [
+        this.mergeLanePromise,
+        this.finalVerifyPromise,
+        this.triageAdvisorPromise,
+        ...this.activeAdvisorPromises,
+      ].filter(Boolean) as Promise<void>[],
     );
     await this.lockChain.catch(() => {});
     if (this.settledWaiters.length > 0) {
@@ -2089,7 +2246,9 @@ export class TroopController {
     if (
       activeCount === 0 &&
       !this.mergeLanePromise &&
-      !this.finalVerifyPromise
+      !this.finalVerifyPromise &&
+      !this.triageAdvisorPromise &&
+      this.activeAdvisorPromises.size === 0
     ) {
       const pendingReason = this.pendingDrainPauseReason;
       this.pendingDrainPauseReason = null;
@@ -2097,7 +2256,7 @@ export class TroopController {
     }
   }
 
-  private transitionToPausedLocked(reason: PauseReason): void {
+  private commitTransitionToPausedLocked(reason: PauseReason): void {
     const current = this.requireRun();
     if (isRunTerminal(current.status)) return;
     if (current.status === "paused" && current.pauseReason === reason) {
@@ -2115,11 +2274,26 @@ export class TroopController {
     this.maybeResolveSettled(updated);
   }
 
+  private transitionToPausedLocked(reason: PauseReason): void {
+    const current = this.requireRun();
+    if (isRunTerminal(current.status)) return;
+    if (current.status === "paused" && current.pauseReason === reason) {
+      this.maybeResolveSettled(current);
+      return;
+    }
+    if (this.maybeStartTriageCounselBeforePauseLocked(current, reason)) {
+      return;
+    }
+    this.commitTransitionToPausedLocked(reason);
+  }
+
   private maybeResolveSettled(run: SwarmRun): void {
     if (
       !isSettledRunStatus(run.status) ||
       this.mergeLanePromise ||
       this.finalVerifyPromise ||
+      this.triageAdvisorPromise ||
+      this.activeAdvisorPromises.size > 0 ||
       this.settledWaiters.length === 0
     ) {
       return;
@@ -2127,6 +2301,927 @@ export class TroopController {
     const waiters = this.settledWaiters;
     this.settledWaiters = [];
     for (const resolve of waiters) resolve(run);
+  }
+
+  // -------------------------------------------------------------------------
+  // Advisor Consultation (On-Demand + Automatic Stuck Diagnosis & Triage)
+  // -------------------------------------------------------------------------
+
+  private async resolveDelegationUsage(
+    event: { runId?: string; usage?: RunUsage },
+  ): Promise<RunUsage | undefined> {
+    if (event.usage) return event.usage;
+    if (!event.runId) return undefined;
+    try {
+      const status = await this.runner.status(event.runId);
+      return status.usage;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private resolveAdvisorCwd(
+    mode: AdvisorConsultationMode,
+    task?: TaskNode,
+    run?: SwarmRun,
+  ): string {
+    if (
+      mode === "stuck_diagnosis" &&
+      task?.worktreePath &&
+      existsSync(task.worktreePath)
+    ) {
+      return task.worktreePath;
+    }
+    if (mode === "triage_counsel" && run && run.expectedIntegrationSha !== run.baseCommit) {
+      const verifyWt = this.worktree.verifyWorktreePath(this.runId);
+      if (existsSync(verifyWt)) {
+        return verifyWt;
+      }
+    }
+    return this.repoRoot;
+  }
+
+  async consultAdvisor(
+    input: ConsultAdvisorInput,
+  ): Promise<ConsultAdvisorResult> {
+    if (this.closed) {
+      return {
+        ok: false,
+        skippedReason: "closed",
+        mode: input.mode,
+        error: "Controller is closed.",
+      };
+    }
+
+    const prep = await this.withLock(async () => {
+      if (this.closed) {
+        return { kind: "closed" as const };
+      }
+      const run = this.requireRun();
+      const advisorSpec =
+        resolveAdvisorModel(run.config) ?? input.advisorModelOverride;
+      if (!advisorSpec) {
+        return { kind: "disabled" as const };
+      }
+      const ceiling = checkCeilingsLocked(run);
+      if (ceiling) {
+        return {
+          kind: "ceiling" as const,
+          ceiling,
+          run,
+        };
+      }
+
+      const tasks = this.store.listTasks();
+      const contractsMarkdown = existsSync(this.store.contractsPath)
+        ? readFileSync(this.store.contractsPath, "utf8")
+        : "";
+      const blackboardEntries = this.store.readBlackboard({
+        includeProvisional: true,
+      });
+      const pendingProposals = this.store.listProposals({ status: "pending" });
+
+      let targetTask: TaskNode | undefined;
+      if (input.taskId?.trim()) {
+        const resolved = resolveTaskByRef(tasks, input.taskId.trim());
+        if (!resolved.ok) {
+          throw new Error(resolved.error);
+        }
+        targetTask = resolved.task;
+      } else if (input.mode === "stuck_diagnosis") {
+        targetTask =
+          tasks.find((t) => t.status === "failed") ??
+          tasks.find((t) => t.status === "running") ??
+          tasks.find((t) => t.attempts.length > 0);
+      }
+
+      const retryContext = targetTask
+        ? this.store.getTaskRetryContext(targetTask.id)
+        : undefined;
+      const triageContext = this.computeTriageContext(run, tasks);
+
+      const requestId = randomUUID();
+      const startedAt = nowIso();
+      const runningRecord: AdvisorRecord = {
+        requestId,
+        mode: input.mode,
+        ...(targetTask ? { taskId: targetTask.id } : {}),
+        status: "running",
+        model: advisorSpec.model,
+        ...(advisorSpec.thinking ? { thinking: advisorSpec.thinking } : {}),
+        startedAt,
+      };
+
+      this.store.transaction(() => {
+        this.store.updateRun({
+          advisorCallsUsed: (run.advisorCallsUsed ?? 0) + 1,
+        });
+        this.store.addBudgetUsage(undefined, true);
+        this.store.upsertAdvisorRecord(runningRecord);
+      });
+
+      this.appendAudit({
+        type: "advisor_started",
+        requestId,
+        mode: input.mode,
+        ...(targetTask ? { taskId: targetTask.id } : {}),
+        model: advisorSpec.model,
+        ...(advisorSpec.thinking ? { thinking: advisorSpec.thinking } : {}),
+      });
+      this.emitStateChange();
+
+      return {
+        kind: "ready" as const,
+        run,
+        advisorSpec,
+        tasks,
+        targetTask,
+        contractsMarkdown,
+        blackboardEntries,
+        pendingProposals,
+        retryContext,
+        triageContext,
+        requestId,
+        runningRecord,
+        verifySignal: this.verifyAbortController.signal,
+      };
+    });
+
+    if (prep.kind === "closed") {
+      return {
+        ok: false,
+        skippedReason: "closed",
+        mode: input.mode,
+        error: "Controller is closed.",
+      };
+    }
+    if (prep.kind === "disabled") {
+      return {
+        ok: true,
+        disabled: true,
+        skippedReason: "advisor_off",
+        mode: input.mode,
+      };
+    }
+    if (prep.kind === "ceiling") {
+      const msg =
+        prep.ceiling === "budget_exceeded"
+          ? `Advisor skipped: maxBudgetUsd (${prep.run.config.maxBudgetUsd}) ceiling reached ($${prep.run.budget.estimatedCostUsd.toFixed(4)} spent).`
+          : `Advisor skipped: maxTotalSpawns (${prep.run.config.maxTotalSpawns}) ceiling reached (${prep.run.budget.spawnsUsed} spawns used).`;
+      return {
+        ok: false,
+        skippedReason:
+          prep.ceiling === "budget_exceeded" ? "maxBudgetUsd" : "spawn_ceiling",
+        mode: input.mode,
+        error: msg,
+      };
+    }
+
+    const startMs = Date.now();
+    const {
+      run,
+      advisorSpec,
+      tasks,
+      targetTask,
+      contractsMarkdown,
+      blackboardEntries,
+      pendingProposals,
+      retryContext,
+      triageContext,
+      requestId,
+      runningRecord,
+      verifySignal,
+    } = prep;
+
+    let prompt: string;
+    if (input.mode === "plan_critique") {
+      const critiqueTasks: PlanCritiqueTaskInput[] = input.tasks
+        ? [...input.tasks]
+        : tasks.map((t) => ({
+            id: t.id,
+            title: t.title,
+            ...(t.phase ? { phase: t.phase } : {}),
+            description: t.description,
+            dependsOn: t.dependsOn,
+            ownedPaths: t.ownedPaths,
+            acceptanceCriteria: t.acceptanceCriteria,
+            ...(t.verifyCommands ? { verifyCommands: t.verifyCommands } : {}),
+            ...(t.skipPerMergeVerify
+              ? { skipPerMergeVerify: t.skipPerMergeVerify }
+              : {}),
+            ...(t.skipVerifier ? { skipVerifier: t.skipVerifier } : {}),
+            ...(t.difficulty ? { difficulty: t.difficulty } : {}),
+            ...(t.risk ? { risk: t.risk } : {}),
+          }));
+      prompt = buildPlanCritiqueAdvisorPrompt({
+        goal: input.goal?.trim() || run.goal,
+        contractsMarkdown: input.contractsMd?.trim() || contractsMarkdown,
+        tasks: critiqueTasks,
+        subdirPrefix: this.worktree.subdirPrefix,
+        perMergeVerifyCommands:
+          input.perMergeVerifyCommands ?? run.config.perMergeVerifyCommands,
+        finalVerifyCommands:
+          input.finalVerifyCommands ?? run.config.finalVerifyCommands,
+        focusQuestion: input.question,
+        scoutSummary: input.context,
+      });
+    } else if (input.mode === "stuck_diagnosis" && targetTask) {
+      let diffText: string | undefined;
+      try {
+        const diffRes = await this.diff(targetTask.id);
+        if (diffRes.patch.trim()) diffText = diffRes.patch;
+      } catch {
+        // Best-effort diff attachment.
+      }
+      prompt = buildStuckTaskAdvisorPrompt({
+        run,
+        task: targetTask,
+        contractsMarkdown,
+        allTasks: tasks,
+        blackboardEntries,
+        retryContext,
+        diffText,
+        subdirPrefix: this.worktree.subdirPrefix,
+        focusQuestion:
+          [input.question?.trim(), input.context?.trim()]
+            .filter(Boolean)
+            .join("\n\n") || undefined,
+      });
+    } else if (input.mode === "triage_counsel") {
+      let diffStat: string | undefined;
+      try {
+        if (run.baseCommit !== run.expectedIntegrationSha) {
+          diffStat = await this.worktree.diffStat(
+            run.baseCommit,
+            run.expectedIntegrationSha,
+          );
+        }
+      } catch {
+        // Best-effort diffStat attachment.
+      }
+      prompt = buildTriageAdvisorPrompt({
+        run,
+        tasks,
+        contractsMarkdown,
+        blackboardEntries,
+        pauseReason: run.pauseReason,
+        triageContext,
+        pendingProposals,
+        lastDiagnostic: this.lastDiagnostic ?? this.loadPersistedDiagnostic(),
+        diffStat,
+        subdirPrefix: this.worktree.subdirPrefix,
+        focusQuestion:
+          [input.question?.trim(), input.context?.trim()]
+            .filter(Boolean)
+            .join("\n\n") || undefined,
+      });
+    } else {
+      prompt = [
+        "# Stuck-Task Root-Cause Diagnosis",
+        `## Goal\n${input.goal?.trim() || run.goal}`,
+        ...(input.question?.trim()
+          ? [`## Question\n${input.question.trim()}`]
+          : []),
+        ...(input.context?.trim()
+          ? [`## Context\n${input.context.trim()}`]
+          : []),
+        formatAdvisorOutputInstructions(input.mode),
+      ].join("\n\n");
+    }
+
+    const shortId = requestId.slice(0, 8);
+    const nodeId = targetTask
+      ? `${targetTask.id}:${input.mode}:${shortId}`
+      : `${input.mode}:${shortId}`;
+    const label = targetTask
+      ? `advisor (${formatAdvisorModeLabel(input.mode)}: ${targetTask.id})`
+      : `advisor (${formatAdvisorModeLabel(input.mode)})`;
+    const spawnReq: SpawnRequest = {
+      ownerRunId: this.runId,
+      nodeId,
+      requestId,
+      agent: "troop-advisor",
+      task: prompt,
+      cwd: this.resolveAdvisorCwd(input.mode, targetTask, run),
+      context: "fresh",
+      label,
+      model: advisorSpec.model,
+      ...(advisorSpec.thinking ? { thinking: advisorSpec.thinking } : {}),
+      ...(run.config.subagentTimeoutMs !== undefined
+        ? { timeoutMs: run.config.subagentTimeoutMs }
+        : {}),
+      outputSchema: ADVISOR_ADVICE_JSON_SCHEMA,
+    };
+
+    const { signal: combinedSignal, cleanup: cleanupSignal } =
+      combineAbortSignals(verifySignal, input.signal);
+
+    let event: import("../types.ts").RunnerEvent;
+    try {
+      event = await this.sessions.runDelegation(spawnReq, {
+        signal: combinedSignal,
+        ...(targetTask ? { taskId: targetTask.id } : {}),
+        advisorMode: input.mode,
+      });
+    } finally {
+      cleanupSignal();
+    }
+
+    const usage = await this.resolveDelegationUsage(event);
+    const durationMs = Math.max(0, Date.now() - startMs);
+    const endedAt = nowIso();
+
+    if (this.closed) {
+      return {
+        ok: false,
+        skippedReason: "closed",
+        requestId,
+        mode: input.mode,
+        ...(targetTask ? { taskId: targetTask.id } : {}),
+        model: advisorSpec.model,
+        ...(advisorSpec.thinking ? { thinking: advisorSpec.thinking } : {}),
+        error: "Controller closed during advisor consultation.",
+        durationMs,
+        ...(usage ? { usage } : {}),
+      };
+    }
+
+    return this.withLock(async () => {
+      if (this.closed) {
+        return {
+          ok: false,
+          skippedReason: "closed" as const,
+          requestId,
+          mode: input.mode,
+          ...(targetTask ? { taskId: targetTask.id } : {}),
+          model: advisorSpec.model,
+          ...(advisorSpec.thinking ? { thinking: advisorSpec.thinking } : {}),
+          error: "Controller closed during advisor consultation.",
+          durationMs,
+          ...(usage ? { usage } : {}),
+        };
+      }
+
+      if (usage) {
+        const totalBudget = this.store.addBudgetUsage(usage, false);
+        this.appendAudit({
+          type: "budget_updated",
+          role: "troop-advisor",
+          runnerRunId: event.runId || requestId,
+          usage,
+          totalBudget,
+        });
+      }
+
+      if (event.type === "completed") {
+        const advice = parseAdvisorAdvice(
+          event.structuredOutput ?? event.output,
+          input.mode,
+        );
+        const completedRecord = this.store.upsertAdvisorRecord({
+          ...runningRecord,
+          status: "completed",
+          endedAt,
+          durationMs,
+          advice,
+          summary: advice.summary,
+          ...(usage ? { usage } : {}),
+        });
+        this.appendAudit({
+          type: "advisor_completed",
+          requestId,
+          mode: input.mode,
+          ...(targetTask ? { taskId: targetTask.id } : {}),
+          model: advisorSpec.model,
+          ...(advisorSpec.thinking ? { thinking: advisorSpec.thinking } : {}),
+          summary: advice.summary,
+          confidence: advice.confidence,
+          recommendationsCount: advice.recommendations.length,
+          durationMs,
+          ...(usage ? { usage } : {}),
+        });
+        this.emitStateChange();
+        return {
+          ok: true,
+          requestId,
+          mode: input.mode,
+          ...(targetTask ? { taskId: targetTask.id } : {}),
+          model: advisorSpec.model,
+          ...(advisorSpec.thinking ? { thinking: advisorSpec.thinking } : {}),
+          advice,
+          record: completedRecord,
+          durationMs,
+          ...(usage ? { usage } : {}),
+        };
+      }
+
+      const errMsg =
+        event.error ||
+        (event.type === "stopped"
+          ? "Advisor consultation stopped"
+          : "Advisor consultation failed");
+      const failedRecord = this.store.upsertAdvisorRecord({
+        ...runningRecord,
+        status: "failed",
+        endedAt,
+        durationMs,
+        error: errMsg,
+        ...(usage ? { usage } : {}),
+      });
+      this.appendAudit({
+        type: "advisor_failed",
+        requestId,
+        mode: input.mode,
+        ...(targetTask ? { taskId: targetTask.id } : {}),
+        model: advisorSpec.model,
+        ...(advisorSpec.thinking ? { thinking: advisorSpec.thinking } : {}),
+        error: errMsg,
+        durationMs,
+        ...(usage ? { usage } : {}),
+      });
+      this.emitStateChange();
+      return {
+        ok: false,
+        requestId,
+        mode: input.mode,
+        ...(targetTask ? { taskId: targetTask.id } : {}),
+        model: advisorSpec.model,
+        ...(advisorSpec.thinking ? { thinking: advisorSpec.thinking } : {}),
+        record: failedRecord,
+        error: errMsg,
+        durationMs,
+        ...(usage ? { usage } : {}),
+      };
+    });
+  }
+
+  private startStuckTaskAdvisorLocked(req: StuckTaskAdvisorRequest): void {
+    const run = this.requireRun();
+    const requestId = randomUUID();
+    const startedAt = nowIso();
+    const startMs = Date.now();
+    const runningRecord: AdvisorRecord = {
+      requestId,
+      mode: "stuck_diagnosis",
+      taskId: req.task.id,
+      attempt: req.attemptNum,
+      status: "running",
+      model: req.advisorSpec.model,
+      ...(req.advisorSpec.thinking ? { thinking: req.advisorSpec.thinking } : {}),
+      startedAt,
+    };
+
+    this.store.transaction(() => {
+      this.store.updateRun({
+        advisorCallsUsed: (run.advisorCallsUsed ?? 0) + 1,
+      });
+      this.store.addBudgetUsage(undefined, true);
+      this.store.upsertAdvisorRecord(runningRecord);
+    });
+
+    this.advisingTaskIds.add(req.task.id);
+    this.appendAudit({
+      type: "advisor_started",
+      requestId,
+      mode: "stuck_diagnosis",
+      taskId: req.task.id,
+      attempt: req.attemptNum,
+      model: req.advisorSpec.model,
+      ...(req.advisorSpec.thinking ? { thinking: req.advisorSpec.thinking } : {}),
+    });
+    this.emitStateChange();
+
+    const blackboardEntries = this.store.readBlackboard({
+      includeProvisional: true,
+    });
+    const verifySignal = this.verifyAbortController.signal;
+
+    let promise!: Promise<void>;
+    promise = (async () => {
+      try {
+        let diffText: string | undefined;
+        if (!req.retryContext?.diffSummary?.trim()) {
+          try {
+            const diffRes = await this.diff(req.task.id);
+            if (diffRes.patch.trim()) diffText = diffRes.patch;
+          } catch {
+            // Best-effort diff attachment for stuck_diagnosis.
+          }
+        }
+
+        const prompt = buildStuckTaskAdvisorPrompt({
+          run,
+          task: req.task,
+          contractsMarkdown: req.contractsMarkdown,
+          allTasks: req.allTasks,
+          blackboardEntries,
+          retryContext: req.retryContext,
+          diffText,
+          subdirPrefix: this.worktree.subdirPrefix,
+        });
+
+        const shortId = requestId.slice(0, 8);
+        const spawnReq: SpawnRequest = {
+          ownerRunId: this.runId,
+          nodeId: `${req.task.id}:stuck_diagnosis:${req.attemptNum}:${shortId}`,
+          requestId,
+          agent: "troop-advisor",
+          task: prompt,
+          cwd: this.resolveAdvisorCwd("stuck_diagnosis", req.task, run),
+          context: "fresh",
+          label: `advisor (${req.task.id} #${req.attemptNum})`,
+          model: req.advisorSpec.model,
+          ...(req.advisorSpec.thinking
+            ? { thinking: req.advisorSpec.thinking }
+            : {}),
+          ...(run.config.subagentTimeoutMs !== undefined
+            ? { timeoutMs: run.config.subagentTimeoutMs }
+            : {}),
+          outputSchema: ADVISOR_ADVICE_JSON_SCHEMA,
+        };
+
+        const event = await this.sessions.runDelegation(spawnReq, {
+          signal: verifySignal,
+          taskId: req.task.id,
+          advisorMode: "stuck_diagnosis",
+        });
+
+        const usage = await this.resolveDelegationUsage(event);
+        const durationMs = Math.max(0, Date.now() - startMs);
+        const endedAt = nowIso();
+
+        await this.withLock(async () => {
+          if (this.closed) return;
+          if (usage) {
+            const totalBudget = this.store.addBudgetUsage(usage, false);
+            this.appendAudit({
+              type: "budget_updated",
+              role: "troop-advisor",
+              runnerRunId: event.runId || requestId,
+              usage,
+              totalBudget,
+            });
+          }
+
+          if (event.type === "completed") {
+            const advice = parseAdvisorAdvice(
+              event.structuredOutput ?? event.output,
+              "stuck_diagnosis",
+            );
+            const formattedGuidance = buildAdvisorGuidanceSection(advice, {
+              model: formatAdvisorModelSpec(req.advisorSpec),
+            });
+            this.store.upsertAdvisorRecord({
+              ...runningRecord,
+              status: "completed",
+              endedAt,
+              durationMs,
+              advice,
+              summary: advice.summary,
+              ...(usage ? { usage } : {}),
+            });
+            if (formattedGuidance) {
+              const liveTask = this.store.getTask(req.task.id);
+              if (liveTask && liveTask.status === "ready") {
+                const existingCtx =
+                  this.store.getTaskRetryContext(req.task.id) ?? {};
+                this.store.setTaskRetryContext(req.task.id, {
+                  ...existingCtx,
+                  advisorGuidance: formattedGuidance,
+                });
+              }
+            }
+            this.appendAudit({
+              type: "advisor_completed",
+              requestId,
+              mode: "stuck_diagnosis",
+              taskId: req.task.id,
+              attempt: req.attemptNum,
+              model: req.advisorSpec.model,
+              ...(req.advisorSpec.thinking
+                ? { thinking: req.advisorSpec.thinking }
+                : {}),
+              summary: advice.summary,
+              confidence: advice.confidence,
+              recommendationsCount: advice.recommendations.length,
+              durationMs,
+              ...(usage ? { usage } : {}),
+            });
+          } else {
+            const errMsg =
+              event.error ||
+              (event.type === "stopped"
+                ? "Stuck-task advisor stopped"
+                : "Stuck-task advisor failed");
+            this.store.upsertAdvisorRecord({
+              ...runningRecord,
+              status: "failed",
+              endedAt,
+              durationMs,
+              error: errMsg,
+              ...(usage ? { usage } : {}),
+            });
+            this.appendAudit({
+              type: "advisor_failed",
+              requestId,
+              mode: "stuck_diagnosis",
+              taskId: req.task.id,
+              attempt: req.attemptNum,
+              model: req.advisorSpec.model,
+              ...(req.advisorSpec.thinking
+                ? { thinking: req.advisorSpec.thinking }
+                : {}),
+              error: errMsg,
+              durationMs,
+              ...(usage ? { usage } : {}),
+            });
+          }
+        });
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const durationMs = Math.max(0, Date.now() - startMs);
+        await this.withLock(async () => {
+          if (this.closed) return;
+          this.store.upsertAdvisorRecord({
+            ...runningRecord,
+            status: "failed",
+            endedAt: nowIso(),
+            durationMs,
+            error: errMsg,
+          });
+          this.appendAudit({
+            type: "advisor_failed",
+            requestId,
+            mode: "stuck_diagnosis",
+            taskId: req.task.id,
+            attempt: req.attemptNum,
+            model: req.advisorSpec.model,
+            ...(req.advisorSpec.thinking
+              ? { thinking: req.advisorSpec.thinking }
+              : {}),
+            error: errMsg,
+            durationMs,
+          });
+        }).catch(() => {});
+      } finally {
+        this.advisingTaskIds.delete(req.task.id);
+        this.activeAdvisorPromises.delete(promise);
+        if (!this.closed) {
+          this.emitStateChange();
+          this.scheduleTick();
+        }
+      }
+    })();
+
+    this.activeAdvisorPromises.add(promise);
+  }
+
+  private maybeStartTriageCounselBeforePauseLocked(
+    current: SwarmRun,
+    reason: PauseReason,
+  ): boolean {
+    if (this.closed || this.triageAdvisorPromise) return false;
+    if (!RECOVERABLE_TRIAGE_ADVISOR_PAUSE_REASONS.has(reason)) return false;
+
+    const advisorSpec = resolveAdvisorModel(current.config);
+    if (!advisorSpec) return false;
+
+    if (modelSpecsEqual(advisorSpec, this.sessionModel, this.sessionModel?.thinking)) {
+      return false;
+    }
+
+    const maxAdvisorCalls =
+      current.config.maxAdvisorCallsPerRun ?? DEFAULT_MAX_ADVISOR_CALLS_PER_RUN;
+    if ((current.advisorCallsUsed ?? 0) >= maxAdvisorCalls) {
+      return false;
+    }
+
+    if (checkCeilingsLocked(current) !== null) {
+      return false;
+    }
+
+    const tasks = this.store.listTasks();
+    const triageCtx = this.computeTriageContext(
+      { ...current, pauseReason: reason },
+      tasks,
+    );
+    const pauseSignature = `${reason}:${triageCtx.failureSignature ?? "none"}:${current.contractVersion}`;
+    if (this.lastTriageAdvisorPauseSignature === pauseSignature) {
+      return false;
+    }
+    this.lastTriageAdvisorPauseSignature = pauseSignature;
+
+    const requestId = randomUUID();
+    const startedAt = nowIso();
+    const startMs = Date.now();
+    const runningRecord: AdvisorRecord = {
+      requestId,
+      mode: "triage_counsel",
+      status: "running",
+      model: advisorSpec.model,
+      ...(advisorSpec.thinking ? { thinking: advisorSpec.thinking } : {}),
+      startedAt,
+    };
+
+    this.store.transaction(() => {
+      this.store.updateRun({
+        advisorCallsUsed: (current.advisorCallsUsed ?? 0) + 1,
+      });
+      this.store.addBudgetUsage(undefined, true);
+      this.store.upsertAdvisorRecord(runningRecord);
+    });
+
+    this.appendAudit({
+      type: "advisor_started",
+      requestId,
+      mode: "triage_counsel",
+      model: advisorSpec.model,
+      ...(advisorSpec.thinking ? { thinking: advisorSpec.thinking } : {}),
+    });
+    this.emitStateChange();
+
+    const contractsMarkdown = existsSync(this.store.contractsPath)
+      ? readFileSync(this.store.contractsPath, "utf8")
+      : "";
+    const blackboardEntries = this.store.readBlackboard({
+      includeProvisional: true,
+    });
+    const pendingProposals = this.store.listProposals({ status: "pending" });
+    const lastDiagnostic = this.lastDiagnostic ?? this.loadPersistedDiagnostic();
+    const verifySignal = this.verifyAbortController.signal;
+
+    const triagePromise = (async () => {
+      try {
+        let diffStat: string | undefined;
+        try {
+          if (current.baseCommit !== current.expectedIntegrationSha) {
+            diffStat = await this.worktree.diffStat(
+              current.baseCommit,
+              current.expectedIntegrationSha,
+            );
+          }
+        } catch {
+          // Best-effort diffStat attachment for triage counsel.
+        }
+
+        const prompt = buildTriageAdvisorPrompt({
+          run: current,
+          tasks,
+          contractsMarkdown,
+          blackboardEntries,
+          pauseReason: reason,
+          triageContext: triageCtx,
+          pendingProposals,
+          lastDiagnostic,
+          diffStat,
+          subdirPrefix: this.worktree.subdirPrefix,
+        });
+
+        const shortId = requestId.slice(0, 8);
+        const spawnReq: SpawnRequest = {
+          ownerRunId: this.runId,
+          nodeId: `triage_counsel:${reason}:${shortId}`,
+          requestId,
+          agent: "troop-advisor",
+          task: prompt,
+          cwd: this.resolveAdvisorCwd("triage_counsel", undefined, current),
+          context: "fresh",
+          label: `advisor (triage: ${reason})`,
+          model: advisorSpec.model,
+          ...(advisorSpec.thinking ? { thinking: advisorSpec.thinking } : {}),
+          ...(current.config.subagentTimeoutMs !== undefined
+            ? { timeoutMs: current.config.subagentTimeoutMs }
+            : {}),
+          outputSchema: ADVISOR_ADVICE_JSON_SCHEMA,
+        };
+
+        const event = await this.sessions.runDelegation(spawnReq, {
+          signal: verifySignal,
+          advisorMode: "triage_counsel",
+        });
+
+        const usage = await this.resolveDelegationUsage(event);
+        const durationMs = Math.max(0, Date.now() - startMs);
+        const endedAt = nowIso();
+
+        await this.withLock(async () => {
+          this.triageAdvisorPromise = null;
+          if (this.closed) return;
+
+          if (usage) {
+            const totalBudget = this.store.addBudgetUsage(usage, false);
+            this.appendAudit({
+              type: "budget_updated",
+              role: "troop-advisor",
+              runnerRunId: event.runId || requestId,
+              usage,
+              totalBudget,
+            });
+          }
+
+          if (event.type === "completed") {
+            const advice = parseAdvisorAdvice(
+              event.structuredOutput ?? event.output,
+              "triage_counsel",
+            );
+            this.store.upsertAdvisorRecord({
+              ...runningRecord,
+              status: "completed",
+              endedAt,
+              durationMs,
+              advice,
+              summary: advice.summary,
+              ...(usage ? { usage } : {}),
+            });
+            this.appendAudit({
+              type: "advisor_completed",
+              requestId,
+              mode: "triage_counsel",
+              model: advisorSpec.model,
+              ...(advisorSpec.thinking
+                ? { thinking: advisorSpec.thinking }
+                : {}),
+              summary: advice.summary,
+              confidence: advice.confidence,
+              recommendationsCount: advice.recommendations.length,
+              durationMs,
+              ...(usage ? { usage } : {}),
+            });
+          } else {
+            const errMsg =
+              event.error ||
+              (event.type === "stopped"
+                ? "Triage advisor stopped"
+                : "Triage advisor failed");
+            this.store.upsertAdvisorRecord({
+              ...runningRecord,
+              status: "failed",
+              endedAt,
+              durationMs,
+              error: errMsg,
+              ...(usage ? { usage } : {}),
+            });
+            this.appendAudit({
+              type: "advisor_failed",
+              requestId,
+              mode: "triage_counsel",
+              model: advisorSpec.model,
+              ...(advisorSpec.thinking
+                ? { thinking: advisorSpec.thinking }
+                : {}),
+              error: errMsg,
+              durationMs,
+              ...(usage ? { usage } : {}),
+            });
+          }
+
+          const live = this.requireRun();
+          if (isRunTerminal(live.status)) {
+            this.maybeResolveSettled(live);
+            return;
+          }
+          const effectiveReason = this.pendingDrainPauseReason ?? reason;
+          this.pendingDrainPauseReason = null;
+          this.commitTransitionToPausedLocked(effectiveReason);
+        });
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const durationMs = Math.max(0, Date.now() - startMs);
+        await this.withLock(async () => {
+          this.triageAdvisorPromise = null;
+          if (this.closed) return;
+          this.store.upsertAdvisorRecord({
+            ...runningRecord,
+            status: "failed",
+            endedAt: nowIso(),
+            durationMs,
+            error: errMsg,
+          });
+          this.appendAudit({
+            type: "advisor_failed",
+            requestId,
+            mode: "triage_counsel",
+            model: advisorSpec.model,
+            ...(advisorSpec.thinking ? { thinking: advisorSpec.thinking } : {}),
+            error: errMsg,
+            durationMs,
+          });
+          const live = this.requireRun();
+          if (isRunTerminal(live.status)) {
+            this.maybeResolveSettled(live);
+            return;
+          }
+          const effectiveReason = this.pendingDrainPauseReason ?? reason;
+          this.pendingDrainPauseReason = null;
+          this.commitTransitionToPausedLocked(effectiveReason);
+        }).catch(() => {
+          this.triageAdvisorPromise = null;
+        });
+      }
+    })();
+
+    this.triageAdvisorPromise = triagePromise;
+    return true;
   }
 
   private computeTriageContext(
