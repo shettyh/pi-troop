@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import {
   DEFAULT_PROTECTED_PATHS,
   DEFAULT_RUN_CONFIG,
+  DEFAULT_SCOUT_TOOL_BUDGET,
+  DEFAULT_VERIFIER_TOOL_BUDGET,
   MAX_SUBAGENT_TIMEOUT_MS,
   VALID_ID_REGEX,
   assertValidId,
@@ -578,12 +580,15 @@ describe("config defaults, IDs, and hashing", () => {
     assert.equal(cfg1.maxRetriesPerTask, 2);
     assert.equal(cfg1.maxInterruptionsPerTask, 3);
     assert.equal(cfg1.maxVerifierRetries, 1);
-    assert.equal(cfg1.scoutToolBudget, undefined);
-    assert.equal(cfg1.verifierToolBudget, undefined);
-    assert.equal("scoutToolBudget" in cfg1, false);
-    assert.equal("verifierToolBudget" in cfg1, false);
-    assert.equal("scoutToolBudget" in DEFAULT_RUN_CONFIG, false);
-    assert.equal("verifierToolBudget" in DEFAULT_RUN_CONFIG, false);
+    assert.deepEqual(cfg1.scoutToolBudget, DEFAULT_SCOUT_TOOL_BUDGET);
+    assert.deepEqual(cfg1.verifierToolBudget, DEFAULT_VERIFIER_TOOL_BUDGET);
+    assert.deepEqual(DEFAULT_RUN_CONFIG.scoutToolBudget, { soft: 20, hard: 25 });
+    assert.deepEqual(DEFAULT_RUN_CONFIG.verifierToolBudget, { soft: 20, hard: 25 });
+    // Mutation isolation for default tool budgets
+    cfg1.scoutToolBudget!.soft = 1;
+    cfg1.verifierToolBudget!.hard = 99;
+    assert.deepEqual(DEFAULT_SCOUT_TOOL_BUDGET, { soft: 20, hard: 25 });
+    assert.deepEqual(DEFAULT_VERIFIER_TOOL_BUDGET, { soft: 20, hard: 25 });
     assert.equal(cfg1.maxTotalSpawns, undefined);
     assert.equal("maxTotalSpawns" in cfg1, false);
     assert.equal("maxTotalSpawns" in DEFAULT_RUN_CONFIG, false);

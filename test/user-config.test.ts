@@ -505,11 +505,15 @@ describe("resolveRunConfig balanced defaults & verifierPolicy resolution", () =>
     assert.equal(DEFAULT_RUN_CONFIG.maxConcurrency, 4);
     assert.equal(DEFAULT_RUN_CONFIG.autoApply, true);
     assert.equal(DEFAULT_RUN_CONFIG.maxBudgetUsd, undefined);
+    assert.deepEqual(DEFAULT_RUN_CONFIG.scoutToolBudget, { soft: 20, hard: 25 });
+    assert.deepEqual(DEFAULT_RUN_CONFIG.verifierToolBudget, { soft: 20, hard: 25 });
 
     assert.equal(bare.verifierPolicy, "adaptive");
     assert.equal(bare.finalAdversarialReview, true);
     assert.equal(bare.requireFreshVerifier, true);
     assert.equal(bare.proposalPolicy, "auto_admit");
+    assert.deepEqual(bare.scoutToolBudget, { soft: 20, hard: 25 });
+    assert.deepEqual(bare.verifierToolBudget, { soft: 20, hard: 25 });
 
     // Legacy requireFreshVerifier: false coerces both per-task & final review off
     const legacyOff = resolveRunConfig({ requireFreshVerifier: false });

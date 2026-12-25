@@ -7,12 +7,12 @@ import {
   matchesKey,
 } from "@earendil-works/pi-tui";
 import type { TroopStatusSnapshotLike } from "../cli-format.ts";
-import { formatAdvisorModeLabel } from "../cli/format.ts";
-import type { AgentTelemetryEvent } from "../types.ts";
+import type { AgentTelemetryEvent, TaskInspection } from "../types.ts";
 import { openAgentStreamOverlay } from "./agent-stream-overlay.ts";
 import {
   AgentStreamStore,
   FINAL_VERIFIER_AGENT_NODE_ID,
+  workerAgentNodeId,
 } from "./agent-stream-store.ts";
 import type { TroopLandingState } from "./types.ts";
 import {
@@ -99,6 +99,8 @@ export function shouldEnterTreeOnTerminalInput(
 
 export interface TroopTreeControllerOptions {
   widgetKey: string;
+  getSnapshot?: () => TroopStatusSnapshotLike | null | undefined;
+  getTaskInspection?: (taskId: string) => TaskInspection | null | undefined;
   onSteerWorker?: (
     taskId: string,
     message: string,
@@ -113,6 +115,8 @@ export interface TroopTreeControllerOptions {
 export class TroopTreeController {
   readonly store = new AgentStreamStore();
   private readonly widgetKey: string;
+  private readonly getSnapshot?: TroopTreeControllerOptions["getSnapshot"];
+  private readonly getTaskInspection?: TroopTreeControllerOptions["getTaskInspection"];
   private readonly onSteerWorker?: TroopTreeControllerOptions["onSteerWorker"];
 
   private widget: TroopTreeWidget | null = null;
@@ -129,6 +133,8 @@ export class TroopTreeController {
 
   constructor(opts: TroopTreeControllerOptions) {
     this.widgetKey = opts.widgetKey;
+    this.getSnapshot = opts.getSnapshot;
+    this.getTaskInspection = opts.getTaskInspection;
     this.onSteerWorker = opts.onSteerWorker;
   }
 
@@ -268,6 +274,18 @@ export class TroopTreeController {
       snapshot && snapshot.run.status !== "aborted" ? snapshot : null;
     this.currentLanding = landing;
 
+    if (this.currentSnapshot) {
+      for (const agent of this.store.listAgents()) {
+        if (
+          agent.role === "worker" ||
+          agent.role === "verifier" ||
+          agent.role === "final_verifier"
+        ) {
+          this.seedMetadataForAgent(agent.agentNodeId);
+        }
+      }
+    }
+
     if (!ctx || !ctx.hasUI) return;
 
     const scouts = this.store.listScouts();
@@ -356,8 +374,22 @@ export class TroopTreeController {
       this.savedEditor = focused;
     }
 
-    // Ensure metadata exists even for a task that has not emitted stream events yet.
+    // Ensure metadata and persisted SQLite/snapshot context exist even for a task
+    // that has not emitted stream events yet (pending, blocked, failed, post-/reload).
     this.seedMetadataForAgent(agentNodeId);
+
+    const wrappedSteer = this.onSteerWorker
+      ? async (
+          taskId: string,
+          message: string,
+        ): Promise<{ ok: boolean; detail?: string }> => {
+          const res = await this.onSteerWorker!(taskId, message);
+          if (res.ok) {
+            this.seedMetadataForAgent(workerAgentNodeId(taskId));
+          }
+          return res;
+        }
+      : undefined;
 
     this.overlayOpen = true;
     try {
@@ -370,7 +402,10 @@ export class TroopTreeController {
           if (fromWidget.length > 0) return fromWidget;
           return this.store.listAgents().map((a) => a.agentNodeId);
         },
-        onSteerWorker: this.onSteerWorker,
+        onBeforeSwitchAgent: (nextId) => {
+          this.seedMetadataForAgent(nextId);
+        },
+        onSteerWorker: wrappedSteer,
         onHandle: (handle) => {
           this.activeOverlayHandle = handle;
         },
@@ -387,147 +422,51 @@ export class TroopTreeController {
     }
   }
 
-  private seedMetadataForAgent(agentNodeId: string): void {
-    if (this.store.has(agentNodeId)) return;
-    const snap = this.currentSnapshot;
-    if (!snap) return;
-
-    if (agentNodeId.startsWith("worker:")) {
-      const taskId = agentNodeId.slice("worker:".length);
-      const task = snap.tasks.find((t) => t.id === taskId);
-      if (task) {
-        const act = snap.activeWorkerActivities?.[taskId];
-        const status =
-          task.status === "running"
-            ? "running"
-            : task.status === "integrated"
-              ? "completed"
-              : task.status === "failed"
-                ? "failed"
-                : "queued";
-        this.store.upsertAgent(agentNodeId, {
-          role: "worker",
-          label: task.title ? `${task.id} · ${task.title}` : task.id,
-          taskId: task.id,
-          status,
-          ...(act?.attempt !== undefined ? { attempt: act.attempt } : {}),
-          ...(act?.model ? { model: act.model } : {}),
-          ...(act?.thinking ? { thinking: act.thinking } : {}),
-          ...(act?.difficulty || act?.tier
-            ? { tier: act.difficulty ?? act.tier }
-            : {}),
-          ...(act?.escalatedFrom ? { escalatedFrom: act.escalatedFrom } : {}),
-          ...(act?.startedAt ? { startedAt: act.startedAt } : {}),
-        });
-      }
-    } else if (agentNodeId.startsWith("verifier:")) {
-      const target = agentNodeId.slice("verifier:".length);
-      if (target === "final") {
-        this.store.upsertAgent(agentNodeId, {
-          role: "final_verifier",
-          label: "final-verify",
-          status:
-            snap.run.status === "verifying_final" ? "running" : "completed",
-        });
-      } else {
-        const task = snap.tasks.find((t) => t.id === target);
-        this.store.upsertAgent(agentNodeId, {
-          role: "verifier",
-          label: task?.title
-            ? `verifier ${target} · ${task.title}`
-            : `verifier ${target}`,
-          taskId: target,
-          status: task?.status === "verifying" ? "running" : "completed",
-        });
-      }
-    } else if (agentNodeId.startsWith("advisor:")) {
-      const rawId = agentNodeId.slice("advisor:".length);
-      const act =
-        snap.activeAdvisorActivities?.[agentNodeId] ??
-        snap.activeAdvisorActivities?.[rawId] ??
-        Object.values(snap.activeAdvisorActivities ?? {}).find(
-          (a) => a.agentNodeId === agentNodeId || a.requestId === rawId,
-        );
-      const rec = snap.recentAdvisorRecords?.find(
-        (r) =>
-          `advisor:${r.requestId}` === agentNodeId || r.requestId === rawId,
-      );
-      if (act) {
-        this.store.upsertAgent(agentNodeId, {
-          role: "advisor",
-          label:
-            act.label ||
-            (act.mode
-              ? `advisor (${formatAdvisorModeLabel(act.mode)})`
-              : "advisor"),
-          ...(act.mode ? { advisorMode: act.mode } : {}),
-          ...(act.requestId ? { requestId: act.requestId } : {}),
-          ...(act.taskId ? { taskId: act.taskId } : {}),
-          ...(act.model ? { model: act.model } : {}),
-          ...(act.thinking ? { thinking: act.thinking } : {}),
-          status: "running",
-          startedAt: act.startedAt,
-          lastActivityAt: act.lastActivityAt,
-          ...(act.currentAction ? { currentAction: act.currentAction } : {}),
-          ...(act.toolName ? { toolName: act.toolName } : {}),
-          ...(act.stalled !== undefined ? { stalled: act.stalled } : {}),
-        });
-      } else if (rec) {
-        const status =
-          rec.status === "running"
-            ? "running"
-            : rec.status === "completed"
-              ? "completed"
-              : "failed";
-        this.store.upsertAgent(agentNodeId, {
-          role: "advisor",
-          label: `advisor (${formatAdvisorModeLabel(rec.mode)})`,
-          advisorMode: rec.mode,
-          requestId: rec.requestId,
-          ...(rec.taskId ? { taskId: rec.taskId } : {}),
-          ...(rec.attempt !== undefined ? { attempt: rec.attempt } : {}),
-          ...(rec.model ? { model: rec.model } : {}),
-          ...(rec.thinking ? { thinking: rec.thinking } : {}),
-          status,
-          startedAt: rec.startedAt,
-          ...(rec.endedAt ? { endedAt: rec.endedAt } : {}),
-          lastActivityAt: rec.endedAt ?? rec.startedAt,
-          ...(rec.error ? { error: rec.error } : {}),
-          ...(rec.usage?.costUsd !== undefined
-            ? { estimatedCostUsd: rec.usage.costUsd }
-            : {}),
-        });
-        if (rec.advice) {
-          this.store.appendEntry(agentNodeId, {
-            ts: rec.endedAt ?? rec.startedAt,
-            kind: "output",
-            text: [
-              `Summary (${rec.advice.confidence} confidence): ${rec.advice.summary}`,
-              ...(rec.advice.rootCause
-                ? [`Root cause: ${rec.advice.rootCause}`]
-                : []),
-              ...rec.advice.recommendations.map((r, i) => `${i + 1}. ${r}`),
-            ].join("\n"),
-          });
-        } else if (rec.summary) {
-          this.store.appendEntry(agentNodeId, {
-            ts: rec.endedAt ?? rec.startedAt,
-            kind: "output",
-            text: rec.summary,
-          });
-        } else if (rec.error) {
-          this.store.appendEntry(agentNodeId, {
-            ts: rec.endedAt ?? rec.startedAt,
-            kind: "error",
-            text: rec.error,
-          });
+  private resolveLatestSnapshot(): TroopStatusSnapshotLike | null {
+    if (typeof this.getSnapshot === "function") {
+      try {
+        const fresh = this.getSnapshot();
+        if (fresh && fresh.run.status !== "aborted") {
+          this.currentSnapshot = fresh;
+          return fresh;
         }
-      } else {
-        this.store.upsertAgent(agentNodeId, {
-          role: "advisor",
-        });
+      } catch {
+        // Fall back to cached snapshot when live controller query is unavailable.
       }
     }
+    return this.currentSnapshot;
+  }
+
+  private resolveTaskInspection(taskId: string): TaskInspection | null {
+    if (typeof this.getTaskInspection !== "function") return null;
+    try {
+      return this.getTaskInspection(taskId) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  private seedMetadataForAgent(agentNodeId: string): void {
+    const snap = this.resolveLatestSnapshot();
+    if (!snap) return;
+
+    let taskInspection: TaskInspection | null = null;
+    if (agentNodeId.startsWith("worker:")) {
+      const taskId = agentNodeId.slice("worker:".length);
+      if (taskId) {
+        taskInspection = this.resolveTaskInspection(taskId);
+      }
+    } else if (
+      agentNodeId.startsWith("verifier:") &&
+      agentNodeId !== FINAL_VERIFIER_AGENT_NODE_ID
+    ) {
+      const taskId = agentNodeId.slice("verifier:".length);
+      if (taskId) {
+        taskInspection = this.resolveTaskInspection(taskId);
+      }
+    }
+
+    this.store.hydrateFromSnapshot(agentNodeId, snap, { taskInspection });
   }
 
   private closeActiveOverlay(): void {

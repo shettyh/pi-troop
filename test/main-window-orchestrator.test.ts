@@ -381,7 +381,11 @@ describe("RFC-0004 Main-Window Orchestrator (5-tool surface, scout, triage & cle
       assert.equal(req.model, "anthropic/claude-haiku-4");
       assert.equal(req.thinking, "low");
       assert.equal(req.outputSchema, undefined);
-      assert.equal(req.toolBudget, undefined);
+      assert.deepEqual(req.toolBudget, {
+        soft: 20,
+        hard: 25,
+        block: ["read", "grep", "find", "ls"],
+      });
       assert.equal(req.workerExecutionMode, undefined);
     }
 

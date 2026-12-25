@@ -24,6 +24,7 @@ import type {
   AgentStreamEntry,
   AgentStreamMeta,
   AgentStreamStore,
+  HydratedTaskContext,
 } from "./agent-stream-store.ts";
 import {
   type MinimalWidgetThemeLike,
@@ -38,6 +39,105 @@ const MIN_BODY_ROWS = 6;
 const DEFAULT_TERM_ROWS = 30;
 const CHROME_ROWS = 6; // top border + header + divider + divider + input + footer + bottom border (minus shared)
 
+export type WorkerSteerDeliveryMode =
+  | "none"
+  | "live"
+  | "queued"
+  | "retry_with_note";
+
+export interface SteerCapability {
+  canSteer: boolean;
+  delivery: WorkerSteerDeliveryMode;
+  placeholder: string;
+  footerHint: string;
+}
+
+export function resolveWorkerSteerCapability(
+  meta: AgentStreamMeta | undefined,
+  hasSteerCallback: boolean,
+): SteerCapability {
+  const readonlyDefault: SteerCapability = {
+    canSteer: false,
+    delivery: "none",
+    placeholder: "Type /back or press Esc to return to main",
+    footerHint: "",
+  };
+  if (!meta || meta.role !== "worker" || !meta.taskId || !hasSteerCallback) {
+    return readonlyDefault;
+  }
+
+  const ts = meta.taskStatus;
+  if (
+    ts === "integrated" ||
+    ts === "skipped" ||
+    (ts === undefined &&
+      (meta.status === "completed" || meta.status === "stopped"))
+  ) {
+    const label = ts === "skipped" ? "skipped" : "completed";
+    return {
+      canSteer: false,
+      delivery: "none",
+      placeholder: `Read-only (${label}) · type /back or press Esc`,
+      footerHint: "",
+    };
+  }
+
+  if (ts === "running" || (ts === undefined && meta.status === "running")) {
+    return {
+      canSteer: true,
+      delivery: "live",
+      placeholder: "Steer running worker (delivers live) · or /back",
+      footerHint: "[Enter] steer worker (live)",
+    };
+  }
+
+  if (ts === "queued_for_merge") {
+    return {
+      canSteer: true,
+      delivery: "retry_with_note",
+      placeholder: "Steer merge-queued worker (re-queues with note) · or /back",
+      footerHint: "[Enter] steer & re-queue",
+    };
+  }
+
+  if (ts === "failed" || (ts === undefined && meta.status === "failed")) {
+    return {
+      canSteer: true,
+      delivery: "retry_with_note",
+      placeholder: "Steer failed task (queues retry with note) · or /back",
+      footerHint: "[Enter] queue steer & retry",
+    };
+  }
+
+  if (ts === "verifying") {
+    return {
+      canSteer: true,
+      delivery: "queued",
+      placeholder:
+        "Steer verifying task (queues note for next attempt) · or /back",
+      footerHint: "[Enter] queue steer",
+    };
+  }
+
+  if (ts === "blocked") {
+    return {
+      canSteer: true,
+      delivery: "queued",
+      placeholder:
+        "Steer blocked task (queues note for next attempt) · or /back",
+      footerHint: "[Enter] queue steer",
+    };
+  }
+
+  const stateWord = ts === "pending" ? "pending" : "queued";
+  return {
+    canSteer: true,
+    delivery: "queued",
+    placeholder: `Steer ${stateWord} task (queues for next attempt) · or /back`,
+    footerHint: "[Enter] queue steer",
+  };
+}
+
 export interface AgentStreamOverlayOptions {
   store: AgentStreamStore;
   initialAgentNodeId: string;
@@ -46,6 +146,7 @@ export interface AgentStreamOverlayOptions {
   theme?: MinimalWidgetThemeLike;
   throttleMs?: number;
   getNowMs?: () => number;
+  onBeforeSwitchAgent?: (agentNodeId: string) => void;
   onSteerWorker?: (
     taskId: string,
     message: string,
@@ -114,12 +215,52 @@ function padOrClampToWidth(line: string, targetWidth: number): string {
   return `${sliceByColumn(line, 0, limit - 1, true)}…`;
 }
 
+function formatOverlayStatusLabel(
+  meta: AgentStreamMeta | undefined,
+): string | undefined {
+  if (!meta) return undefined;
+  if (meta.role === "worker" && meta.taskStatus) {
+    switch (meta.taskStatus) {
+      case "queued_for_merge":
+        return "queued for merge";
+      case "integrated":
+        return "completed";
+      case "ready":
+        return "queued";
+      default:
+        return meta.taskStatus;
+    }
+  }
+  return meta.status;
+}
+
 function roleGlyphAndTone(meta: AgentStreamMeta | undefined): {
   glyph: string;
   tone: WidgetThemeTone;
 } {
   if (!meta) return { glyph: "●", tone: "muted" };
   if (meta.stalled) return { glyph: "⚠", tone: "warning" };
+  if (meta.role === "worker" && meta.taskStatus) {
+    switch (meta.taskStatus) {
+      case "running":
+        return { glyph: "●", tone: "accent" };
+      case "verifying":
+        return { glyph: "◆", tone: "accent" };
+      case "queued_for_merge":
+        return { glyph: "⧗", tone: "muted" };
+      case "integrated":
+        return { glyph: "✓", tone: "success" };
+      case "failed":
+        return { glyph: "✗", tone: "error" };
+      case "blocked":
+        return { glyph: "⚠", tone: "warning" };
+      case "skipped":
+        return { glyph: "–", tone: "dim" };
+      case "pending":
+      case "ready":
+        return { glyph: "○", tone: "dim" };
+    }
+  }
   if (meta.status === "failed") return { glyph: "✗", tone: "error" };
   if (meta.status === "completed") {
     return { glyph: meta.role === "advisor" ? "✦" : "✓", tone: "success" };
@@ -242,6 +383,373 @@ function renderStreamEntryLines(
   return out;
 }
 
+function hasLiveRunnerEntries(entries: readonly AgentStreamEntry[]): boolean {
+  return entries.some(
+    (e) =>
+      e.kind === "action" ||
+      e.kind === "output" ||
+      e.kind === "verify" ||
+      e.kind === "verdict",
+  );
+}
+
+function pushWrappedLabelLine(
+  out: string[],
+  label: string,
+  value: string,
+  innerWidth: number,
+  theme: MinimalWidgetThemeLike | undefined,
+  valueTone: WidgetThemeTone = "text",
+  indent = "",
+): void {
+  const cleanValue = sanitizeLine(value);
+  if (!cleanValue) return;
+  const prefixPlain = `${indent}${label}`;
+  const prefixWidth = visibleWidth(prefixPlain);
+  const avail = Math.max(8, innerWidth - prefixWidth);
+  const wrapped = wrapTextWithAnsi(cleanValue, avail);
+  const contIndent = " ".repeat(Math.min(prefixWidth, Math.max(2, Math.floor(innerWidth / 3))));
+  for (let i = 0; i < wrapped.length; i++) {
+    const chunk = wrapped[i]!;
+    if (i === 0) {
+      out.push(
+        `${indent}${styleFg(theme, "dim", label)}${styleFg(theme, valueTone, chunk)}`,
+      );
+    } else {
+      out.push(`${contIndent}${styleFg(theme, valueTone, chunk)}`);
+    }
+  }
+}
+
+function pushWrappedBullet(
+  out: string[],
+  bullet: string,
+  text: string,
+  innerWidth: number,
+  theme: MinimalWidgetThemeLike | undefined,
+  bulletTone: WidgetThemeTone,
+  textTone: WidgetThemeTone,
+  indent = "  ",
+): void {
+  const prefixPlain = `${indent}${bullet} `;
+  const prefixWidth = visibleWidth(prefixPlain);
+  const avail = Math.max(8, innerWidth - prefixWidth);
+  const logicalLines = sanitizeMultilineEntry(text);
+  const contIndent = " ".repeat(Math.min(prefixWidth, Math.max(4, Math.floor(innerWidth / 3))));
+  let emittedFirst = false;
+  for (const logical of logicalLines) {
+    const wrapped = logical.length > 0 ? wrapTextWithAnsi(logical, avail) : [""];
+    for (const chunk of wrapped) {
+      if (!emittedFirst) {
+        emittedFirst = true;
+        out.push(
+          `${indent}${styleFg(theme, bulletTone, bullet)} ${styleFg(theme, textTone, chunk)}`,
+        );
+      } else {
+        out.push(`${contIndent}${styleFg(theme, textTone, chunk)}`);
+      }
+    }
+  }
+}
+
+function formatHydratedRoutingSummary(ctx: HydratedTaskContext): string | undefined {
+  const parts: string[] = [];
+  if (ctx.difficulty) {
+    parts.push(
+      ctx.escalatedFrom
+        ? `difficulty=${ctx.difficulty} (escalated from ${ctx.escalatedFrom})`
+        : `difficulty=${ctx.difficulty}`,
+    );
+  } else if (ctx.complexity) {
+    parts.push(`complexity=${ctx.complexity}`);
+  }
+  const modelSpec = formatModelThinkingLabel(ctx.modelUsed, ctx.thinkingUsed);
+  if (modelSpec) {
+    parts.push(`model=${modelSpec}`);
+  } else if (ctx.thinkingUsed) {
+    parts.push(`thinking=${ctx.thinkingUsed}`);
+  }
+  return parts.length > 0 ? parts.join(" · ") : undefined;
+}
+
+function renderHydratedContextCompactHeader(
+  ctx: HydratedTaskContext,
+  innerWidth: number,
+  theme: MinimalWidgetThemeLike | undefined,
+): string[] {
+  const out: string[] = [];
+  const metaParts: string[] = [];
+  if (ctx.ownedPaths.length > 0) {
+    const shown =
+      ctx.ownedPaths.length <= 3
+        ? ctx.ownedPaths.join(", ")
+        : `${ctx.ownedPaths.slice(0, 3).join(", ")} (+${ctx.ownedPaths.length - 3})`;
+    metaParts.push(`Paths: ${shown}`);
+  }
+  if (ctx.dependsOn.length > 0) {
+    const deps = ctx.dependsOn
+      .map((d) => (d.status ? `${d.id} (${d.status})` : d.id))
+      .join(", ");
+    metaParts.push(`Deps: ${deps}`);
+  }
+  if (metaParts.length > 0) {
+    pushWrappedLabelLine(out, "Context: ", metaParts.join(" | "), innerWidth, theme, "muted");
+  }
+  if (ctx.steeringNotes.length > 0) {
+    const latest = ctx.steeringNotes[ctx.steeringNotes.length - 1]!;
+    const countTag =
+      ctx.steeringNotes.length > 1 ? ` (${ctx.steeringNotes.length})` : "";
+    pushWrappedLabelLine(
+      out,
+      `Steering${countTag}: `,
+      latest,
+      innerWidth,
+      theme,
+      "warning",
+    );
+  }
+  if (out.length > 0) {
+    out.push(styleFg(theme, "borderMuted", "── Live stream ──"));
+  }
+  return out;
+}
+
+function renderHydratedContextFull(
+  ctx: HydratedTaskContext,
+  innerWidth: number,
+  theme: MinimalWidgetThemeLike | undefined,
+): string[] {
+  const out: string[] = [];
+  const heading =
+    ctx.kind === "final_verifier"
+      ? "Final Verification Snapshot"
+      : ctx.kind === "verifier"
+        ? "Verifier Snapshot"
+        : "Task Snapshot";
+  const statusTag = ctx.status === "queued_for_merge" ? "queued for merge" : ctx.status;
+  const phasePart = ctx.phase ? ` · ${ctx.phase}` : "";
+  out.push(
+    styleBold(
+      theme,
+      styleFg(theme, "accent", sanitizeLine(`${heading} [${statusTag}]${phasePart}`)),
+    ),
+  );
+
+  if (ctx.description && ctx.attempts.length === 0) {
+    const cleanDesc = sanitizeLine(ctx.description);
+    const shortDesc =
+      cleanDesc.length > 220 ? `${cleanDesc.slice(0, 219).trimEnd()}…` : cleanDesc;
+    pushWrappedLabelLine(out, "Goal: ", shortDesc, innerWidth, theme, "text");
+  }
+
+  const routingSummary = formatHydratedRoutingSummary(ctx);
+  if (routingSummary) {
+    pushWrappedLabelLine(out, "Routing: ", routingSummary, innerWidth, theme, "text");
+  }
+
+  if (ctx.failureReason) {
+    pushWrappedLabelLine(
+      out,
+      "Reason: ",
+      ctx.failureReason,
+      innerWidth,
+      theme,
+      ctx.status === "failed" ? "error" : "warning",
+    );
+  }
+
+  if (ctx.stalled) {
+    out.push(styleFg(theme, "warning", "⚠ Watchdog flagged agent as stalled"));
+  }
+
+  if (ctx.activeAction) {
+    pushWrappedLabelLine(
+      out,
+      "Live activity: ",
+      ctx.activeAction,
+      innerWidth,
+      theme,
+      "accent",
+    );
+  }
+  if (ctx.activeRecentOutput && ctx.activeRecentOutput !== ctx.activeAction) {
+    pushWrappedLabelLine(
+      out,
+      "Recent output: ",
+      ctx.activeRecentOutput,
+      innerWidth,
+      theme,
+      "muted",
+    );
+  }
+
+  if (ctx.dependsOn.length > 0) {
+    const depStr = ctx.dependsOn
+      .map((d) => (d.status ? `${d.id} (${d.status})` : d.id))
+      .join(", ");
+    pushWrappedLabelLine(out, "Depends on: ", depStr, innerWidth, theme, "text");
+  }
+
+  if (ctx.ownedPaths.length > 0) {
+    pushWrappedLabelLine(
+      out,
+      "Owned paths: ",
+      ctx.ownedPaths.join(", "),
+      innerWidth,
+      theme,
+      "text",
+    );
+  }
+
+  if (ctx.verifyCommands && ctx.verifyCommands.length > 0) {
+    pushWrappedLabelLine(
+      out,
+      "Verify cmds: ",
+      ctx.verifyCommands.join(" ; "),
+      innerWidth,
+      theme,
+      "muted",
+    );
+  }
+
+  if (ctx.acceptanceCriteria.length > 0) {
+    out.push(styleFg(theme, "dim", "Acceptance criteria:"));
+    for (const criterion of ctx.acceptanceCriteria) {
+      pushWrappedBullet(out, "•", criterion, innerWidth, theme, "muted", "text");
+    }
+  }
+
+  if (ctx.steeringNotes.length > 0) {
+    out.push(styleFg(theme, "warning", `Steering notes (${ctx.steeringNotes.length}):`));
+    for (const note of ctx.steeringNotes) {
+      pushWrappedBullet(out, "⇢", note, innerWidth, theme, "warning", "warning");
+    }
+  }
+
+  if (ctx.attempts.length > 0) {
+    const shownAttempts = ctx.attempts.slice(-3);
+    const omitted = ctx.attempts.length - shownAttempts.length;
+    const attHeading =
+      omitted > 0
+        ? `Latest attempts (showing last ${shownAttempts.length} of ${ctx.attempts.length}):`
+        : `Attempts (${ctx.attempts.length}):`;
+    out.push(styleFg(theme, "dim", attHeading));
+    for (const att of shownAttempts) {
+      const startMs = Date.parse(att.startedAt);
+      const endMs = Date.parse(att.endedAt);
+      const durPart =
+        Number.isFinite(startMs) && Number.isFinite(endMs)
+          ? ` (${formatDurationMs(Math.max(0, endMs - startMs))})`
+          : "";
+      const attMeta: string[] = [];
+      if (att.difficulty) attMeta.push(att.difficulty);
+      const attModel = formatModelThinkingLabel(att.modelUsed, att.thinkingUsed);
+      if (attModel) attMeta.push(attModel);
+      else if (att.thinkingUsed) attMeta.push(`thinking=${att.thinkingUsed}`);
+      const metaPart = attMeta.length > 0 ? ` · ${attMeta.join(" · ")}` : "";
+      const outcomeTone: WidgetThemeTone =
+        att.outcome === "integrated"
+          ? "success"
+          : att.outcome === "interrupted"
+            ? "warning"
+            : "error";
+      pushWrappedBullet(
+        out,
+        att.outcome === "integrated" ? "✓" : "✗",
+        `Attempt #${att.attempt} [${att.outcome}]${durPart}${metaPart}`,
+        innerWidth,
+        theme,
+        outcomeTone,
+        outcomeTone,
+      );
+      if (att.summary) {
+        pushWrappedBullet(out, "·", att.summary, innerWidth, theme, "dim", "text", "    ");
+      }
+      if (att.verdict) {
+        const verdictText = att.verdict.pass
+          ? "Verdict: PASS"
+          : `Verdict: REJECTED (${att.verdict.blockers.length} blocker${att.verdict.blockers.length === 1 ? "" : "s"})`;
+        pushWrappedBullet(
+          out,
+          "◆",
+          verdictText,
+          innerWidth,
+          theme,
+          att.verdict.pass ? "success" : "error",
+          att.verdict.pass ? "success" : "error",
+          "    ",
+        );
+        for (const b of att.verdict.blockers) {
+          const loc = b.line !== undefined ? `${b.path}:${b.line}` : b.path;
+          pushWrappedBullet(
+            out,
+            "✗",
+            `[${b.category}] ${loc} — ${b.description} (fix: ${b.requiredFix})`,
+            innerWidth,
+            theme,
+            "error",
+            "error",
+            "      ",
+          );
+        }
+        if (att.verdict.escalation) {
+          pushWrappedBullet(
+            out,
+            "⚠",
+            `Escalation (${att.verdict.escalation.kind}): ${att.verdict.escalation.summary}`,
+            innerWidth,
+            theme,
+            "warning",
+            "warning",
+            "      ",
+          );
+        }
+        for (const note of att.verdict.nonBlockingNotes.slice(0, 4)) {
+          if (note.trim()) {
+            pushWrappedBullet(out, "·", `note: ${note}`, innerWidth, theme, "dim", "muted", "      ");
+          }
+        }
+      }
+    }
+  }
+
+  if (ctx.blackboard.length > 0) {
+    out.push(styleFg(theme, "dim", `Blackboard (${ctx.blackboard.length}):`));
+    for (const entry of ctx.blackboard) {
+      const pathPart =
+        entry.paths && entry.paths.length > 0
+          ? ` [${entry.paths.join(", ")}]`
+          : "";
+      const tone: WidgetThemeTone =
+        entry.kind === "contract_blocker" || entry.kind === "warning"
+          ? "warning"
+          : "muted";
+      pushWrappedBullet(
+        out,
+        "•",
+        `[${entry.kind}/${entry.status}] (${entry.taskId}) ${entry.summary}${pathPart}`,
+        innerWidth,
+        theme,
+        tone,
+        tone,
+      );
+    }
+  }
+
+  if (ctx.lastDiagnostic) {
+    pushWrappedLabelLine(
+      out,
+      "Diagnostic: ",
+      ctx.lastDiagnostic,
+      innerWidth,
+      theme,
+      "error",
+    );
+  }
+
+  return out;
+}
+
 /**
  * Full-pane live stream viewer overlay for an individual swarm agent.
  * Uses Pi TUI's `ScrollView({ follow: "end" })` + embedded `Input` command bar.
@@ -257,13 +765,15 @@ export class AgentStreamOverlayComponent implements Component, Focusable {
   private readonly theme?: MinimalWidgetThemeLike;
   private readonly throttleMs: number;
   private readonly getNowMs: () => number;
+  private readonly onBeforeSwitchAgent?: AgentStreamOverlayOptions["onBeforeSwitchAgent"];
   private readonly onSteerWorker?: AgentStreamOverlayOptions["onSteerWorker"];
   private readonly onClose: () => void;
 
   private currentAgentNodeId: string;
   private readonly contentComponent: Component;
   private readonly scrollView: ScrollView;
-  private readonly commandInput: Input;
+  private commandInput: Input;
+  private currentPlaceholder: string;
   private statusNotice?: string;
   private unsubscribeStore?: () => void;
   private throttleTimer?: ReturnType<typeof setTimeout>;
@@ -280,6 +790,7 @@ export class AgentStreamOverlayComponent implements Component, Focusable {
         ? opts.throttleMs
         : DEFAULT_STREAM_RENDER_THROTTLE_MS;
     this.getNowMs = opts.getNowMs ?? (() => Date.now());
+    this.onBeforeSwitchAgent = opts.onBeforeSwitchAgent;
     this.onSteerWorker = opts.onSteerWorker;
     this.onClose = opts.onClose;
     this.currentAgentNodeId = opts.initialAgentNodeId;
@@ -293,17 +804,12 @@ export class AgentStreamOverlayComponent implements Component, Focusable {
       scrollbar: "auto",
     });
 
-    this.commandInput = new Input({
-      prompt: "> ",
-      placeholder: "Type /back or press Esc to return to main",
-    });
-    this.commandInput.focused = true;
-    this.commandInput.onEscape = () => {
-      this.close();
-    };
-    this.commandInput.onSubmit = (raw) => {
-      void this.handleCommandSubmit(raw);
-    };
+    const initialSteer = resolveWorkerSteerCapability(
+      this.store.getMeta(this.currentAgentNodeId),
+      typeof this.onSteerWorker === "function",
+    );
+    this.currentPlaceholder = initialSteer.placeholder;
+    this.commandInput = this.createCommandInput(this.currentPlaceholder);
 
     this.unsubscribeStore = this.store.onUpdate((changedId) => {
       if (this.closed) return;
@@ -311,6 +817,31 @@ export class AgentStreamOverlayComponent implements Component, Focusable {
         this.scheduleThrottledRender();
       }
     });
+  }
+
+  private createCommandInput(placeholder: string): Input {
+    const input = new Input({
+      prompt: "> ",
+      placeholder,
+    });
+    input.focused = this.focused;
+    input.onEscape = () => {
+      this.close();
+    };
+    input.onSubmit = (raw) => {
+      void this.handleCommandSubmit(raw);
+    };
+    return input;
+  }
+
+  private syncCommandInputPlaceholder(placeholder: string): void {
+    if (this.currentPlaceholder === placeholder) return;
+    const prevValue = this.commandInput.getValue();
+    this.currentPlaceholder = placeholder;
+    this.commandInput = this.createCommandInput(placeholder);
+    if (prevValue.length > 0) {
+      this.commandInput.setValue(prevValue);
+    }
   }
 
   getCurrentAgentNodeId(): string {
@@ -386,7 +917,14 @@ export class AgentStreamOverlayComponent implements Component, Focusable {
     const idx = ids.indexOf(this.currentAgentNodeId);
     const nextIdx =
       idx === -1 ? 0 : (idx + delta + ids.length) % ids.length;
-    this.currentAgentNodeId = ids[nextIdx]!;
+    const nextId = ids[nextIdx]!;
+    this.currentAgentNodeId = nextId;
+    this.onBeforeSwitchAgent?.(nextId);
+    const steerCap = resolveWorkerSteerCapability(
+      this.store.getMeta(nextId),
+      typeof this.onSteerWorker === "function",
+    );
+    this.syncCommandInputPlaceholder(steerCap.placeholder);
     this.statusNotice = undefined;
     this.scrollView.scrollToEnd();
     this.tui?.requestRender();
@@ -407,14 +945,16 @@ export class AgentStreamOverlayComponent implements Component, Focusable {
     }
 
     const meta = this.store.getMeta(this.currentAgentNodeId);
-    const canSteer =
-      meta?.role === "worker" &&
-      meta.status === "running" &&
-      Boolean(meta.taskId) &&
-      typeof this.onSteerWorker === "function";
+    const steerCap = resolveWorkerSteerCapability(
+      meta,
+      typeof this.onSteerWorker === "function",
+    );
 
-    if (canSteer && meta?.taskId) {
-      this.statusNotice = "Sending steer…";
+    if (steerCap.canSteer && meta?.taskId) {
+      this.statusNotice =
+        steerCap.delivery === "live"
+          ? "Sending live steer…"
+          : "Queuing steer…";
       this.tui?.requestRender();
       try {
         const res = await this.onSteerWorker!(meta.taskId, trimmed);
@@ -425,9 +965,19 @@ export class AgentStreamOverlayComponent implements Component, Focusable {
             trimmed,
             res.detail,
           );
-          this.statusNotice = res.detail
-            ? `Steered (${res.detail})`
-            : "Steered worker";
+          if (res.detail === "live") {
+            this.statusNotice = "Steered worker live (live)";
+          } else if (res.detail === "queued_note") {
+            this.statusNotice =
+              "Steer queued for next attempt/turn (queued_note)";
+          } else if (res.detail === "retry_with_note") {
+            this.statusNotice =
+              "Steer queued — task re-queued for retry (retry_with_note)";
+          } else {
+            this.statusNotice = res.detail
+              ? `Steered (${res.detail})`
+              : "Steered worker";
+          }
         } else {
           this.statusNotice = res.detail || "Could not steer worker";
         }
@@ -441,7 +991,17 @@ export class AgentStreamOverlayComponent implements Component, Focusable {
       return;
     }
 
-    this.statusNotice = "Type /back or press Esc to return to main";
+    if (
+      meta?.role === "worker" &&
+      (meta.taskStatus === "integrated" ||
+        meta.taskStatus === "skipped" ||
+        meta.status === "completed")
+    ) {
+      const doneState = meta.taskStatus === "skipped" ? "skipped" : "completed";
+      this.statusNotice = `Task is ${doneState} (read-only) — type /back or press Esc to return to main`;
+    } else {
+      this.statusNotice = "Type /back or press Esc to return to main";
+    }
     this.tui?.requestRender();
   }
 
@@ -521,8 +1081,11 @@ export class AgentStreamOverlayComponent implements Component, Focusable {
   private renderStreamBodyLines(innerWidth: number): string[] {
     const snap = this.store.getSnapshot(this.currentAgentNodeId);
     const lines: string[] = [];
+    const hydrated = snap?.hydratedContext;
+    const entries = snap?.entries ?? [];
+    const hasLive = hasLiveRunnerEntries(entries);
 
-    if (!snap || snap.entries.length === 0) {
+    if (!snap || (entries.length === 0 && !hydrated)) {
       const waitingMsg =
         snap?.meta.status === "completed"
           ? "Agent completed without buffered stream output."
@@ -531,6 +1094,24 @@ export class AgentStreamOverlayComponent implements Component, Focusable {
             : "Waiting for agent activity…";
       lines.push(styleFg(this.theme, "dim", waitingMsg));
       return lines;
+    }
+
+    if (hydrated && !hasLive) {
+      lines.push(...renderHydratedContextFull(hydrated, innerWidth, this.theme));
+      if (entries.length > 0) {
+        lines.push("");
+        lines.push(styleFg(this.theme, "borderMuted", "── Stream activity ──"));
+        for (const entry of entries) {
+          lines.push(...renderStreamEntryLines(entry, innerWidth, this.theme));
+        }
+      }
+      return lines;
+    }
+
+    if (hydrated && hasLive) {
+      lines.push(
+        ...renderHydratedContextCompactHeader(hydrated, innerWidth, this.theme),
+      );
     }
 
     if (snap.truncatedCount > 0) {
@@ -543,7 +1124,7 @@ export class AgentStreamOverlayComponent implements Component, Focusable {
       );
     }
 
-    for (const entry of snap.entries) {
+    for (const entry of entries) {
       lines.push(...renderStreamEntryLines(entry, innerWidth, this.theme));
     }
     return lines;
@@ -587,7 +1168,8 @@ export class AgentStreamOverlayComponent implements Component, Focusable {
       meta?.attempt !== undefined && meta.attempt > 1
         ? ` · #${meta.attempt}`
         : "";
-    const statusPart = meta?.status ? ` · ${meta.status}` : "";
+    const statusLabel = formatOverlayStatusLabel(meta);
+    const statusPart = statusLabel ? ` · ${statusLabel}` : "";
     const elapsedPart = meta?.startedAt
       ? ` · ${formatElapsed(meta.startedAt, meta.endedAt, nowMs)}`
       : "";
@@ -645,17 +1227,20 @@ export class AgentStreamOverlayComponent implements Component, Focusable {
     );
 
     // Command input row
+    const steerCap = resolveWorkerSteerCapability(
+      meta,
+      typeof this.onSteerWorker === "function",
+    );
+    this.syncCommandInputPlaceholder(steerCap.placeholder);
     this.commandInput.focused = this.focused;
     const inputLines = this.commandInput.render(innerWidth);
     const inputRow = inputLines[0] ?? "> ";
     lines.push(`${side} ${padOrClampToWidth(inputRow, innerWidth)} ${side}`);
 
     // Footer hint / status notice
-    const isRunningWorker =
-      meta?.role === "worker" && meta.status === "running" && Boolean(meta.taskId);
     const followLabel = this.scrollView.isFollowingEnd ? "ON" : "PAUSED";
-    const defaultHint = isRunningWorker
-      ? `[Esc or /back] main · [Enter] steer worker · [←/→] agent · [↑/↓] scroll · [f] follow:${followLabel}`
+    const defaultHint = steerCap.canSteer
+      ? `[Esc or /back] main · ${steerCap.footerHint} · [←/→] agent · [↑/↓] scroll · [f] follow:${followLabel}`
       : `[Esc or /back] main · [←/→] agent · [↑/↓ PgUp/PgDn] scroll · [f] follow:${followLabel}`;
     const footerText = this.statusNotice ?? defaultHint;
     const footerTone: WidgetThemeTone = this.statusNotice ? "warning" : "dim";
@@ -676,6 +1261,7 @@ export interface OpenAgentStreamOverlayParams {
   store: AgentStreamStore;
   initialAgentNodeId: string;
   getAgentIds: () => string[];
+  onBeforeSwitchAgent?: AgentStreamOverlayOptions["onBeforeSwitchAgent"];
   onSteerWorker?: AgentStreamOverlayOptions["onSteerWorker"];
   onHandle?: (handle: OverlayHandle) => void;
   onCloseReady?: (close: () => void) => void;
@@ -698,6 +1284,7 @@ export async function openAgentStreamOverlay(
         getAgentIds: params.getAgentIds,
         tui,
         theme: theme as unknown as MinimalWidgetThemeLike,
+        onBeforeSwitchAgent: params.onBeforeSwitchAgent,
         onSteerWorker: params.onSteerWorker,
         onClose: () => {
           done(undefined);

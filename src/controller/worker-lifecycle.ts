@@ -26,6 +26,7 @@ import { formatWorkerSpawnLabel } from "../task-lookup.ts";
 import type {
   AttemptOutcome,
   BlackboardEntry,
+  IntegratedTaskDigest,
   ModelThinkingSpec,
   PauseReason,
   RoleModelOverride,
@@ -305,6 +306,7 @@ export function resetStaleContractTaskInTx(
     activeRunId: null,
     pendingSpawnRequestId: null,
     candidateCommitSha: null,
+    integratedDigest: null,
     attemptBaseSha: expectedIntegrationSha,
   });
 }
@@ -942,6 +944,19 @@ async function dispatchSingleWorkerLocked(
 
   const updatedTask = host.store.getTask(task.id)!;
   const allTasks = host.store.listTasks();
+  const upstreamDigests: Record<string, IntegratedTaskDigest> = {};
+  if (updatedTask.dependsOn.length > 0) {
+    const depSet = new Set(updatedTask.dependsOn);
+    for (const parentTask of allTasks) {
+      if (
+        depSet.has(parentTask.id) &&
+        parentTask.status === "integrated" &&
+        parentTask.integratedDigest
+      ) {
+        upstreamDigests[parentTask.id] = parentTask.integratedDigest;
+      }
+    }
+  }
   const prompt = buildWorkerPrompt({
     run: host.requireRun(),
     task: updatedTask,
@@ -951,6 +966,7 @@ async function dispatchSingleWorkerLocked(
       callerTaskId: task.id,
       callerAttempt: attemptNum,
     }),
+    ...(Object.keys(upstreamDigests).length > 0 ? { upstreamDigests } : {}),
     subdirPrefix: host.worktree.subdirPrefix,
     retryContext,
   });

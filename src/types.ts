@@ -264,6 +264,26 @@ export interface TaskAttempt {
   endedAt: string;
 }
 
+export interface IntegratedFileStat {
+  path: string;
+  previousPath?: string;
+  addedLines: number;
+  deletedLines: number;
+  isBinary?: boolean;
+}
+
+export interface IntegratedSymbolSummary {
+  file: string;
+  signature: string;
+}
+
+export interface IntegratedTaskDigest {
+  changedFiles: IntegratedFileStat[];
+  exportedSymbols: IntegratedSymbolSummary[];
+  truncatedFilesCount?: number;
+  truncatedSymbolsCount?: number;
+}
+
 export interface TaskNode {
   id: string;
   title: string;
@@ -293,6 +313,7 @@ export interface TaskNode {
   worktreeBranch?: string;
   candidateCommitSha?: string;
   steeringNotes?: string[];
+  integratedDigest?: IntegratedTaskDigest;
 }
 
 export type BlackboardEntryStatus = "provisional" | "committed" | "discarded";

@@ -188,7 +188,7 @@ describe("TroopStore SQLite WAL persistence & transactions", () => {
     }
   });
 
-  it("preserves legacy persisted scoutToolBudget/verifierToolBudget and handles omitted/null budgets in SQLite runs", () => {
+  it("persists default scoutToolBudget/verifierToolBudget, preserves custom budgets, and honors explicit null unlimited opt-out across SQLite reload", () => {
     const repo = makeTempRepo();
     const storeLegacy = new TroopStore(repo, "legacy-budgets");
     try {
@@ -201,7 +201,7 @@ describe("TroopStore SQLite WAL persistence & transactions", () => {
       storeLegacy.close();
     }
 
-    // Simulate a pre-existing DB row that persisted explicit tool budgets
+    // Verify new runs persist sensible default tool budgets while keeping other optional caps omitted
     const dbPath = path.join(getRunDir(repo, "legacy-budgets"), "state.sqlite");
     const rawDb = new DatabaseSync(dbPath);
     try {
@@ -209,9 +209,8 @@ describe("TroopStore SQLite WAL persistence & transactions", () => {
         .prepare("SELECT config_json FROM runs WHERE id = ?")
         .get("legacy-budgets") as { config_json: string };
       const parsed = JSON.parse(row.config_json) as Record<string, unknown>;
-      // New runs omit optional caps by default
-      assert.equal("scoutToolBudget" in parsed, false);
-      assert.equal("verifierToolBudget" in parsed, false);
+      assert.deepEqual(parsed.scoutToolBudget, { soft: 20, hard: 25 });
+      assert.deepEqual(parsed.verifierToolBudget, { soft: 20, hard: 25 });
       assert.equal("maxTotalSpawns" in parsed, false);
       assert.equal("maxBudgetUsd" in parsed, false);
       assert.equal("subagentTimeoutMs" in parsed, false);
@@ -240,7 +239,7 @@ describe("TroopStore SQLite WAL persistence & transactions", () => {
       reopened.close();
     }
 
-    // Also verify null/omitted caps in persisted config_json resolve cleanly to unlimited
+    // Verify explicit null opt-out resolves to unlimited while omitted legacy fields fall back to safe defaults
     const rawDb2 = new DatabaseSync(dbPath);
     try {
       const row = rawDb2
@@ -263,17 +262,45 @@ describe("TroopStore SQLite WAL persistence & transactions", () => {
     try {
       const run = reopened2.getRun()!;
       assert.equal(run.config.scoutToolBudget, undefined);
-      assert.equal(run.config.verifierToolBudget, undefined);
+      assert.equal("scoutToolBudget" in run.config, false);
+      assert.deepEqual(run.config.verifierToolBudget, { soft: 20, hard: 25 });
       assert.equal(run.config.maxTotalSpawns, undefined);
       assert.equal(run.config.maxBudgetUsd, undefined);
       assert.equal(run.config.subagentTimeoutMs, undefined);
-      assert.equal("scoutToolBudget" in run.config, false);
-      assert.equal("verifierToolBudget" in run.config, false);
       assert.equal("maxTotalSpawns" in run.config, false);
       assert.equal("maxBudgetUsd" in run.config, false);
       assert.equal("subagentTimeoutMs" in run.config, false);
     } finally {
       reopened2.close();
+    }
+
+    // Verify explicit null unlimited opt-out passed to createRun survives full SQLite round-trip
+    const storeUnlimited = new TroopStore(repo, "unlimited-budgets");
+    try {
+      const created = storeUnlimited.createRun({
+        goal: "Explicit unlimited opt-out",
+        baseCommit: "abc123",
+        status: "completed",
+        config: {
+          scoutToolBudget: null,
+          verifierToolBudget: null,
+        },
+      });
+      assert.equal(created.config.scoutToolBudget, undefined);
+      assert.equal(created.config.verifierToolBudget, undefined);
+    } finally {
+      storeUnlimited.close();
+    }
+
+    const reopenedUnlimited = new TroopStore(repo, "unlimited-budgets");
+    try {
+      const reloaded = reopenedUnlimited.getRun()!;
+      assert.equal(reloaded.config.scoutToolBudget, undefined);
+      assert.equal(reloaded.config.verifierToolBudget, undefined);
+      assert.equal("scoutToolBudget" in reloaded.config, false);
+      assert.equal("verifierToolBudget" in reloaded.config, false);
+    } finally {
+      reopenedUnlimited.close();
     }
   });
 

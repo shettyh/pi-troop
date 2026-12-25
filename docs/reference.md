@@ -52,8 +52,10 @@ While scouts or a wave are active, `pi-troop` mounts a persistent, focusable tre
 - **Scouts:** Live `⌕ scout · <topic>` rows while scouting; automatically collapses to `▸ ✓ scouts (N/N)` once a wave dispatches (still expandable to inspect scout streams).
 - **Advisor:** First-class `✦ advisor [model]` rows shown only when `models.advisor` is configured and an advisor consultation is active or ran (`plan critique`, `stuck diagnosis`, `triage`); selectable to inspect in the read-only live stream overlay. Renders zero rows when disabled or unused.
 - **Phase groups:** Collapsible `▾ Phase N (done/total)` headers shown only when tasks carry `phase`; otherwise tasks appear flat directly under the root.
-- **Worker tasks:** Status glyph (`●` running, `◆` verifying, `⧗` queued for merge, `✓` integrated, `○` pending, `⚠` stalled/blocked, `✗` failed), task ID & title, optional `[easy]`/`[med]`/`[hard]` badge (shown only when tiered worker models are configured or a task escalated), attempt `#N` (when `> 1`), live current action, and elapsed time.
+- **Worker tasks:** Status glyph (`●` running, `◆` verifying, `⧗` queued for merge, `✓` integrated, `○` pending, `⚠` stalled/blocked, `✗` failed), task ID & title, subtle `[easy]`/`[med]`/`[hard]` (or `[↑med]`/`[↑hard]` when escalated) badge where terminal width permits (`>= 60` cols), attempt `#N` (when `> 1`), live current action — plus `waiting on <deps>` on pending tasks and concrete failure/blocker reasons (`blocked by <task> (failed)`, `contract blocker: ...`) on blocked/failed rows.
+- **Persistent attention banners:** Pause reasons, diagnostics, contract blockers, and pending-proposal alerts stay visible even while the tree widget is focused for inspection.
 - **Child sub-nodes:** Live `◆ verifier` (showing live verifier actions) and `⇄ merge` nodes under active/merging tasks, plus `◆ final-verify` during final verification.
+- **SQLite / snapshot hydration:** Opening any pending, queued, verifying, blocked, failed, completed, or post-`/reload` task in the stream viewer hydrates persisted task context (`ownedPaths`, `dependsOn` with parent statuses, `acceptanceCriteria`, difficulty/escalation/model routing, latest attempt verdicts/blockers, steering notes, and relevant blackboard entries) instead of showing an empty stream. Live stream entries continue to stream smoothly whenever active.
 
 ### Navigation & Controls
 
@@ -66,7 +68,7 @@ While scouts or a wave are active, `pi-troop` mounts a persistent, focusable tre
 | Return to main editor from tree | `↑` at row 0, `Esc`, or start typing any character (forwards keystroke directly into the editor) |
 | Scroll inside agent stream view | `↑` / `↓`, `PgUp` / `PgDn`, `Home` / `End`, or mouse wheel (`f` resumes tail follow when paused) |
 | Cycle between swarm agents in stream view | `←` / `→` (when command bar is empty) |
-| Steer a running worker from stream view | Type a message in the bottom bar and press `Enter` |
+| Steer any non-terminal worker from stream view | Type a message in the bottom bar and press `Enter` (delivers live for `running` workers; queues/re-queues for `pending`, `queued`, `queued_for_merge`, `verifying`, `blocked`, and `failed` tasks; read-only for `scout`/`verifier`/`advisor` and `completed` tasks) |
 | Return to main orchestrator from stream view | `Esc`, or type `/back` or `/main` in the bottom bar |
 
 ---
@@ -142,7 +144,9 @@ Existing `~/.pi/agent/troop.json` files continue to load cleanly: legacy `roleMo
 ### Automated Verification & Adaptive Review
 
 - **Split fast per-merge vs. full final checks:** `pi-troop` automatically detects repository scripts from `package.json` (npm/pnpm/yarn/bun), `Cargo.toml`, `go.mod`, `pyproject.toml`, or `Makefile`, running fast `typecheck`/`lint` checks per merge and full test suites at final verification. Commands exceeding 30s are tracked in repository memory and automatically demoted from per-merge to final-only. Model tool calls cannot disable verification commands.
-- **Adaptive fresh-context review:** Selectively runs fresh-context per-task reviews based on risk, difficulty, downgraded worker tier, diff size, contract changes, and prior failures, followed by a holistic final adversarial review across the full integrated diff (automatically skipped when redundant for docs/tests-only changes or a single already-reviewed task).
+- **Adaptive fresh-context review & Wave-0 declaration fast-track:** Selectively runs fresh-context per-task reviews based on risk, difficulty, downgraded worker tier, diff size, contract changes, and prior failures, followed by a holistic final adversarial review across the full integrated diff (automatically skipped when redundant for docs/tests-only changes or a single already-reviewed task). Verified pure TypeScript declaration-only diffs (`type`/`interface`/`enum`/`export type` declarations with no runtime logic, sensitive paths, or contract-breaking edits) defer per-task LLM review to final adversarial review so parallel downstream waves unblock immediately.
+- **Deterministic verified upstream handoffs:** On Step 5 task integration, the controller deterministically extracts a bounded digest (changed files + exported symbols, zero extra LLM calls) persisted in SQLite and automatically injected into downstream `dependsOn` workers alongside committed blackboard notes.
+- **Bounded read-only tool budgets:** `troop-scout` and `troop-verifier` default to `{ soft: 20, hard: 25 }` read/search tool-call caps (`DEFAULT_SCOUT_TOOL_BUDGET` / `DEFAULT_VERIFIER_TOOL_BUDGET`) to keep exploration and review fast; programmatic callers can pass `scoutToolBudget: null` or `verifierToolBudget: null` to opt out for unlimited tool calls (preserved across `/reload`).
 
 ### Smart Landing
 
