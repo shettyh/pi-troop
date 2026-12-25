@@ -1730,6 +1730,12 @@ export function registerTroopOrchestratorHooksAndTools(
             ...(activeMaxBudgetUsd !== undefined
               ? { maxBudgetUsd: activeMaxBudgetUsd }
               : {}),
+            ...(isWaveActive
+              ? {
+                  scoutToolBudget:
+                    activeSnap.run.config.scoutToolBudget ?? null,
+                }
+              : {}),
             userConfigOpts: host.getUserConfigOpts(),
             signal,
             onAgentTelemetry: host.onScoutTelemetry

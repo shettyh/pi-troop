@@ -20,6 +20,7 @@ import {
   INTEGRATED_DIGEST_MAX_SYMBOLS,
   extractIntegratedTaskDigest,
 } from "../src/controller/merge-pipeline.ts";
+import { executeTroopScout } from "../src/extension/scout-tool.ts";
 import {
   buildUpstreamDependencyHandoffsSection,
   buildWorkerPrompt,
@@ -1130,5 +1131,64 @@ describe("End-to-end Wave-0 fast-track + controller-extracted verified upstream 
     assert.match(serviceSpawn.task, /`export type UserId = string`/);
     assert.match(serviceSpawn.task, /`export enum UserRole`/);
     assert.match(serviceSpawn.task, /`export interface User`/);
+  });
+
+  it("executeTroopScout applies DEFAULT_SCOUT_TOOL_BUDGET ({ soft: 20, hard: 25 }) and supports explicit null unlimited opt-out", async () => {
+    const { repoRoot } = initTempGitRepo();
+    const missingGlobalCfg = path.join(repoRoot, "..", "missing-global.json");
+
+    const spawned: SpawnRequest[] = [];
+    const runner = new FakeRunnerAdapter({
+      onSpawn: (req, handle) => {
+        spawned.push(req);
+        handle.complete({ output: "Scout findings" });
+      },
+    });
+
+    // 1. Default -> { soft: 20, hard: 25, block: ["read", "grep", "find", "ls"] }
+    await executeTroopScout(
+      { queries: [{ id: "q1", topic: "Default budget", question: "Inspect repo" }] },
+      {
+        repoRoot,
+        runner,
+        userConfigOpts: { env: { PI_TROOP_GLOBAL_CONFIG: missingGlobalCfg } },
+      },
+    );
+    assert.equal(spawned.length, 1);
+    assert.deepEqual(spawned[0]!.toolBudget, {
+      soft: 20,
+      hard: 25,
+      block: ["read", "grep", "find", "ls"],
+    });
+
+    // 2. Explicit null opt-out -> toolBudget completely omitted
+    await executeTroopScout(
+      { queries: [{ id: "q2", topic: "Unlimited opt-out", question: "Inspect repo" }] },
+      {
+        repoRoot,
+        runner,
+        scoutToolBudget: null,
+        userConfigOpts: { env: { PI_TROOP_GLOBAL_CONFIG: missingGlobalCfg } },
+      },
+    );
+    assert.equal(spawned.length, 2);
+    assert.equal("toolBudget" in spawned[1]!, false);
+
+    // 3. Explicit custom budget override
+    await executeTroopScout(
+      { queries: [{ id: "q3", topic: "Custom budget", question: "Inspect repo" }] },
+      {
+        repoRoot,
+        runner,
+        scoutToolBudget: { soft: 8, hard: 12 },
+        userConfigOpts: { env: { PI_TROOP_GLOBAL_CONFIG: missingGlobalCfg } },
+      },
+    );
+    assert.equal(spawned.length, 3);
+    assert.deepEqual(spawned[2]!.toolBudget, {
+      soft: 8,
+      hard: 12,
+      block: ["read", "grep", "find", "ls"],
+    });
   });
 });

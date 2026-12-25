@@ -1,6 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import path from "node:path";
+import { validateToolBudget } from "../config.ts";
+import { toDelegationToolBudget } from "../controller/types.ts";
 import { formatUsd } from "../format-utils.ts";
 import { buildCleanGitEnv } from "../io.ts";
 import { buildScoutResearchPrompt } from "../prompts/builders.ts";
@@ -16,6 +18,7 @@ import type {
   RunnerAdapter,
   RunnerEvent,
   SpawnRequest,
+  ToolBudget,
 } from "../types.ts";
 import {
   detectSuggestedVerifyCommands,
@@ -68,6 +71,7 @@ export interface ExecuteTroopScoutOptions {
   hasUI?: boolean;
   currentRunCostUsd?: number;
   maxBudgetUsd?: number;
+  scoutToolBudget?: ToolBudget | null;
   userConfigOpts?: UserConfigOptions;
   signal?: AbortSignal;
   onUpdate?: (update: TroopScoutProgressUpdate) => void;
@@ -396,6 +400,13 @@ export async function executeTroopScout(
   const effective = loadEffectiveConfig(opts.userConfigOpts);
   const maxConcurrency = Math.max(1, effective.config.maxConcurrency || 4);
   const scoutModelOverride = effective.config.roleModels?.["troop-scout"];
+  const resolvedScoutBudget =
+    opts.scoutToolBudget === null
+      ? undefined
+      : opts.scoutToolBudget !== undefined
+        ? validateToolBudget(opts.scoutToolBudget, "scoutToolBudget")
+        : effective.config.scoutToolBudget;
+  const scoutToolBudget = toDelegationToolBudget(resolvedScoutBudget);
   const subdirPrefix = computeSubdirPrefix(opts.repoRoot, opts.cwd);
   const ownerRunId =
     opts.activeRunId?.trim() || `scout-${randomBytes(4).toString("hex")}`;
@@ -684,7 +695,7 @@ export async function executeTroopScout(
     };
     waitersByRequestId.set(requestId, waiter);
 
-    // Strictly delegation mode, read-only troop-scout role, NO outputSchema, NO restrictive toolBudget.
+    // Strictly delegation mode, read-only troop-scout role, NO outputSchema; apply configured scoutToolBudget (default { soft: 20, hard: 25 }, null = unlimited).
     const spawnReq: SpawnRequest = {
       ownerRunId,
       nodeId: `scout:${query.id}`,
@@ -697,6 +708,9 @@ export async function executeTroopScout(
       ...(scoutModelOverride?.model ? { model: scoutModelOverride.model } : {}),
       ...(scoutModelOverride?.thinking
         ? { thinking: scoutModelOverride.thinking }
+        : {}),
+      ...(scoutToolBudget !== undefined
+        ? { toolBudget: scoutToolBudget }
         : {}),
       ...(effective.config.subagentTimeoutMs !== undefined
         ? { timeoutMs: effective.config.subagentTimeoutMs }
