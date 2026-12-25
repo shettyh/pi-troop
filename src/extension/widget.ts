@@ -17,11 +17,16 @@ import {
   pluralize,
   type TroopStatusSnapshotLike,
 } from "../cli-format.ts";
+import {
+  formatAdvisorModeLabel,
+  formatModelThinkingLabel,
+} from "../cli/format.ts";
 import { formatDurationMs, formatUsd } from "../format-utils.ts";
 import { formatShortRoleLabel } from "../task-lookup.ts";
 import type {
   ActiveVerifierActivity,
   ActiveWorkerActivity,
+  AdvisorConsultationMode,
   PauseReason,
   TaskNode,
   WorkerTier,
@@ -59,6 +64,7 @@ export interface TroopWidgetRenderOptions {
   theme?: MinimalWidgetThemeLike;
   landing?: TroopLandingState | null;
   scouts?: readonly AgentStreamMeta[];
+  advisors?: readonly AgentStreamMeta[];
   nowMs?: number;
   includeDivider?: boolean;
   showTreeHint?: boolean;
@@ -451,6 +457,7 @@ function buildSummarySegments(
   landing: TroopLandingState | null | undefined,
   width: number,
   verifyingCount: number,
+  activeAdvisorCount = 0,
 ): StyledSegment[] {
   const { run, tasks, activeWorkers, mergeQueueDepth } = snapshot;
   const counts = countTasksByStatus(tasks);
@@ -487,6 +494,9 @@ function buildSummarySegments(
       }
       if (verifyingCount > 0) {
         groups.push([{ text: `${verifyingCount} verifying`, tone: "accent" }]);
+      }
+      if (activeAdvisorCount > 0) {
+        groups.push([{ text: `${activeAdvisorCount} advising`, tone: "accent" }]);
       }
       if (
         activeWorkers === 0 &&
@@ -659,7 +669,7 @@ function buildSummarySegments(
 }
 
 interface ActiveAgentRow {
-  kind: "worker" | "verifier" | "scout" | "final_verifier";
+  kind: "worker" | "verifier" | "scout" | "final_verifier" | "advisor";
   agentNodeId?: string;
   taskId: string;
   taskTitle?: string;
@@ -669,6 +679,264 @@ interface ActiveAgentRow {
   elapsed?: string;
   stalled?: boolean;
   tierBadge?: string;
+  advisorStatus?: "running" | "completed" | "failed" | "stopped";
+}
+
+interface ResolvedAdvisorItem {
+  agentNodeId: string;
+  requestId?: string;
+  mode?: AdvisorConsultationMode;
+  taskId?: string;
+  modelSpec?: string;
+  status: "running" | "completed" | "failed" | "stopped";
+  action: string;
+  startedAt?: string;
+  endedAt?: string;
+  durationMs?: number;
+  elapsed?: string;
+  stalled?: boolean;
+}
+
+function canonicalAdvisorNodeId(
+  agentNodeId?: string,
+  requestId?: string,
+): string {
+  if (agentNodeId && agentNodeId.trim().length > 0) {
+    return agentNodeId.startsWith("advisor:")
+      ? agentNodeId
+      : `advisor:${agentNodeId}`;
+  }
+  if (requestId && requestId.trim().length > 0) {
+    return requestId.startsWith("advisor:")
+      ? requestId
+      : `advisor:${requestId}`;
+  }
+  return "advisor:consultation";
+}
+
+function formatAdvisorActionSummary(item: ResolvedAdvisorItem): string {
+  const modeLabel = formatAdvisorModeLabel(item.mode);
+  const modeWithTask = item.taskId
+    ? `${modeLabel} (${sanitizeInline(item.taskId)})`
+    : modeLabel;
+  const cleanAction = sanitizeInline(item.action);
+
+  if (item.status === "running") {
+    if (cleanAction && cleanAction !== "consulting…") {
+      return `${modeWithTask} · ${cleanAction}`;
+    }
+    return `${modeWithTask} · consulting…`;
+  }
+  if (item.status === "completed") {
+    if (cleanAction && cleanAction !== "done" && cleanAction !== "completed") {
+      return `${modeWithTask} · ✓ ${cleanAction}`;
+    }
+    return `${modeWithTask} · ✓ done`;
+  }
+  if (item.status === "failed") {
+    if (cleanAction && cleanAction !== "failed") {
+      return `${modeWithTask} · ✗ ${cleanAction}`;
+    }
+    return `${modeWithTask} · ✗ failed`;
+  }
+  return `${modeWithTask} · stopped`;
+}
+
+function advisorStatusTone(item: ResolvedAdvisorItem): WidgetThemeTone {
+  if (item.stalled) return "warning";
+  switch (item.status) {
+    case "running":
+      return "accent";
+    case "completed":
+      return "success";
+    case "failed":
+      return "error";
+    case "stopped":
+    default:
+      return "dim";
+  }
+}
+
+function resolveAdvisorItems(
+  snapshot: TroopStatusSnapshotLike | null | undefined,
+  storeAdvisors: readonly AgentStreamMeta[] | undefined,
+  nowMs: number,
+): ResolvedAdvisorItem[] {
+  const hasActive =
+    snapshot?.activeAdvisorActivities !== undefined &&
+    Object.keys(snapshot.activeAdvisorActivities).length > 0;
+  const hasRecent =
+    snapshot?.recentAdvisorRecords !== undefined &&
+    snapshot.recentAdvisorRecords.length > 0;
+  const hasStore = storeAdvisors !== undefined && storeAdvisors.length > 0;
+  if (!hasActive && !hasRecent && !hasStore) {
+    return [];
+  }
+
+  const orderedKeys: string[] = [];
+  const byNodeId = new Map<string, ResolvedAdvisorItem>();
+  const nodeIdByRequestId = new Map<string, string>();
+
+  const registerKey = (key: string, requestId?: string): void => {
+    if (!byNodeId.has(key)) {
+      orderedKeys.push(key);
+    }
+    if (requestId) {
+      nodeIdByRequestId.set(requestId, key);
+    }
+  };
+
+  if (storeAdvisors) {
+    for (const s of storeAdvisors) {
+      const key = canonicalAdvisorNodeId(s.agentNodeId, s.requestId);
+      const status: ResolvedAdvisorItem["status"] =
+        s.status === "queued" ? "running" : s.status;
+      const modelSpec = formatModelThinkingLabel(s.model, s.thinking);
+      const action = s.currentAction
+        ? sanitizeInline(s.currentAction)
+        : status === "completed"
+          ? "done"
+          : status === "failed"
+            ? s.error
+              ? sanitizeInline(s.error)
+              : "failed"
+            : status === "stopped"
+              ? "stopped"
+              : "consulting…";
+      const endRef = s.endedAt ? Date.parse(s.endedAt) : nowMs;
+      const elapsed = s.startedAt
+        ? formatElapsed(s.startedAt, Number.isFinite(endRef) ? endRef : nowMs)
+        : undefined;
+      registerKey(key, s.requestId);
+      byNodeId.set(key, {
+        agentNodeId: key,
+        ...(s.requestId ? { requestId: s.requestId } : {}),
+        ...(s.advisorMode ? { mode: s.advisorMode } : {}),
+        ...(s.taskId ? { taskId: s.taskId } : {}),
+        ...(modelSpec ? { modelSpec } : {}),
+        status,
+        action,
+        startedAt: s.startedAt,
+        ...(s.endedAt ? { endedAt: s.endedAt } : {}),
+        ...(elapsed ? { elapsed } : {}),
+        ...(s.stalled !== undefined ? { stalled: s.stalled } : {}),
+      });
+    }
+  }
+
+  if (snapshot?.recentAdvisorRecords) {
+    for (const rec of snapshot.recentAdvisorRecords) {
+      const existingKey =
+        nodeIdByRequestId.get(rec.requestId) ??
+        canonicalAdvisorNodeId(undefined, rec.requestId);
+      const existing = byNodeId.get(existingKey);
+      const modelSpec =
+        formatModelThinkingLabel(rec.model, rec.thinking) ??
+        existing?.modelSpec;
+      const summaryText = rec.advice?.summary ?? rec.summary;
+      const recAction =
+        rec.status === "failed"
+          ? rec.error
+            ? sanitizeInline(rec.error)
+            : "failed"
+          : rec.status === "completed"
+            ? summaryText
+              ? sanitizeInline(summaryText)
+              : "done"
+            : existing?.action || "consulting…";
+      const endRef = rec.endedAt ? Date.parse(rec.endedAt) : nowMs;
+      const elapsed =
+        rec.durationMs !== undefined
+          ? formatDurationMs(Math.max(0, rec.durationMs))
+          : rec.startedAt
+            ? formatElapsed(
+                rec.startedAt,
+                Number.isFinite(endRef) ? endRef : nowMs,
+              )
+            : existing?.elapsed;
+      registerKey(existingKey, rec.requestId);
+      byNodeId.set(existingKey, {
+        agentNodeId: existingKey,
+        requestId: rec.requestId,
+        mode: rec.mode ?? existing?.mode,
+        ...(rec.taskId || existing?.taskId
+          ? { taskId: rec.taskId ?? existing?.taskId }
+          : {}),
+        ...(modelSpec ? { modelSpec } : {}),
+        status: rec.status,
+        action: recAction,
+        startedAt: rec.startedAt ?? existing?.startedAt,
+        ...(rec.endedAt || existing?.endedAt
+          ? { endedAt: rec.endedAt ?? existing?.endedAt }
+          : {}),
+        ...(rec.durationMs !== undefined ? { durationMs: rec.durationMs } : {}),
+        ...(elapsed ? { elapsed } : {}),
+        ...(rec.status === "running" && existing?.stalled !== undefined
+          ? { stalled: existing.stalled }
+          : {}),
+      });
+    }
+  }
+
+  if (snapshot?.activeAdvisorActivities) {
+    for (const act of Object.values(snapshot.activeAdvisorActivities)) {
+      const existingKey =
+        (act.requestId ? nodeIdByRequestId.get(act.requestId) : undefined) ??
+        canonicalAdvisorNodeId(act.agentNodeId, act.requestId);
+      const existing = byNodeId.get(existingKey);
+      const modelSpec =
+        formatModelThinkingLabel(act.model, act.thinking) ??
+        existing?.modelSpec;
+      const cleanAction = act.currentAction
+        ? sanitizeInline(act.currentAction)
+        : "";
+      const cleanRecent = act.recentOutput
+        ? sanitizeInline(act.recentOutput)
+        : "";
+      const action =
+        cleanAction ||
+        cleanRecent ||
+        (existing?.status === "running" ? existing.action : "") ||
+        "consulting…";
+      const elapsed = formatElapsed(act.startedAt, nowMs) ?? existing?.elapsed;
+      registerKey(existingKey, act.requestId);
+      byNodeId.set(existingKey, {
+        agentNodeId: existingKey,
+        requestId: act.requestId,
+        mode: act.mode ?? existing?.mode,
+        ...(act.taskId || existing?.taskId
+          ? { taskId: act.taskId ?? existing?.taskId }
+          : {}),
+        ...(modelSpec ? { modelSpec } : {}),
+        status: "running",
+        action,
+        startedAt: act.startedAt,
+        ...(elapsed ? { elapsed } : {}),
+        ...(act.stalled !== undefined
+          ? { stalled: act.stalled }
+          : existing?.stalled !== undefined
+            ? { stalled: existing.stalled }
+            : {}),
+      });
+    }
+  }
+
+  return orderedKeys
+    .map((key) => byNodeId.get(key))
+    .filter((item): item is ResolvedAdvisorItem => item !== undefined);
+}
+
+function advisorItemToActiveRow(item: ResolvedAdvisorItem): ActiveAgentRow {
+  return {
+    kind: "advisor",
+    agentNodeId: item.agentNodeId,
+    taskId: "advisor",
+    tierBadge: item.modelSpec ? `[${item.modelSpec}]` : undefined,
+    action: formatAdvisorActionSummary(item),
+    elapsed: item.elapsed,
+    stalled: item.stalled,
+    advisorStatus: item.status,
+  };
 }
 
 function hasConfiguredTierModels(snapshot: TroopStatusSnapshotLike): boolean {
@@ -780,8 +1048,10 @@ const TASK_SCOPED_PAUSE_REASONS = new Set<PauseReason>([
 ]);
 
 function agentOverflowPriority(row: ActiveAgentRow): number {
-  if (row.kind === "worker" && row.stalled) return 0;
+  if ((row.kind === "worker" || row.kind === "advisor") && row.stalled) return 0;
+  if (row.kind === "advisor" && row.advisorStatus === "running") return 1;
   if (row.kind === "verifier") return 1;
+  if (row.kind === "advisor") return 2;
   return 2;
 }
 
@@ -811,7 +1081,13 @@ export function sliceActiveAgentsForBudget(
 function collectActiveAgentRows(
   snapshot: TroopStatusSnapshotLike,
   nowMs: number,
-): { rows: ActiveAgentRow[]; verifyingCount: number; hasStalled: boolean } {
+  storeAdvisors?: readonly AgentStreamMeta[],
+): {
+  rows: ActiveAgentRow[];
+  verifyingCount: number;
+  activeAdvisorCount: number;
+  hasStalled: boolean;
+} {
   const { tasks, activeWorkerActivities, activeVerifierActivities } = snapshot;
   const taskMap = new Map<string, TaskNode>();
   for (const t of tasks) {
@@ -930,9 +1206,25 @@ function collectActiveAgentRows(
     }
   }
 
+  const resolvedAdvisors = resolveAdvisorItems(snapshot, storeAdvisors, nowMs);
+  const activeAdvisorItems = resolvedAdvisors.filter(
+    (a) => a.status === "running",
+  );
+  const recentAdvisorItems = resolvedAdvisors.filter(
+    (a) => a.status !== "running",
+  );
+  for (const adv of activeAdvisorItems) {
+    if (adv.stalled) hasStalled = true;
+  }
+  const advisorRows: ActiveAgentRow[] = [
+    ...activeAdvisorItems.map(advisorItemToActiveRow),
+    ...recentAdvisorItems.slice(-1).map(advisorItemToActiveRow),
+  ];
+
   return {
-    rows: [...workerRows, ...verifierRows],
+    rows: [...advisorRows, ...workerRows, ...verifierRows],
     verifyingCount: seenVerifying.size,
+    activeAdvisorCount: activeAdvisorItems.length,
     hasStalled,
   };
 }
@@ -1043,7 +1335,7 @@ function buildTreeRows(
       ];
     }
     if (failedTasks.length > 0) {
-      return failedTasks.slice(0, 2).map((t) => {
+      const failureRows: TreeRow[] = failedTasks.slice(0, 2).map((t) => {
         const cleanId = sanitizeInline(t.id);
         const cleanTitle = t.title ? clipText(t.title, 28) : "";
         return {
@@ -1053,6 +1345,12 @@ function buildTreeRows(
           text: `${cleanId}${cleanTitle ? ` · ${cleanTitle}` : ""} failed — ask Pi to retry or fix`,
         };
       });
+      const advisorRows = activeAgents.filter((a) => a.kind === "advisor");
+      if (advisorRows.length > 0) {
+        const budget = Math.max(0, MAX_TREE_ROWS - failureRows.length);
+        failureRows.push(...sliceActiveAgentsForBudget(advisorRows, budget));
+      }
+      return failureRows;
     }
     return [
       {
@@ -1064,7 +1362,16 @@ function buildTreeRows(
     ];
   }
 
-  // verifying_final, completed -> calm 1-line bar
+  if (run.status === "verifying_final") {
+    const runningAdvisors = activeAgents.filter(
+      (a) => a.kind === "advisor" && a.advisorStatus === "running",
+    );
+    if (runningAdvisors.length > 0) {
+      return sliceActiveAgentsForBudget(runningAdvisors, MAX_TREE_ROWS);
+    }
+  }
+
+  // verifying_final (no active advisor), completed -> calm 1-line bar
   return [];
 }
 
@@ -1076,19 +1383,31 @@ function renderActiveAgentTreeLine(
 ): string {
   const connector = isLast ? " └─ " : " ├─ ";
   const glyph =
-    row.kind === "verifier" || row.kind === "final_verifier"
-      ? "◆"
-      : row.kind === "scout"
-        ? "⌕"
-        : row.stalled
-          ? "⚠"
-          : "●";
+    row.kind === "advisor"
+      ? "✦"
+      : row.kind === "verifier" || row.kind === "final_verifier"
+        ? "◆"
+        : row.kind === "scout"
+          ? "⌕"
+          : row.stalled
+            ? "⚠"
+            : "●";
   const glyphTone: WidgetThemeTone =
-    row.kind === "verifier" || row.kind === "final_verifier"
-      ? "accent"
-      : row.stalled
+    row.kind === "advisor"
+      ? row.stalled
         ? "warning"
-        : "accent";
+        : row.advisorStatus === "completed"
+          ? "success"
+          : row.advisorStatus === "failed"
+            ? "error"
+            : row.advisorStatus === "stopped"
+              ? "dim"
+              : "accent"
+      : row.kind === "verifier" || row.kind === "final_verifier"
+        ? "accent"
+        : row.stalled
+          ? "warning"
+          : "accent";
 
   // Available width after ` ├─ ● ` (6 cols)
   const contentWidth = Math.max(0, width - 6);
@@ -1188,6 +1507,7 @@ function renderTreeRowLine(
     case "verifier":
     case "scout":
     case "final_verifier":
+    case "advisor":
       return renderActiveAgentTreeLine(row, isLast, width, theme);
 
     case "overflow": {
@@ -1246,8 +1566,12 @@ export function renderTroopWidgetLines(
   const landing = opts?.landing;
   const includeDivider = opts?.includeDivider !== false;
 
-  const { rows: activeAgents, verifyingCount, hasStalled } =
-    collectActiveAgentRows(snapshot, nowMs);
+  const {
+    rows: activeAgents,
+    verifyingCount,
+    activeAdvisorCount,
+    hasStalled,
+  } = collectActiveAgentRows(snapshot, nowMs, opts?.advisors);
 
   const dotTone = resolveDotTone(snapshot, landing, hasStalled);
   const summarySegments = buildSummarySegments(
@@ -1255,6 +1579,7 @@ export function renderTroopWidgetLines(
     landing,
     width,
     verifyingCount,
+    activeAdvisorCount,
   );
   const summaryWidth = summarySegments.reduce(
     (acc, s) => acc + visibleWidth(s.text),
@@ -1339,7 +1664,7 @@ export interface InteractiveTreeAgentNode {
   kind: "agent";
   agentNodeId: string;
   parentGroupId?: string;
-  role: "scout" | "worker" | "verifier" | "merge" | "final_verifier";
+  role: "scout" | "worker" | "verifier" | "merge" | "final_verifier" | "advisor";
   glyph: string;
   tone: WidgetThemeTone;
   label: string;
@@ -1367,6 +1692,7 @@ export interface TroopTreeWidgetState {
   snapshot?: TroopStatusSnapshotLike | null;
   landing?: TroopLandingState | null;
   scouts?: readonly AgentStreamMeta[];
+  advisors?: readonly AgentStreamMeta[];
   hasFinalVerifierStream?: boolean;
 }
 
@@ -1502,6 +1828,7 @@ export class TroopTreeWidget implements Component, Focusable {
   private snapshot: TroopStatusSnapshotLike | null = null;
   private landing: TroopLandingState | null = null;
   private scouts: AgentStreamMeta[] = [];
+  private advisors: AgentStreamMeta[] = [];
   private hasFinalVerifierStream = false;
 
   private selectedIndex = 0;
@@ -1535,6 +1862,9 @@ export class TroopTreeWidget implements Component, Focusable {
     if (state.scouts !== undefined) {
       this.scouts = [...state.scouts];
     }
+    if (state.advisors !== undefined) {
+      this.advisors = [...state.advisors];
+    }
     if (state.hasFinalVerifierStream !== undefined) {
       this.hasFinalVerifierStream = state.hasFinalVerifierStream;
     }
@@ -1559,7 +1889,7 @@ export class TroopTreeWidget implements Component, Focusable {
   isEmpty(): boolean {
     const hasRun =
       this.snapshot !== null && this.snapshot.run.status !== "aborted";
-    return !hasRun && this.scouts.length === 0;
+    return !hasRun && this.scouts.length === 0 && this.advisors.length === 0;
   }
 
   hasSelectableRows(): boolean {
@@ -1579,20 +1909,27 @@ export class TroopTreeWidget implements Component, Focusable {
     for (const scout of this.scouts) {
       push(scout.agentNodeId);
     }
-    if (this.snapshot && this.snapshot.run.status !== "aborted") {
-      for (const task of this.snapshot.tasks) {
+    const snap =
+      this.snapshot && this.snapshot.run.status !== "aborted"
+        ? this.snapshot
+        : null;
+    for (const adv of resolveAdvisorItems(snap, this.advisors, this.getNowMs())) {
+      push(adv.agentNodeId);
+    }
+    if (snap) {
+      for (const task of snap.tasks) {
         push(`worker:${task.id}`);
         const hasVerifier =
           task.status === "verifying" ||
-          Boolean(this.snapshot.activeVerifierActivities?.[task.id]) ||
+          Boolean(snap.activeVerifierActivities?.[task.id]) ||
           task.attempts.some((a) => a.verdict !== undefined);
         if (hasVerifier) {
           push(`verifier:${task.id}`);
         }
       }
       if (
-        this.snapshot.run.status === "verifying_final" ||
-        Boolean(this.snapshot.activeVerifierActivities?.final) ||
+        snap.run.status === "verifying_final" ||
+        Boolean(snap.activeVerifierActivities?.final) ||
         this.hasFinalVerifierStream
       ) {
         push("verifier:final");
@@ -1803,6 +2140,8 @@ export class TroopTreeWidget implements Component, Focusable {
       this.snapshot && this.snapshot.run.status !== "aborted"
         ? this.snapshot
         : null;
+    const resolvedAdvisors = resolveAdvisorItems(snap, this.advisors, nowMs);
+    const hasAdvisors = resolvedAdvisors.length > 0;
     const hasTasks = Boolean(snap && snap.tasks.length > 0);
     const hasFinalVerify = Boolean(
       snap &&
@@ -1822,7 +2161,7 @@ export class TroopTreeWidget implements Component, Focusable {
           (s) => s.status !== "running" && s.status !== "queued",
         );
       const collapsed = this.collapsedGroups.has("scouts");
-      const hasSiblingsAfterScouts = hasTasks || hasFinalVerify;
+      const hasSiblingsAfterScouts = hasAdvisors || hasTasks || hasFinalVerify;
       nodes.push({
         kind: "group",
         groupId: "scouts",
@@ -1867,6 +2206,29 @@ export class TroopTreeWidget implements Component, Focusable {
             ancestorHasMore: [hasSiblingsAfterScouts],
           });
         }
+      }
+    }
+
+    // 2. Advisor consultations (only when active or ran; zero noise when off/unused)
+    if (hasAdvisors) {
+      for (let i = 0; i < resolvedAdvisors.length; i++) {
+        const adv = resolvedAdvisors[i]!;
+        nodes.push({
+          kind: "agent",
+          agentNodeId: adv.agentNodeId,
+          role: "advisor",
+          glyph: "✦",
+          tone: advisorStatusTone(adv),
+          label: "advisor",
+          tierBadge: adv.modelSpec ? `[${adv.modelSpec}]` : undefined,
+          action: formatAdvisorActionSummary(adv),
+          elapsed: adv.elapsed,
+          stalled: adv.stalled,
+          depth: 1,
+          isLastInBranch:
+            i === resolvedAdvisors.length - 1 && !hasTasks && !hasFinalVerify,
+          ancestorHasMore: [],
+        });
       }
     }
 
@@ -2121,13 +2483,53 @@ export class TroopTreeWidget implements Component, Focusable {
         : null;
 
     if (!snap) {
+      const resolvedAdvisors = resolveAdvisorItems(null, this.advisors, nowMs);
       const runningScouts = this.scouts.filter(
         (s) => s.status === "running" || s.status === "queued",
       ).length;
       const doneScouts = this.scouts.filter(
         (s) => s.status === "completed",
       ).length;
-      const dotTone: WidgetThemeTone = runningScouts > 0 ? "accent" : "success";
+      const runningAdvisors = resolvedAdvisors.filter(
+        (a) => a.status === "running",
+      ).length;
+      const doneAdvisors = resolvedAdvisors.filter(
+        (a) => a.status === "completed",
+      ).length;
+      const failedAdvisors = resolvedAdvisors.filter(
+        (a) => a.status === "failed",
+      ).length;
+
+      if (this.scouts.length === 0 && resolvedAdvisors.length > 0) {
+        const dotTone: WidgetThemeTone =
+          runningAdvisors > 0
+            ? "accent"
+            : failedAdvisors > 0 && doneAdvisors === 0
+              ? "error"
+              : "success";
+        const title =
+          runningAdvisors > 0
+            ? "Troop(Consulting advisor…)"
+            : "Troop(Advisor consultation)";
+        const summary =
+          runningAdvisors > 0
+            ? `${runningAdvisors} advising`
+            : `${doneAdvisors}/${resolvedAdvisors.length} consulted`;
+        const baseSegments: StyledSegment[] = [
+          { text: " " },
+          { text: "●", tone: dotTone },
+          { text: " " },
+          { text: title, bold: true },
+          { text: "  ", separator: true },
+          { text: summary, tone: dotTone },
+        ];
+        return hint
+          ? appendRightHintToLine(baseSegments, hint, width, theme)
+          : renderSegmentsClamped(baseSegments, width, theme);
+      }
+
+      const dotTone: WidgetThemeTone =
+        runningScouts > 0 || runningAdvisors > 0 ? "accent" : "success";
       const summary =
         runningScouts > 0
           ? `${runningScouts} scouting`
@@ -2139,19 +2541,27 @@ export class TroopTreeWidget implements Component, Focusable {
         { text: "Troop(Scouting codebase…)", bold: true },
         { text: "  ", separator: true },
         { text: summary, tone: runningScouts > 0 ? "accent" : "success" },
+        ...(runningAdvisors > 0
+          ? [
+              { text: " · ", tone: "dim" as const, separator: true },
+              { text: `${runningAdvisors} advising`, tone: "accent" as const },
+            ]
+          : []),
       ];
       return hint
         ? appendRightHintToLine(baseSegments, hint, width, theme)
         : renderSegmentsClamped(baseSegments, width, theme);
     }
 
-    const { verifyingCount, hasStalled } = collectActiveAgentRows(snap, nowMs);
+    const { verifyingCount, activeAdvisorCount, hasStalled } =
+      collectActiveAgentRows(snap, nowMs, this.advisors);
     const dotTone = resolveDotTone(snap, this.landing, hasStalled);
     const summarySegments = buildSummarySegments(
       snap,
       this.landing,
       width,
       verifyingCount,
+      activeAdvisorCount,
     );
     const shortestHint =
       typeof hint === "string"
@@ -2389,8 +2799,12 @@ export class TroopTreeWidget implements Component, Focusable {
       this.snapshot && this.snapshot.run.status !== "aborted"
         ? this.snapshot
         : null;
+    const resolvedAdvisors = resolveAdvisorItems(snap, this.advisors, nowMs);
     const hasActiveScouts = this.scouts.some(
       (s) => s.status === "running" || s.status === "queued",
+    );
+    const hasActiveAdvisors = resolvedAdvisors.some(
+      (a) => a.status === "running",
     );
     const hasActiveRunAgents = Boolean(
       snap &&
@@ -2401,7 +2815,8 @@ export class TroopTreeWidget implements Component, Focusable {
             (t) => t.status === "running" || t.status === "verifying",
           )),
     );
-    const hasLiveAgents = hasActiveScouts || hasActiveRunAgents;
+    const hasLiveAgents =
+      hasActiveScouts || hasActiveAdvisors || hasActiveRunAgents;
     const hint =
       this.cachedNodes.length > 0
         ? hasLiveAgents
@@ -2412,43 +2827,48 @@ export class TroopTreeWidget implements Component, Focusable {
     this.renderedRowTargets.push({ kind: "root" });
 
     if (!snap) {
-      // Pre-dispatch scouting mode: show active/recent scout rows directly.
-      const visibleScouts = this.scouts.slice(0, MAX_TREE_ROWS);
-      for (let i = 0; i < visibleScouts.length; i++) {
-        const s = visibleScouts[i]!;
+      // Pre-dispatch mode: show active/recent scout and advisor rows directly.
+      const preRows: ActiveAgentRow[] = [
+        ...this.scouts.map((s): ActiveAgentRow => {
+          const endRef = s.endedAt ? Date.parse(s.endedAt) : nowMs;
+          return {
+            kind: "scout",
+            agentNodeId: s.agentNodeId,
+            taskId: sanitizeInline(s.label),
+            action:
+              s.currentAction ||
+              (s.status === "completed"
+                ? "done"
+                : s.status === "failed"
+                  ? (s.error ?? "failed")
+                  : "scouting…"),
+            elapsed: formatElapsed(
+              s.startedAt,
+              Number.isFinite(endRef) ? endRef : nowMs,
+            ),
+            stalled: s.stalled,
+          };
+        }),
+        ...resolvedAdvisors.map(advisorItemToActiveRow),
+      ];
+      const visiblePre = preRows.slice(0, MAX_TREE_ROWS);
+      for (let i = 0; i < visiblePre.length; i++) {
+        const row = visiblePre[i]!;
         const isLast =
-          i === visibleScouts.length - 1 &&
-          this.scouts.length <= MAX_TREE_ROWS;
-        const endRef = s.endedAt ? Date.parse(s.endedAt) : nowMs;
-        const row: ActiveAgentRow = {
-          kind: "scout",
-          agentNodeId: s.agentNodeId,
-          taskId: sanitizeInline(s.label),
-          action:
-            s.currentAction ||
-            (s.status === "completed"
-              ? "done"
-              : s.status === "failed"
-                ? (s.error ?? "failed")
-                : "scouting…"),
-          elapsed: formatElapsed(
-            s.startedAt,
-            Number.isFinite(endRef) ? endRef : nowMs,
-          ),
-          stalled: s.stalled,
-        };
+          i === visiblePre.length - 1 && preRows.length <= MAX_TREE_ROWS;
         lines.push(renderTreeRowLine(row, isLast, width, this.theme));
-        this.renderedRowTargets.push({
-          kind: "agent",
-          agentNodeId: s.agentNodeId,
-        });
+        this.renderedRowTargets.push(
+          row.agentNodeId
+            ? { kind: "agent", agentNodeId: row.agentNodeId }
+            : null,
+        );
       }
-      if (this.scouts.length > MAX_TREE_ROWS) {
+      if (preRows.length > MAX_TREE_ROWS) {
         lines.push(
           renderTreeRowLine(
             {
               kind: "overflow",
-              count: this.scouts.length - MAX_TREE_ROWS,
+              count: preRows.length - MAX_TREE_ROWS,
               shown: MAX_TREE_ROWS,
             },
             true,
@@ -2463,7 +2883,11 @@ export class TroopTreeWidget implements Component, Focusable {
       return lines;
     }
 
-    const { rows: activeAgents } = collectActiveAgentRows(snap, nowMs);
+    const { rows: activeAgents } = collectActiveAgentRows(
+      snap,
+      nowMs,
+      this.advisors,
+    );
     const treeRows = buildTreeRows(snap, activeAgents);
 
     // Include compact collapsed scouts summary when running and scouts ran.
@@ -2518,6 +2942,18 @@ export class TroopTreeWidget implements Component, Focusable {
 
     if (snap.run.status === "verifying_final") {
       const fv = snap.activeVerifierActivities?.final;
+      const runningAdvisorRows = treeRows.filter(
+        (r): r is ActiveAgentRow =>
+          r.kind === "advisor" && r.advisorStatus === "running",
+      );
+      for (const advRow of runningAdvisorRows) {
+        compactItems.push({
+          line: renderTreeRowLine(advRow, false, width, this.theme),
+          target: advRow.agentNodeId
+            ? { kind: "agent", agentNodeId: advRow.agentNodeId }
+            : null,
+        });
+      }
       const row: ActiveAgentRow = {
         kind: "final_verifier",
         agentNodeId: "verifier:final",
@@ -2540,14 +2976,17 @@ export class TroopTreeWidget implements Component, Focusable {
           row.kind === "worker" ||
           row.kind === "verifier" ||
           row.kind === "scout" ||
-          row.kind === "final_verifier"
+          row.kind === "final_verifier" ||
+          row.kind === "advisor"
             ? {
                 kind: "agent",
                 agentNodeId:
                   row.agentNodeId ??
                   (row.kind === "verifier"
                     ? `verifier:${row.taskId}`
-                    : `worker:${row.taskId}`),
+                    : row.kind === "advisor"
+                      ? `advisor:${row.taskId}`
+                      : `worker:${row.taskId}`),
               }
             : null;
         compactItems.push({

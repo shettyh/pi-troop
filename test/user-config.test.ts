@@ -779,6 +779,8 @@ describe("unified /troop models SettingsList overlay UI", () => {
     assert.match(initialRender, /Easy/);
     assert.match(initialRender, /Medium/);
     assert.match(initialRender, /Hard/);
+    assert.match(initialRender, /Advisor \(off by default\)/);
+    assert.match(initialRender, /\boff\b/);
     assert.match(initialRender, /inherit \(anthropic\/claude-sonnet-4\)/);
     assert.doesNotMatch(initialRender, /\[r reasoning\]/);
     assert.equal(overlay.canEditReasoningForSelectedSlot(), false);
@@ -835,7 +837,8 @@ describe("unified /troop models SettingsList overlay UI", () => {
       /inherit → Workers \(anthropic\/claude-opus-4:medium\)/,
     );
 
-    // Navigate to Reset all to inherit (4 rows down: Easy, Medium, Hard, Reset)
+    // Navigate to Reset all to inherit (5 rows down: Easy, Medium, Hard, Advisor, Reset)
+    overlay.handleInput("\x1b[B");
     overlay.handleInput("\x1b[B");
     overlay.handleInput("\x1b[B");
     overlay.handleInput("\x1b[B");

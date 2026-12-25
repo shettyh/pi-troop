@@ -50,6 +50,7 @@ export interface OverlaySlotDef {
   label: string;
   description: string;
   isWorkerTier?: boolean;
+  defaultsToOff?: boolean;
 }
 
 export const MODELS_OVERLAY_SLOTS: ReadonlyArray<OverlaySlotDef> = [
@@ -92,9 +93,15 @@ export const MODELS_OVERLAY_SLOTS: ReadonlyArray<OverlaySlotDef> = [
     isWorkerTier: true,
   },
   {
+    id: "advisor.model",
+    label: "Advisor (off by default)",
+    description: "Optional stronger read-only model for plan critique, stuck diagnosis, and triage (off unless set).",
+    defaultsToOff: true,
+  },
+  {
     id: "reset",
     label: "Reset all to inherit",
-    description: "Clear all model overrides so every role inherits the active Pi session model.",
+    description: "Clear all model overrides (roles inherit active Pi session model; Advisor resets to off).",
   },
 ];
 
@@ -151,6 +158,11 @@ const SELECT_FALLBACK_SLOTS: ReadonlyArray<{
     key: "worker.hard",
     label: "  Worker tier: Hard",
     promptLabel: "hard worker model",
+  },
+  {
+    key: "advisor.model",
+    label: "Advisor model (off by default)",
+    promptLabel: "advisor model",
   },
 ];
 
@@ -250,6 +262,9 @@ export function formatOverlaySlotValue(
   if (slot.id === "reset") return "";
   const explicit = getPersistedConfigValue(cfg, slot.id);
   if (explicit) return explicit;
+  if (slot.defaultsToOff || slot.id === "advisor.model") {
+    return "off";
+  }
 
   const sessionLabel = sessionModel ? `inherit (${sessionModel})` : "inherit (session)";
   if (slot.isWorkerTier) {
@@ -325,7 +340,9 @@ function filterModelPickerItems(
   }
   return allItems.filter((item) => {
     const valuePart =
-      item.value === "__inherit__" || item.value === "__custom__"
+      item.value === "__inherit__" ||
+      item.value === "__clear__" ||
+      item.value === "__custom__"
         ? ""
         : item.value;
     const haystack = `${item.label} ${valuePart} ${item.description ?? ""}`.toLowerCase();
@@ -518,6 +535,10 @@ export class TroopModelsOverlayComponent implements Component {
     this.onRequestRender?.();
   }
 
+  private isOffByDefaultSlot(slot: OverlaySlotDef): boolean {
+    return Boolean(slot.defaultsToOff || slot.id === "advisor.model");
+  }
+
   private saveSlotSpec(slot: OverlaySlotDef, spec: string): void {
     if (slot.id === "reset") return;
     try {
@@ -528,10 +549,11 @@ export class TroopModelsOverlayComponent implements Component {
       );
       saveGlobalConfig(updated, this.userConfigOpts);
       const savedVal = getPersistedConfigValue(updated, slot.id);
+      const clearedLabel = this.isOffByDefaultSlot(slot) ? "off" : "inherit";
       this.statusNotice = {
         text: savedVal
           ? `${slot.label.trim()} → ${savedVal}`
-          : `${slot.label.trim()} → inherit`,
+          : `${slot.label.trim()} → ${clearedLabel}`,
       };
       this.subView = { kind: "none" };
       this.refreshValues();
@@ -549,7 +571,8 @@ export class TroopModelsOverlayComponent implements Component {
         slot.id,
       );
       saveGlobalConfig(updated, this.userConfigOpts);
-      this.statusNotice = { text: `${slot.label.trim()} → inherit` };
+      const clearedLabel = this.isOffByDefaultSlot(slot) ? "off" : "inherit";
+      this.statusNotice = { text: `${slot.label.trim()} → ${clearedLabel}` };
       this.subView = { kind: "none" };
       this.refreshValues();
     } catch (err) {
@@ -561,7 +584,9 @@ export class TroopModelsOverlayComponent implements Component {
   private resetAll(): void {
     try {
       saveGlobalConfig({}, this.userConfigOpts);
-      this.statusNotice = { text: "All slots reset to inherit session model." };
+      this.statusNotice = {
+        text: "All slots reset (roles inherit session model; Advisor off).",
+      };
       this.subView = { kind: "none" };
       this.refreshValues();
     } catch (err) {
@@ -591,8 +616,11 @@ export class TroopModelsOverlayComponent implements Component {
   }
 
   private openCustomInput(slot: OverlaySlotDef): void {
+    const isOffSlot = this.isOffByDefaultSlot(slot);
     const input = new Input({
-      placeholder: "provider/model[:thinking] (blank keeps current)",
+      placeholder: isOffSlot
+        ? "provider/model[:thinking] or off (blank keeps current)"
+        : "provider/model[:thinking] (blank keeps current)",
     });
     input.focused = true;
     input.onSubmit = (raw) => {
@@ -603,21 +631,25 @@ export class TroopModelsOverlayComponent implements Component {
         return;
       }
       try {
-        const parsed = parseModelThinkingSpec(trimmed);
-        if (parsed.clear) {
-          this.clearSlot(slot);
-          return;
-        }
-        if (!parsed.model) {
-          throw new Error("Missing model ID");
-        }
-        if (
-          parsed.thinking !== undefined ||
-          !isModelReasoningCapable(parsed.model, this.availableModels)
-        ) {
-          this.saveSlotSpec(slot, trimmed);
-        } else {
-          this.openReasoningPicker(slot, parsed.model);
+        if (slot.id !== "reset") {
+          const preview = setPersistedConfigKey({}, slot.id, trimmed);
+          const normalized = getPersistedConfigValue(preview, slot.id);
+          if (normalized === undefined) {
+            this.clearSlot(slot);
+            return;
+          }
+          const parsed = parseModelThinkingSpec(normalized);
+          if (!parsed.model) {
+            throw new Error("Missing model ID");
+          }
+          if (
+            parsed.thinking !== undefined ||
+            !isModelReasoningCapable(parsed.model, this.availableModels)
+          ) {
+            this.saveSlotSpec(slot, normalized);
+          } else {
+            this.openReasoningPicker(slot, parsed.model);
+          }
         }
       } catch (err) {
         this.subView = {
@@ -647,7 +679,7 @@ export class TroopModelsOverlayComponent implements Component {
       this.getSelectListTheme(),
     );
     list.onSelect = (item) => {
-      if (item.value === "__inherit__") {
+      if (item.value === "__inherit__" || item.value === "__clear__") {
         this.clearSlot(slot);
         return;
       }
@@ -692,16 +724,23 @@ export class TroopModelsOverlayComponent implements Component {
       this.resetAll();
       return;
     }
+    const clearItem: SelectItem = this.isOffByDefaultSlot(slot)
+      ? {
+          value: "__clear__",
+          label: "Off (disabled)",
+          description: "Disable advisor consultations (default; zero extra calls/cost)",
+        }
+      : {
+          value: "__inherit__",
+          label: "Inherit (clear override)",
+          description: slot.isWorkerTier
+            ? "Inherit from Workers (default), Default, or active session"
+            : slot.id === "model"
+              ? "Inherit active Pi session model"
+              : "Inherit from Default (all roles) or active Pi session",
+        };
     const allItems: SelectItem[] = [
-      {
-        value: "__inherit__",
-        label: "Inherit (clear override)",
-        description: slot.isWorkerTier
-          ? "Inherit from Workers (default), Default, or active session"
-          : slot.id === "model"
-            ? "Inherit active Pi session model"
-            : "Inherit from Default (all roles) or active Pi session",
-      },
+      clearItem,
       {
         value: "__custom__",
         label: "Custom provider/model...",
@@ -1097,10 +1136,13 @@ export class TroopModelsOverlayComponent implements Component {
 
     const canReason = this.canEditReasoningForSelectedSlot();
     const slot = this.getSelectedSlot();
+    const clearHint = this.isOffByDefaultSlot(slot)
+      ? "[Backspace off]"
+      : "[Backspace inherit]";
     const hints = [
       "[Enter/Space select]",
       ...(canReason ? ["[r reasoning]"] : []),
-      ...(slot.id !== "reset" ? ["[Backspace inherit]"] : []),
+      ...(slot.id !== "reset" ? [clearHint] : []),
       "[Esc close]",
     ];
     lines.push(divider);
@@ -1156,6 +1198,7 @@ function formatSlotMenuValue(
 ): string {
   const current = getPersistedConfigValue(cfg, key);
   if (current) return current;
+  if (key === "advisor.model") return "off";
   if (key === "worker.easy" || key === "worker.medium" || key === "worker.hard") {
     const workerDefault = getWorkerDefaultModelSpec(cfg.models?.worker);
     if (workerDefault) return `inherit → Workers (${workerDefault})`;
@@ -1173,14 +1216,16 @@ async function editModelSlotFallback(
 ): Promise<void> {
   const cfg = loadGlobalConfig(userConfigOpts);
   const current = getPersistedConfigValue(cfg, item.key);
-  const keepOpt = `Keep current (${current ?? "inherit"})`;
-  const inheritOpt = "Inherit (clear override)";
+  const isAdvisor = item.key === "advisor.model";
+  const defaultLabel = isAdvisor ? "off" : "inherit";
+  const keepOpt = `Keep current (${current ?? defaultLabel})`;
+  const clearOpt = isAdvisor ? "Off (disabled)" : "Inherit (clear override)";
   const customOpt = "Custom provider/model[:thinking]...";
   const availableModels = getAvailableModels(ctx);
 
   const choice = await ctx.ui.select(`Select ${item.promptLabel}`, [
     keepOpt,
-    inheritOpt,
+    clearOpt,
     customOpt,
     ...getAvailableModelIds(ctx),
     "Cancel",
@@ -1188,20 +1233,25 @@ async function editModelSlotFallback(
   if (!choice || choice === "Cancel" || choice === keepOpt) return;
 
   try {
-    if (choice === inheritOpt) {
+    if (choice === clearOpt) {
       const saved = saveGlobalConfig(
         unsetPersistedConfigKey(loadGlobalConfig(userConfigOpts), item.key),
         userConfigOpts,
       );
-      ctx.ui.notify(`Cleared ${item.key} in ${saved}.`, "info");
+      ctx.ui.notify(
+        isAdvisor
+          ? `Disabled advisor (cleared ${item.key}) in ${saved}.`
+          : `Cleared ${item.key} in ${saved}.`,
+        "info",
+      );
       return;
     }
 
     let spec: string | undefined = choice;
     if (choice === customOpt) {
       const raw = await ctx.ui.input(
-        `Enter ${item.promptLabel} (provider/model or provider/model:high; blank keeps ${current ?? "inherit"})`,
-        "provider/model[:thinking]",
+        `Enter ${item.promptLabel} (provider/model or provider/model:high; blank keeps ${current ?? defaultLabel})`,
+        isAdvisor ? "provider/model[:thinking] or off" : "provider/model[:thinking]",
       );
       if (raw === undefined || raw.trim().length === 0) return;
       spec = raw.trim();
@@ -1228,7 +1278,9 @@ async function editModelSlotFallback(
     ctx.ui.notify(
       normalized !== undefined
         ? `Updated ${item.key} = ${normalized} in ${saved}.`
-        : `Cleared ${item.key} in ${saved}.`,
+        : isAdvisor
+          ? `Disabled advisor (cleared ${item.key}) in ${saved}.`
+          : `Cleared ${item.key} in ${saved}.`,
       "info",
     );
   } catch (err) {

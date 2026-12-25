@@ -2,7 +2,17 @@ import type {
   ExtensionAPI,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import type { PauseReason } from "../types.ts";
+import {
+  formatAdvisorModeLabel,
+  formatModelThinkingLabel,
+  pluralize,
+} from "../cli/format.ts";
+import { formatDurationMs, formatUsd } from "../format-utils.ts";
+import type {
+  AdvisorConsultationMode,
+  PauseReason,
+  TroopEvent,
+} from "../types.ts";
 import type {
   TroopCompletionSummaryLike,
   TroopLandingState,
@@ -26,11 +36,19 @@ export type TroopMilestoneKind =
   | "proposal_pending"
   | "pause_checkpoint"
   | "final_verify_started"
+  | "advisor_started"
+  | "advisor_completed"
+  | "advisor_failed"
   | "completed_landed"
   | "completed_branch"
   | "completed_not_applied"
   | "run_failed"
   | "run_undone";
+
+export type AdvisorTroopEvent = Extract<
+  TroopEvent,
+  { type: "advisor_started" | "advisor_completed" | "advisor_failed" }
+>;
 
 export interface TroopMilestoneData {
   runId: string;
@@ -38,6 +56,9 @@ export interface TroopMilestoneData {
   title: string;
   detail?: string;
   taskId?: string;
+  advisorMode?: AdvisorConsultationMode;
+  model?: string;
+  thinking?: string;
   integratedCount?: number;
   totalTasks?: number;
   timestamp: string;
@@ -76,6 +97,12 @@ function milestoneGlyphAndTone(kind: TroopMilestoneKind): {
     case "plan_updated":
     case "final_verify_started":
       return { glyph: "◆", tone: "accent" };
+    case "advisor_started":
+      return { glyph: "✦", tone: "accent" };
+    case "advisor_completed":
+      return { glyph: "✦", tone: "success" };
+    case "advisor_failed":
+      return { glyph: "✦", tone: "error" };
     case "task_integrated":
     case "completed_landed":
     case "completed_not_applied":
@@ -89,6 +116,89 @@ function milestoneGlyphAndTone(kind: TroopMilestoneKind): {
     case "run_failed":
       return { glyph: "✗", tone: "error" };
   }
+}
+
+export function buildAdvisorMilestoneData(
+  event: AdvisorTroopEvent,
+): TroopMilestoneData {
+  const modeLabel = formatAdvisorModeLabel(event.mode);
+  const modelSpec = formatModelThinkingLabel(event.model, event.thinking);
+  const modelPart = modelSpec ? ` [${modelSpec}]` : "";
+  const prefix = `advisor (${modeLabel})${modelPart}`;
+
+  if (event.type === "advisor_started") {
+    const target = event.taskId
+      ? `diagnosing ${event.taskId}${event.attempt !== undefined ? ` (#${event.attempt})` : ""}…`
+      : "consulting…";
+    return {
+      runId: event.runId,
+      kind: "advisor_started",
+      title: `${prefix} — ${target}`,
+      ...(event.taskId ? { taskId: event.taskId } : {}),
+      advisorMode: event.mode,
+      ...(event.model ? { model: event.model } : {}),
+      ...(event.thinking ? { thinking: event.thinking } : {}),
+      timestamp: event.timestamp,
+    };
+  }
+
+  if (event.type === "advisor_completed") {
+    const cleanSummary = event.summary?.replace(/\s+/g, " ").trim();
+    const body = event.taskId
+      ? cleanSummary
+        ? `${event.taskId}: ${cleanSummary}`
+        : `${event.taskId} diagnosed`
+      : cleanSummary || "completed";
+    const metaParts: string[] = [];
+    if (event.confidence) metaParts.push(`${event.confidence} confidence`);
+    if (event.recommendationsCount !== undefined) {
+      metaParts.push(pluralize(event.recommendationsCount, "recommendation"));
+    }
+    if (event.durationMs !== undefined) {
+      metaParts.push(formatDurationMs(event.durationMs));
+    }
+    if (event.usage && event.usage.costUsd > 0) {
+      metaParts.push(formatUsd(event.usage.costUsd));
+    }
+    return {
+      runId: event.runId,
+      kind: "advisor_completed",
+      title: `${prefix} — ${body}`,
+      ...(metaParts.length > 0 ? { detail: metaParts.join(" · ") } : {}),
+      ...(event.taskId ? { taskId: event.taskId } : {}),
+      advisorMode: event.mode,
+      ...(event.model ? { model: event.model } : {}),
+      ...(event.thinking ? { thinking: event.thinking } : {}),
+      timestamp: event.timestamp,
+    };
+  }
+
+  const cleanErr = event.error.replace(/\s+/g, " ").trim() || "failed";
+  const failBody = event.taskId
+    ? `${event.taskId} failed: ${cleanErr}`
+    : `failed: ${cleanErr}`;
+  const detail =
+    event.durationMs !== undefined
+      ? formatDurationMs(event.durationMs)
+      : undefined;
+  return {
+    runId: event.runId,
+    kind: "advisor_failed",
+    title: `${prefix} — ${failBody}`,
+    ...(detail ? { detail } : {}),
+    ...(event.taskId ? { taskId: event.taskId } : {}),
+    advisorMode: event.mode,
+    ...(event.model ? { model: event.model } : {}),
+    ...(event.thinking ? { thinking: event.thinking } : {}),
+    timestamp: event.timestamp,
+  };
+}
+
+export function emitAdvisorMilestone(
+  pi: ExtensionAPI,
+  event: AdvisorTroopEvent,
+): boolean {
+  return emitTroopMilestone(pi, buildAdvisorMilestoneData(event));
 }
 
 export function renderMilestoneLines(

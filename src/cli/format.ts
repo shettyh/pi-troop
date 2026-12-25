@@ -1,5 +1,6 @@
 import { formatDurationMs, formatUsd, shortSha } from "../format-utils.ts";
 import type {
+  AdvisorConsultationMode,
   BlackboardEntry,
   PauseReason,
   SwarmRun,
@@ -57,6 +58,31 @@ export function pluralize(
   plural = `${singular}s`,
 ): string {
   return `${count} ${count === 1 ? singular : plural}`;
+}
+
+export function formatAdvisorModeLabel(
+  mode: AdvisorConsultationMode | undefined,
+): string {
+  switch (mode) {
+    case "plan_critique":
+      return "plan critique";
+    case "stuck_diagnosis":
+      return "stuck diagnosis";
+    case "triage_counsel":
+      return "triage";
+    default:
+      return "consultation";
+  }
+}
+
+export function formatModelThinkingLabel(
+  model: string | undefined,
+  thinking: string | undefined,
+): string | undefined {
+  const cleanModel = model?.trim();
+  if (!cleanModel) return undefined;
+  const cleanThinking = thinking?.trim();
+  return cleanThinking ? `${cleanModel}:${cleanThinking}` : cleanModel;
 }
 
 function formatBudgetCost(budget: SwarmRun["budget"]): string {
@@ -260,6 +286,13 @@ export function formatStatusReport(
     snapshot;
   const pendingProposals = snapshot.pendingProposalsCount ?? 0;
   const pendingBlockers = snapshot.pendingContractBlockersCount ?? 0;
+  const activeAdvisors = Object.values(snapshot.activeAdvisorActivities ?? {});
+  const recentAdvisors = snapshot.recentAdvisorRecords ?? [];
+  const advisorCalls = Math.max(
+    snapshot.advisorCalls ?? 0,
+    run.advisorCallsUsed ?? 0,
+    recentAdvisors.length,
+  );
   const counts = countTasksByStatus(tasks);
   const statusLabel =
     run.status === "paused" && run.pauseReason
@@ -271,6 +304,12 @@ export function formatStatusReport(
     `${mergeQueueDepth} queued for merge`,
     pluralize(blackboardCount, "blackboard entry", "blackboard entries"),
   ];
+  if (activeAdvisors.length > 0) {
+    activityParts.push(pluralize(activeAdvisors.length, "active advisor"));
+  }
+  if (advisorCalls > 0) {
+    activityParts.push(pluralize(advisorCalls, "advisor call"));
+  }
   if (pendingProposals > 0) {
     activityParts.push(pluralize(pendingProposals, "pending proposal"));
   }
@@ -308,6 +347,61 @@ export function formatStatusReport(
   }
   if (attentionItems.length > 0) {
     lines.push(`Attention: ${attentionItems.join(" | ")}`);
+  }
+
+  if (advisorCalls > 0 || activeAdvisors.length > 0) {
+    const cap = run.config.maxAdvisorCallsPerRun;
+    const headerSummary =
+      advisorCalls > 0
+        ? cap !== undefined
+          ? `${advisorCalls}/${cap} call${cap === 1 ? "" : "s"}`
+          : pluralize(advisorCalls, "call")
+        : `${activeAdvisors.length} active`;
+    lines.push(`Advisor: ${headerSummary}`);
+    const seenRequestIds = new Set<string>();
+    for (const act of activeAdvisors) {
+      seenRequestIds.add(act.requestId);
+      const modeLabel = formatAdvisorModeLabel(act.mode);
+      const modelSpec = formatModelThinkingLabel(act.model, act.thinking);
+      const modelPart = modelSpec ? ` [${modelSpec}]` : "";
+      const taskPart = act.taskId ? ` (${act.taskId})` : "";
+      const elapsed = formatActivityElapsed(act.startedAt, nowMs);
+      const elapsedPart = elapsed ? ` ${elapsed}` : "";
+      const stalledPart = act.stalled ? " [stalled?]" : "";
+      const actionText = act.currentAction
+        ? `: ${truncateSingleLine(act.currentAction, 80)}`
+        : act.recentOutput
+          ? `: ${truncateSingleLine(act.recentOutput, 80)}`
+          : "";
+      lines.push(
+        `  - [running] ${modeLabel}${taskPart}${modelPart}${elapsedPart}${stalledPart}${actionText}`,
+      );
+    }
+    const recentToShow = recentAdvisors
+      .filter((rec) => !seenRequestIds.has(rec.requestId))
+      .slice(-3)
+      .reverse();
+    for (const rec of recentToShow) {
+      const modeLabel = formatAdvisorModeLabel(rec.mode);
+      const modelSpec = formatModelThinkingLabel(rec.model, rec.thinking);
+      const modelPart = modelSpec ? ` [${modelSpec}]` : "";
+      const taskPart = rec.taskId ? ` (${rec.taskId})` : "";
+      const durPart =
+        rec.durationMs !== undefined
+          ? ` (${formatDurationMs(rec.durationMs)})`
+          : "";
+      const detail =
+        rec.status === "failed"
+          ? rec.error
+            ? `: ${truncateSingleLine(rec.error, 100)}`
+            : ""
+          : (rec.advice?.summary ?? rec.summary)
+            ? `: ${truncateSingleLine((rec.advice?.summary ?? rec.summary)!, 100)}`
+            : "";
+      lines.push(
+        `  - [${rec.status}] ${modeLabel}${taskPart}${modelPart}${durPart}${detail}`,
+      );
+    }
   }
 
   const formatTaskLine = (task: TaskNode, indent: string): string => {
@@ -421,6 +515,10 @@ export function formatEffectiveConfig(effective: EffectiveConfigResult): string 
     return "(inherit session) [default]";
   };
 
+  const advisorDisplay = models?.advisor
+    ? `${models.advisor} [global]`
+    : "off [default]";
+
   const lines: string[] = [
     "pi-troop configuration",
     `Config file: ${effective.globalConfigPath} (${effective.globalConfigExists ? "exists" : "not created"})`,
@@ -437,6 +535,7 @@ export function formatEffectiveConfig(effective: EffectiveConfigResult): string 
         ]
       : []),
     `  verifier.model:  ${formatRole("verifier")}`,
+    `  advisor.model:   ${advisorDisplay}`,
   ];
 
   if (effective.warnings.length > 0) {
@@ -609,7 +708,7 @@ export function formatTaskInspection(
   return lines.join("\n");
 }
 
-function summarizeAuditEvent(ev: TroopEvent): {
+export function summarizeAuditEvent(ev: TroopEvent): {
   taskId?: string;
   summary: string;
 } {
@@ -771,6 +870,54 @@ function summarizeAuditEvent(ev: TroopEvent): {
       const to = ev.restoredHeadSha ? shortSha(ev.restoredHeadSha) : "unknown";
       const branch = ev.branchName ? ` on ${ev.branchName}` : "";
       return { summary: `${from} -> ${to}${branch}` };
+    }
+    case "advisor_started": {
+      const modeLabel = formatAdvisorModeLabel(ev.mode);
+      const modelSpec = formatModelThinkingLabel(ev.model, ev.thinking);
+      const modelPart = modelSpec ? ` [${modelSpec}]` : "";
+      const attPart =
+        ev.attempt !== undefined ? ` attempt #${ev.attempt}` : "";
+      return {
+        ...(ev.taskId ? { taskId: ev.taskId } : {}),
+        summary: `${modeLabel}${modelPart}${attPart} (req=${ev.requestId})`,
+      };
+    }
+    case "advisor_completed": {
+      const modeLabel = formatAdvisorModeLabel(ev.mode);
+      const modelSpec = formatModelThinkingLabel(ev.model, ev.thinking);
+      const modelPart = modelSpec ? ` [${modelSpec}]` : "";
+      const meta: string[] = [];
+      if (ev.confidence) meta.push(ev.confidence);
+      if (ev.recommendationsCount !== undefined) {
+        meta.push(pluralize(ev.recommendationsCount, "rec"));
+      }
+      if (ev.durationMs !== undefined) {
+        meta.push(formatDurationMs(ev.durationMs));
+      }
+      if (ev.usage && ev.usage.costUsd > 0) {
+        meta.push(formatUsd(ev.usage.costUsd));
+      }
+      const metaPart = meta.length > 0 ? ` (${meta.join(", ")})` : "";
+      const summaryPart = ev.summary?.trim()
+        ? `: ${truncateSingleLine(ev.summary, 120)}`
+        : "";
+      return {
+        ...(ev.taskId ? { taskId: ev.taskId } : {}),
+        summary: `${modeLabel}${modelPart}${metaPart}${summaryPart}`,
+      };
+    }
+    case "advisor_failed": {
+      const modeLabel = formatAdvisorModeLabel(ev.mode);
+      const modelSpec = formatModelThinkingLabel(ev.model, ev.thinking);
+      const modelPart = modelSpec ? ` [${modelSpec}]` : "";
+      const durPart =
+        ev.durationMs !== undefined
+          ? ` (${formatDurationMs(ev.durationMs)})`
+          : "";
+      return {
+        ...(ev.taskId ? { taskId: ev.taskId } : {}),
+        summary: `${modeLabel}${modelPart}${durPart} failed: ${truncateSingleLine(ev.error, 140)}`,
+      };
     }
     case "error":
       return {

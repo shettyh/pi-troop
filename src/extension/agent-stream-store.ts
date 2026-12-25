@@ -1,5 +1,7 @@
 import { replaceControlCharacters } from "@earendil-works/pi-tui";
+import { formatAdvisorModeLabel } from "../cli/format.ts";
 import type {
+  AdvisorConsultationMode,
   AgentTelemetryEvent,
   RunnerEvent,
   VerifierVerdict,
@@ -44,6 +46,8 @@ export interface AgentStreamMeta {
   label: string;
   taskId?: string;
   scoutId?: string;
+  requestId?: string;
+  advisorMode?: AdvisorConsultationMode;
   attempt?: number;
   model?: string;
   thinking?: string;
@@ -95,6 +99,10 @@ export function workerAgentNodeId(taskId: string): string {
 
 export function verifierAgentNodeId(taskId: string): string {
   return `verifier:${taskId}`;
+}
+
+export function advisorAgentNodeId(id: string): string {
+  return id.startsWith("advisor:") ? id : `advisor:${id}`;
 }
 
 export const FINAL_VERIFIER_AGENT_NODE_ID = "verifier:final";
@@ -280,10 +288,16 @@ export class AgentStreamStore {
     }
 
     const inferred = inferRoleFromNodeId(agentNodeId);
+    const resolvedRole = hint?.role ?? inferred.role;
+    const resolvedAdvisorMode = hint?.advisorMode ?? inferred.advisorMode;
+    const defaultLabel =
+      resolvedRole === "advisor" && resolvedAdvisorMode && !hint?.label
+        ? `advisor (${formatAdvisorModeLabel(resolvedAdvisorMode)})`
+        : inferred.label;
     const meta: AgentStreamMeta = {
       agentNodeId,
-      role: hint?.role ?? inferred.role,
-      label: hint?.label ? sanitizeSingleLineText(hint.label) : inferred.label,
+      role: resolvedRole,
+      label: hint?.label ? sanitizeSingleLineText(hint.label) : defaultLabel,
       ...(hint?.taskId !== undefined
         ? { taskId: hint.taskId }
         : inferred.taskId !== undefined
@@ -293,6 +307,16 @@ export class AgentStreamStore {
         ? { scoutId: hint.scoutId }
         : inferred.scoutId !== undefined
           ? { scoutId: inferred.scoutId }
+          : {}),
+      ...(hint?.requestId !== undefined
+        ? { requestId: hint.requestId }
+        : inferred.requestId !== undefined
+          ? { requestId: inferred.requestId }
+          : {}),
+      ...(hint?.advisorMode !== undefined
+        ? { advisorMode: hint.advisorMode }
+        : inferred.advisorMode !== undefined
+          ? { advisorMode: inferred.advisorMode }
           : {}),
       ...(hint?.attempt !== undefined ? { attempt: hint.attempt } : {}),
       ...(hint?.model ? { model: sanitizeSingleLineText(hint.model) } : {}),
@@ -341,6 +365,8 @@ export class AgentStreamStore {
     }
     if (patch.taskId !== undefined) target.taskId = patch.taskId;
     if (patch.scoutId !== undefined) target.scoutId = patch.scoutId;
+    if (patch.requestId !== undefined) target.requestId = patch.requestId;
+    if (patch.advisorMode !== undefined) target.advisorMode = patch.advisorMode;
     if (patch.attempt !== undefined) target.attempt = patch.attempt;
     if (patch.model !== undefined) {
       const clean = sanitizeSingleLineText(patch.model);
@@ -800,6 +826,8 @@ export class AgentStreamStore {
           ...(ev.label ? { label: ev.label } : {}),
           ...(ev.taskId ? { taskId: ev.taskId } : {}),
           ...(ev.scoutId ? { scoutId: ev.scoutId } : {}),
+          ...(ev.event.requestId ? { requestId: ev.event.requestId } : {}),
+          ...(ev.advisorMode ? { advisorMode: ev.advisorMode } : {}),
           ...(ev.attempt !== undefined ? { attempt: ev.attempt } : {}),
           ...(ev.model ? { model: ev.model } : {}),
           ...(ev.thinking ? { thinking: ev.thinking } : {}),
@@ -895,10 +923,22 @@ export class AgentStreamStore {
       .map((b) => ({ ...b.meta }));
   }
 
-  clear(opts?: { preserveScouts?: boolean }): void {
-    if (opts?.preserveScouts) {
+  listAdvisors(): AgentStreamMeta[] {
+    return [...this.buffers.values()]
+      .filter((b) => b.meta.role === "advisor")
+      .map((b) => ({ ...b.meta }));
+  }
+
+  clear(opts?: {
+    preserveScouts?: boolean;
+    preserveAdvisors?: boolean;
+  }): void {
+    if (opts?.preserveScouts || opts?.preserveAdvisors) {
       for (const [key, buf] of [...this.buffers.entries()]) {
-        if (buf.meta.role !== "scout") {
+        const keep =
+          (opts.preserveScouts && buf.meta.role === "scout") ||
+          (opts.preserveAdvisors && buf.meta.role === "advisor");
+        if (!keep) {
           this.buffers.delete(key);
         }
       }
@@ -908,14 +948,47 @@ export class AgentStreamStore {
   }
 }
 
+function inferAdvisorModeFromId(
+  advisorId: string,
+): AdvisorConsultationMode | undefined {
+  const lower = advisorId.toLowerCase();
+  if (lower.includes("plan_critique") || lower.includes("plan-critique")) {
+    return "plan_critique";
+  }
+  if (lower.includes("stuck_diagnosis") || lower.includes("stuck-diagnosis")) {
+    return "stuck_diagnosis";
+  }
+  if (lower.includes("triage_counsel") || lower.includes("triage-counsel")) {
+    return "triage_counsel";
+  }
+  return undefined;
+}
+
 function inferRoleFromNodeId(agentNodeId: string): {
   role: AgentStreamRole;
   label: string;
   taskId?: string;
   scoutId?: string;
+  requestId?: string;
+  advisorMode?: AdvisorConsultationMode;
 } {
   if (agentNodeId === FINAL_VERIFIER_AGENT_NODE_ID) {
     return { role: "final_verifier", label: "final-verify" };
+  }
+  if (agentNodeId.startsWith("advisor:")) {
+    const advisorId = agentNodeId.slice("advisor:".length);
+    const advisorMode = inferAdvisorModeFromId(advisorId);
+    const label = advisorMode
+      ? `advisor (${formatAdvisorModeLabel(advisorMode)})`
+      : advisorId
+        ? `advisor ${advisorId}`
+        : "advisor";
+    return {
+      role: "advisor",
+      label,
+      ...(advisorId ? { requestId: advisorId } : {}),
+      ...(advisorMode ? { advisorMode } : {}),
+    };
   }
   if (agentNodeId.startsWith("scout:")) {
     const scoutId = agentNodeId.slice("scout:".length);
