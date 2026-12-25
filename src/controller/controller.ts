@@ -2328,7 +2328,7 @@ export class TroopController {
   }
 
   private async recycleStalledWorker(info: ChildStallInfo): Promise<void> {
-    if (this.closed || !info.taskId) return;
+    if (this.closed || info.role !== "troop-worker" || !info.taskId) return;
     const taskId = info.taskId;
 
     const detachPlan = await this.withLock(async () => {

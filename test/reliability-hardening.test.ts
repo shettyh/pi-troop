@@ -769,6 +769,57 @@ describe("Slice B: Verification & Resilience Hardening", () => {
       assert.match(lateEvent.error ?? "", /Stalled troop-scout.*recycled/i);
       resolveLateSpawn({ runId: "late-orphan-run-1" });
       await waitForCondition(() => stoppedLateIds.includes("late-orphan-run-1"));
+
+      // Synchronous normal completion/failure inside onSpawn must NOT trigger spurious runner.stop(runId)
+      const syncRunner = new FakeRunnerAdapter({
+        onSpawn: (req, handle) => {
+          if (req.nodeId === "sync:fail") {
+            handle.fail("expected sync failure");
+            return;
+          }
+          handle.complete({ output: "sync ok" });
+        },
+      });
+      const syncTracker = new RunnerSessionTracker({
+        runner: syncRunner,
+        isClosed: () => false,
+        getStallConfig: () => ({ stallTimeoutMs: 500, isRpcDetached: false }),
+        onWorkerTerminal: () => {},
+        onStallDetected: () => {},
+      });
+      trackersToShutdown.push(syncTracker);
+
+      const syncOk = await syncTracker.runDelegation({
+        ownerRunId: "run-sync",
+        nodeId: "sync:ok",
+        requestId: "req-sync-ok",
+        agent: "troop-verifier",
+        task: "Sync complete delegation",
+        cwd: process.cwd(),
+        context: "fresh",
+        label: "verify:sync",
+      });
+      assert.equal(syncOk.type, "completed");
+
+      const syncFail = await syncTracker.runDelegation({
+        ownerRunId: "run-sync",
+        nodeId: "sync:fail",
+        requestId: "req-sync-fail",
+        agent: "troop-scout",
+        task: "Sync failed delegation",
+        cwd: process.cwd(),
+        context: "fresh",
+        label: "scout:sync-fail",
+      });
+      assert.equal(syncFail.type, "failed");
+
+      // Flush microtasks so spawnPromise.then callbacks have executed
+      await new Promise((r) => setTimeout(r, 20));
+      assert.deepEqual(
+        syncRunner.stops,
+        [],
+        "Synchronous normal delegation completion/failure must not call runner.stop(runId)",
+      );
     }
 
     // Part B: End-to-end TroopController wedged per-task verifier -> Stage 2 recycles -> retry passes -> completes!
@@ -827,9 +878,10 @@ describe("Slice B: Verification & Resilience Hardening", () => {
       const done = await controller.waitUntilSettled();
       assert.equal(done.status, "completed");
       assert.equal(verifierCalls, 2);
-      assert.ok(
-        runner.stops.includes(wedgedVerifierRunIds[0]!),
-        "Wedged per-task verifier must be stopped by Stage 2 recycle",
+      assert.deepEqual(
+        runner.stops,
+        wedgedVerifierRunIds,
+        "Only the wedged per-task verifier must be stopped by Stage 2 recycle (not the passing retry)",
       );
       const events = controller.store.readEvents();
       assert.equal(

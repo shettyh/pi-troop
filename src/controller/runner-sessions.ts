@@ -382,10 +382,12 @@ export class RunnerSessionTracker {
 
     let resolveWaiter!: (event: RunnerEvent) => void;
     let settled = false;
+    let settledEventType: RunnerEvent["type"] | undefined;
     const waitPromise = new Promise<RunnerEvent>((resolve) => {
       resolveWaiter = (ev) => {
         if (settled) return;
         settled = true;
+        settledEventType = ev.type;
         resolve(ev);
       };
     });
@@ -503,12 +505,16 @@ export class RunnerSessionTracker {
     void spawnPromise.then(
       ({ runId }) => {
         waiter.runId = runId;
-        if (signal?.aborted || this.isClosed() || settled) {
+        const needsStop =
+          signal?.aborted || this.isClosed() || settledEventType === "stopped";
+        if (needsStop || settled) {
           this.clearStallWatchdog(req.requestId, runId);
           this.pendingDelegations.delete(req.requestId);
           this.verifierActivitiesByRequest.delete(req.requestId);
           this.pendingDelegationByRunId.delete(runId);
-          void this.runner.stop(runId).catch(() => {});
+          if (needsStop) {
+            void this.runner.stop(runId).catch(() => {});
+          }
           if (!settled) {
             resolveWaiter({
               type: "stopped",
