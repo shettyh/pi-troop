@@ -7,6 +7,8 @@ import {
   Key,
   SelectList,
   SettingsList,
+  decodePrintableKey,
+  isKeyRelease,
   matchesKey,
   truncateToWidth,
   visibleWidth,
@@ -52,14 +54,19 @@ export interface OverlaySlotDef {
 
 export const MODELS_OVERLAY_SLOTS: ReadonlyArray<OverlaySlotDef> = [
   {
+    id: "model",
+    label: "Default (all roles)",
+    description: "Fallback model for all roles unless overridden below (inherits session model by default).",
+  },
+  {
     id: "scout.model",
     label: "Scout",
-    description: "Read-only codebase research agents (inherits session model by default).",
+    description: "Read-only codebase research agents (inherits Default or session model by default).",
   },
   {
     id: "verifier.model",
     label: "Verifier",
-    description: "Fresh-context merge-lane adversarial review (inherits session model by default).",
+    description: "Fresh-context merge-lane adversarial review (inherits Default or session model by default).",
   },
   {
     id: "worker.model",
@@ -251,10 +258,91 @@ export function formatOverlaySlotValue(
     if (cfg.models?.default) return `inherit (${cfg.models.default})`;
     return sessionLabel;
   }
-  if (cfg.models?.default) {
+  if (slot.id !== "model" && cfg.models?.default) {
     return `inherit (${cfg.models.default})`;
   }
   return sessionLabel;
+}
+
+const MAX_OVERLAY_WARNINGS_SHOWN = 5;
+const MAX_LINES_PER_WARNING = 3;
+
+function formatConfigWarningForOverlay(raw: string): string {
+  const stripped = raw.replace(/^global config \([^)]*\):\s*/i, "").trim();
+  return stripped.length > 0 ? stripped : raw.trim();
+}
+
+function wrapTextLines(
+  text: string,
+  maxWidth: number,
+  maxLines: number,
+): string[] {
+  const limit = Math.max(8, Math.floor(maxWidth));
+  const words = text.replace(/\s+/g, " ").trim().split(" ").filter(Boolean);
+  if (words.length === 0) return [];
+  const out: string[] = [];
+  let current = "";
+
+  for (const word of words) {
+    const candidate = current ? `${current} ${word}` : word;
+    if (visibleWidth(candidate) <= limit) {
+      current = candidate;
+      continue;
+    }
+    if (current) {
+      out.push(current);
+      if (out.length >= maxLines) {
+        const lastIdx = out.length - 1;
+        out[lastIdx] = truncateToWidth(`${out[lastIdx]!} …`, limit, "…");
+        return out;
+      }
+      current = visibleWidth(word) <= limit ? word : truncateToWidth(word, limit, "…");
+    } else {
+      out.push(truncateToWidth(word, limit, "…"));
+      if (out.length >= maxLines) {
+        return out;
+      }
+      current = "";
+    }
+  }
+  if (current) {
+    out.push(current);
+  }
+  return out;
+}
+
+function filterModelPickerItems(
+  allItems: readonly SelectItem[],
+  filter: string,
+): SelectItem[] {
+  const tokens = filter
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (tokens.length === 0) {
+    return [...allItems];
+  }
+  return allItems.filter((item) => {
+    const valuePart =
+      item.value === "__inherit__" || item.value === "__custom__"
+        ? ""
+        : item.value;
+    const haystack = `${item.label} ${valuePart} ${item.description ?? ""}`.toLowerCase();
+    return tokens.every((tok) => haystack.includes(tok));
+  });
+}
+
+function extractFilterTextInput(data: string): string | undefined {
+  if (!data || isKeyRelease(data)) return undefined;
+  const decoded = decodePrintableKey(data);
+  if (decoded !== undefined && decoded.length > 0) {
+    return decoded;
+  }
+  if (!/[\x00-\x1f\x7f\x1b]/.test(data)) {
+    return data;
+  }
+  return undefined;
 }
 
 const notifiedWarningSignatures = new WeakMap<ExtensionContext, Set<string>>();
@@ -301,7 +389,14 @@ export interface ModelsOverlayOptions {
 
 type ActiveSubView =
   | { kind: "none" }
-  | { kind: "model_picker"; slot: OverlaySlotDef; list: SelectList }
+  | {
+      kind: "model_picker";
+      slot: OverlaySlotDef;
+      allItems: SelectItem[];
+      filteredItems: SelectItem[];
+      filter: string;
+      list: SelectList;
+    }
   | { kind: "custom_input"; slot: OverlaySlotDef; input: Input; error?: string }
   | { kind: "reasoning_picker"; slot: OverlaySlotDef; modelId: string; list: SelectList };
 
@@ -317,6 +412,7 @@ export class TroopModelsOverlayComponent implements Component {
   private selectedSlotIndex = 0;
   private subView: ActiveSubView = { kind: "none" };
   private statusNotice?: { text: string; isError?: boolean };
+  private configWarnings: string[] = [];
 
   constructor(opts: ModelsOverlayOptions) {
     this.availableModels = opts.availableModels;
@@ -340,7 +436,9 @@ export class TroopModelsOverlayComponent implements Component {
       hint: () => "",
     };
 
-    const cfg = loadGlobalConfig(this.userConfigOpts);
+    const effective = loadEffectiveConfig(this.userConfigOpts);
+    const cfg = effective.globalConfig;
+    this.configWarnings = [...effective.warnings];
     const items: SettingItem[] = MODELS_OVERLAY_SLOTS.map((slot) => ({
       id: slot.id,
       label: slot.label,
@@ -355,6 +453,10 @@ export class TroopModelsOverlayComponent implements Component {
       () => {},
       () => this.onClose(),
     );
+  }
+
+  getConfigWarnings(): readonly string[] {
+    return this.configWarnings;
   }
 
   private getSelectListTheme(): SelectListTheme {
@@ -404,7 +506,9 @@ export class TroopModelsOverlayComponent implements Component {
   }
 
   private refreshValues(): void {
-    const cfg = loadGlobalConfig(this.userConfigOpts);
+    const effective = loadEffectiveConfig(this.userConfigOpts);
+    const cfg = effective.globalConfig;
+    this.configWarnings = [...effective.warnings];
     for (const slot of MODELS_OVERLAY_SLOTS) {
       this.settingsList.updateValue(
         slot.id,
@@ -533,36 +637,15 @@ export class TroopModelsOverlayComponent implements Component {
     this.onRequestRender?.();
   }
 
-  private openModelPicker(slot: OverlaySlotDef): void {
-    if (slot.id === "reset") {
-      this.resetAll();
-      return;
-    }
-    const items: SelectItem[] = [
-      {
-        value: "__inherit__",
-        label: "Inherit (clear override)",
-        description: slot.isWorkerTier
-          ? "Inherit from Workers (default) or active session"
-          : "Inherit active Pi session model",
-      },
-      {
-        value: "__custom__",
-        label: "Custom provider/model...",
-        description: "Type an explicit provider/model or provider/model:thinking",
-      },
-      ...this.availableModels.map((m) => ({
-        value: m.id,
-        label: m.id,
-        ...(m.reasoning === true
-          ? { description: "reasoning" }
-          : m.reasoning === false
-            ? { description: "standard" }
-            : {}),
-      })),
-    ];
-
-    const list = new SelectList(items, Math.min(12, items.length), this.getSelectListTheme());
+  private buildModelPickerList(
+    slot: OverlaySlotDef,
+    items: SelectItem[],
+  ): SelectList {
+    const list = new SelectList(
+      items,
+      Math.min(12, Math.max(1, items.length)),
+      this.getSelectListTheme(),
+    );
     list.onSelect = (item) => {
       if (item.value === "__inherit__") {
         this.clearSlot(slot);
@@ -583,7 +666,67 @@ export class TroopModelsOverlayComponent implements Component {
       this.subView = { kind: "none" };
       this.onRequestRender?.();
     };
-    this.subView = { kind: "model_picker", slot, list };
+    return list;
+  }
+
+  private updateModelPickerFilter(nextFilter: string): void {
+    if (this.subView.kind !== "model_picker") return;
+    const filteredItems = filterModelPickerItems(
+      this.subView.allItems,
+      nextFilter,
+    );
+    const list = this.buildModelPickerList(this.subView.slot, filteredItems);
+    this.subView = {
+      kind: "model_picker",
+      slot: this.subView.slot,
+      allItems: this.subView.allItems,
+      filteredItems,
+      filter: nextFilter,
+      list,
+    };
+    this.onRequestRender?.();
+  }
+
+  private openModelPicker(slot: OverlaySlotDef): void {
+    if (slot.id === "reset") {
+      this.resetAll();
+      return;
+    }
+    const allItems: SelectItem[] = [
+      {
+        value: "__inherit__",
+        label: "Inherit (clear override)",
+        description: slot.isWorkerTier
+          ? "Inherit from Workers (default), Default, or active session"
+          : slot.id === "model"
+            ? "Inherit active Pi session model"
+            : "Inherit from Default (all roles) or active Pi session",
+      },
+      {
+        value: "__custom__",
+        label: "Custom provider/model...",
+        description: "Type an explicit provider/model or provider/model:thinking",
+      },
+      ...this.availableModels.map((m) => ({
+        value: m.id,
+        label: m.id,
+        ...(m.reasoning === true
+          ? { description: "reasoning" }
+          : m.reasoning === false
+            ? { description: "standard" }
+            : {}),
+      })),
+    ];
+
+    const list = this.buildModelPickerList(slot, allItems);
+    this.subView = {
+      kind: "model_picker",
+      slot,
+      allItems,
+      filteredItems: allItems,
+      filter: "",
+      list,
+    };
     this.onRequestRender?.();
   }
 
@@ -599,8 +742,62 @@ export class TroopModelsOverlayComponent implements Component {
     }
 
     if (this.subView.kind === "model_picker") {
-      this.subView.list.handleInput(data);
-      this.onRequestRender?.();
+      if (isKeyRelease(data)) {
+        return;
+      }
+      if (matchesKey(data, Key.escape)) {
+        if (this.subView.filter.length > 0) {
+          this.updateModelPickerFilter("");
+        } else {
+          this.subView = { kind: "none" };
+          this.onRequestRender?.();
+        }
+        return;
+      }
+      if (matchesKey(data, Key.ctrl("c"))) {
+        this.subView = { kind: "none" };
+        this.onRequestRender?.();
+        return;
+      }
+      if (matchesKey(data, Key.ctrl("u"))) {
+        if (this.subView.filter.length > 0) {
+          this.updateModelPickerFilter("");
+        }
+        return;
+      }
+      if (matchesKey(data, Key.backspace)) {
+        if (this.subView.filter.length > 0) {
+          const next = Array.from(this.subView.filter).slice(0, -1).join("");
+          this.updateModelPickerFilter(next);
+        }
+        return;
+      }
+      if (
+        matchesKey(data, Key.up) ||
+        matchesKey(data, Key.down) ||
+        matchesKey(data, Key.pageUp) ||
+        matchesKey(data, Key.pageDown) ||
+        matchesKey(data, Key.enter) ||
+        matchesKey(data, Key.return)
+      ) {
+        if (this.subView.filteredItems.length > 0) {
+          this.subView.list.handleInput(data);
+          this.onRequestRender?.();
+        }
+        return;
+      }
+      const text = extractFilterTextInput(data);
+      if (text !== undefined) {
+        if (this.subView.filter.length === 0 && text.trim().length === 0) {
+          return;
+        }
+        this.updateModelPickerFilter(this.subView.filter + text);
+        return;
+      }
+      if (this.subView.filteredItems.length > 0) {
+        this.subView.list.handleInput(data);
+        this.onRequestRender?.();
+      }
       return;
     }
 
@@ -672,13 +869,19 @@ export class TroopModelsOverlayComponent implements Component {
     // Adjust y for bordered box chrome above the active child component:
     //   y=0 top border, y=1 session subtitle, y=2 divider
     //   main settingsList: 3 (top border + subtitle + divider)
-    //   model_picker / reasoning_picker: 4 (top border + subtitle + divider + picker title)
+    //   reasoning_picker: 4 (top border + subtitle + divider + picker title)
+    //   model_picker: 5 (top border + subtitle + divider + picker title + filter bar)
     //   custom_input: 5 (top border + subtitle + divider + title + hint)
     const innerX = Math.max(0, event.x - 2);
-    if (
-      this.subView.kind === "model_picker" ||
-      this.subView.kind === "reasoning_picker"
-    ) {
+    if (this.subView.kind === "model_picker") {
+      if (this.subView.filteredItems.length === 0) return undefined;
+      const y = event.y - 5;
+      if (y < 0) return undefined;
+      const res = this.subView.list.handleMouse({ ...event, x: innerX, y });
+      if (res) this.onRequestRender?.();
+      return res;
+    }
+    if (this.subView.kind === "reasoning_picker") {
       const y = event.y - 4;
       if (y < 0) return undefined;
       const res = this.subView.list.handleMouse({ ...event, x: innerX, y });
@@ -764,13 +967,28 @@ export class TroopModelsOverlayComponent implements Component {
       lines.push(
         boxLine(bold(`Select model for ${this.subView.slot.label.trim()}`)),
       );
-      for (const row of this.subView.list.render(innerWidth)) {
-        lines.push(boxLine(row));
+      const filterLine =
+        this.subView.filter.length > 0
+          ? `${fg("accent", "Filter:")} ${this.subView.filter}${fg("accent", "▏")}  ${fg("dim", `(${this.subView.filteredItems.length}/${this.subView.allItems.length})`)}`
+          : fg("dim", "Filter: type to search models…");
+      lines.push(boxLine(filterLine));
+      if (this.subView.filteredItems.length === 0) {
+        lines.push(
+          boxLine(
+            fg("dim", `  No matching models for "${this.subView.filter}"`),
+          ),
+        );
+      } else {
+        for (const row of this.subView.list.render(innerWidth)) {
+          lines.push(boxLine(row));
+        }
       }
       lines.push(divider);
-      lines.push(
-        boxLine(fg("dim", "[↑/↓ navigate]  [Enter choose]  [Esc back]")),
-      );
+      const pickerHint =
+        this.subView.filter.length > 0
+          ? "[↑/↓ navigate]  [Enter choose]  [Backspace delete]  [Esc clear filter]"
+          : "[type to filter]  [↑/↓ navigate]  [Enter choose]  [Esc back]";
+      lines.push(boxLine(fg("dim", pickerHint)));
       lines.push(bottomBorder);
       return lines;
     }
@@ -832,6 +1050,37 @@ export class TroopModelsOverlayComponent implements Component {
     }
     for (const row of rawSettingsLines) {
       lines.push(boxLine(row));
+    }
+
+    if (this.configWarnings.length > 0) {
+      lines.push(boxLine(""));
+      const count = this.configWarnings.length;
+      lines.push(
+        boxLine(
+          bold(
+            fg(
+              "warning",
+              `⚠ Config ${count === 1 ? "warning" : `warnings (${count})`}:`,
+            ),
+          ),
+        ),
+      );
+      const shown = this.configWarnings.slice(0, MAX_OVERLAY_WARNINGS_SHOWN);
+      const textBudget = Math.max(10, innerWidth - 4);
+      for (const rawWarn of shown) {
+        const clean = formatConfigWarningForOverlay(rawWarn);
+        const wrapped = wrapTextLines(clean, textBudget, MAX_LINES_PER_WARNING);
+        for (let i = 0; i < wrapped.length; i++) {
+          const prefix = i === 0 ? "  • " : "    ";
+          lines.push(boxLine(fg("warning", `${prefix}${wrapped[i]!}`)));
+        }
+      }
+      const hidden = this.configWarnings.length - shown.length;
+      if (hidden > 0) {
+        lines.push(
+          boxLine(fg("dim", `  … (+${hidden} more config warning(s))`)),
+        );
+      }
     }
 
     if (this.statusNotice) {

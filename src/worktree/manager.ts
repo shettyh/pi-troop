@@ -58,6 +58,74 @@ import {
   type WorktreeManagerOptions,
 } from "./types.ts";
 
+export interface DiffNumstatEntry {
+  path: string;
+  previousPath?: string;
+  addedLines: number;
+  deletedLines: number;
+  isBinary: boolean;
+}
+
+export interface DiffStatAndPatchWithNumstatResult
+  extends DiffStatAndPatchResult {
+  changedFiles: string[];
+  numstat: DiffNumstatEntry[];
+}
+
+export function parseDiffNumstatZ(output: string): DiffNumstatEntry[] {
+  if (!output) return [];
+  const tokens = output.split("\0");
+  const entries: DiffNumstatEntry[] = [];
+  let i = 0;
+  while (i < tokens.length) {
+    const token = tokens[i++];
+    if (!token) continue;
+    const firstTab = token.indexOf("\t");
+    if (firstTab === -1) continue;
+    const secondTab = token.indexOf("\t", firstTab + 1);
+    if (secondTab === -1) continue;
+
+    const addedRaw = token.slice(0, firstTab);
+    const deletedRaw = token.slice(firstTab + 1, secondTab);
+    const pathPart = token.slice(secondTab + 1);
+    const isBinary = addedRaw === "-" || deletedRaw === "-";
+    const addedLines = isBinary ? 0 : Number.parseInt(addedRaw, 10) || 0;
+    const deletedLines = isBinary ? 0 : Number.parseInt(deletedRaw, 10) || 0;
+
+    if (pathPart.length === 0) {
+      // Rename/copy entry in `git diff --numstat -z`:
+      // "<added>\t<deleted>\t\0<oldPath>\0<newPath>\0"
+      const oldPath = tokens[i++];
+      const newPath = tokens[i++];
+      if (newPath !== undefined) {
+        const normNew = normalizePosixRelPath(newPath);
+        const normOld = oldPath ? normalizePosixRelPath(oldPath) : undefined;
+        if (normNew) {
+          entries.push({
+            path: normNew,
+            ...(normOld && normOld !== normNew ? { previousPath: normOld } : {}),
+            addedLines,
+            deletedLines,
+            isBinary,
+          });
+        }
+      }
+      continue;
+    }
+
+    const normPath = normalizePosixRelPath(pathPart);
+    if (normPath) {
+      entries.push({
+        path: normPath,
+        addedLines,
+        deletedLines,
+        isBinary,
+      });
+    }
+  }
+  return entries;
+}
+
 export class WorktreeManager {
   readonly repoRoot: string;
   readonly gitCommonDir: string;
@@ -771,15 +839,31 @@ export class WorktreeManager {
     baseSha: string,
     headSha: string,
     maxBytes: number = DEFAULT_DIFF_MAX_BYTES,
-  ): Promise<DiffStatAndPatchResult> {
+  ): Promise<DiffStatAndPatchWithNumstatResult> {
+    const range = `${baseSha}..${headSha}`;
     const stat = (
-      await gitExec(this.repoRoot, ["diff", "--stat", `${baseSha}..${headSha}`])
+      await gitExec(this.repoRoot, ["diff", "--stat", range])
     ).stdout;
-    const rawPatch = (
-      await gitExec(this.repoRoot, ["diff", `${baseSha}..${headSha}`])
+    const rawNumstat = (
+      await gitExec(this.repoRoot, ["diff", "--numstat", "-z", range])
     ).stdout;
+    const numstat = parseDiffNumstatZ(rawNumstat);
+    const changedFilesSet = new Set<string>();
+    for (const entry of numstat) {
+      if (entry.previousPath) {
+        changedFilesSet.add(entry.previousPath);
+      }
+      changedFilesSet.add(entry.path);
+    }
+    const rawPatch = (await gitExec(this.repoRoot, ["diff", range])).stdout;
     const bounded = truncateUtf8(rawPatch, maxBytes);
-    return { stat, patch: bounded.text, truncated: bounded.truncated };
+    return {
+      stat,
+      patch: bounded.text,
+      truncated: bounded.truncated,
+      changedFiles: Array.from(changedFilesSet),
+      numstat,
+    };
   }
 
   applyIntegration(

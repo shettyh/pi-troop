@@ -235,17 +235,28 @@ export function mapRpcUsage(raw: unknown): RunUsage | undefined {
   if (!isPlainObject(raw)) return undefined;
 
   const inputTokens =
-    finiteNonNeg(raw.inputTokens) ?? finiteNonNeg(raw.input);
+    finiteNonNeg(raw.inputTokens) ??
+    finiteNonNeg(raw.input) ??
+    finiteNonNeg(raw.input_tokens);
   const outputTokens =
-    finiteNonNeg(raw.outputTokens) ?? finiteNonNeg(raw.output);
+    finiteNonNeg(raw.outputTokens) ??
+    finiteNonNeg(raw.output) ??
+    finiteNonNeg(raw.output_tokens);
   const costUsd =
     finiteNonNeg(raw.costUsd) ??
     finiteNonNeg(raw.cost) ??
-    finiteNonNeg(raw.totalCostUsd);
+    finiteNonNeg(raw.totalCostUsd) ??
+    (isPlainObject(raw.cost)
+      ? (finiteNonNeg(raw.cost.total) ?? finiteNonNeg(raw.cost.totalUsd))
+      : undefined);
   const cacheReadTokens =
-    finiteNonNeg(raw.cacheReadTokens) ?? finiteNonNeg(raw.cacheRead);
+    finiteNonNeg(raw.cacheReadTokens) ??
+    finiteNonNeg(raw.cacheRead) ??
+    finiteNonNeg(raw.cache_read_input_tokens);
   const cacheWriteTokens =
-    finiteNonNeg(raw.cacheWriteTokens) ?? finiteNonNeg(raw.cacheWrite);
+    finiteNonNeg(raw.cacheWriteTokens) ??
+    finiteNonNeg(raw.cacheWrite) ??
+    finiteNonNeg(raw.cache_creation_input_tokens);
   const turns = finiteNonNeg(raw.turns);
 
   if (

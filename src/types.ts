@@ -111,6 +111,9 @@ export interface BudgetState {
   spawnsUsed: number;
   inputTokens: number;
   outputTokens: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  turns?: number;
   estimatedCostUsd: number;
 }
 
@@ -205,6 +208,7 @@ export interface TaskAttempt {
   difficulty?: WorkerDifficulty;
   modelUsed?: string;
   thinkingUsed?: string;
+  usage?: RunUsage;
   startedAt: string;
   endedAt: string;
 }

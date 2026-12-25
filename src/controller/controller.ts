@@ -30,6 +30,7 @@ import type {
   ProposalSpliceDiagnostics,
   ProposalStatus,
   RunConfig,
+  RunUsage,
   RunnerAdapter,
   SteerTaskResult,
   SwarmRun,
@@ -245,10 +246,10 @@ export class TroopController {
         }
         const steerHint =
           isSteerableWorker && info.taskId
-            ? `Use /troop status ${info.taskId}, ask Pi in chat to steer it, /troop pause --stop-active to cancel and retry, or /troop stop.`
+            ? `Inspect "${info.taskId}" in the tree widget (↓/Alt+T), ask Pi in chat to steer it or pause, or run /troop stop to abort.`
             : info.taskId
-              ? `Use /troop status ${info.taskId}, /troop pause --stop-active to cancel and retry, or /troop stop.`
-              : `Use /troop pause --stop-active to cancel and retry, or /troop stop.`;
+              ? `Inspect "${info.taskId}" in the tree widget (↓/Alt+T), ask Pi in chat to pause or retry it, or run /troop stop to abort.`
+              : `Inspect the wave in the tree widget (↓/Alt+T), ask Pi in chat to pause or retry, or run /troop stop to abort.`;
         this.emitAlert(
           `Stall detected: ${targetDesc} has been quiet for ${idleSec}s (${detailParts.join(", ")}). ${steerHint}`,
           "warning",
@@ -395,7 +396,7 @@ export class TroopController {
     const active = findActiveRun(worktree.repoRoot);
     if (active) {
       throw new Error(
-        `Active pi-troop run "${active.id}" (${active.status}) already exists in ${worktree.repoRoot}. Use /troop status, /troop resume, or /troop stop first.`,
+        `Active pi-troop run "${active.id}" (${active.status}) already exists in ${worktree.repoRoot}. Inspect via the tree widget (↓/Alt+T), ask Pi in chat to inspect, pause, or resume it, or run /troop stop to abort.`,
       );
     }
 
@@ -489,8 +490,10 @@ export class TroopController {
         plan.contractsMarkdown,
       );
 
+      const isFiniteNonNeg = (v: unknown): v is number =>
+        typeof v === "number" && Number.isFinite(v) && v >= 0;
       const sanitizeBudgetNum = (v: unknown): number =>
-        typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0;
+        isFiniteNonNeg(v) ? v : 0;
       const hasInitialBudget = opts.initialBudget !== undefined;
       const seededBudget: BudgetState | undefined = hasInitialBudget
         ? {
@@ -503,6 +506,23 @@ export class TroopController {
             outputTokens: Math.floor(
               sanitizeBudgetNum(opts.initialBudget?.outputTokens),
             ),
+            ...(isFiniteNonNeg(opts.initialBudget?.cacheReadTokens)
+              ? {
+                  cacheReadTokens: Math.floor(
+                    opts.initialBudget.cacheReadTokens,
+                  ),
+                }
+              : {}),
+            ...(isFiniteNonNeg(opts.initialBudget?.cacheWriteTokens)
+              ? {
+                  cacheWriteTokens: Math.floor(
+                    opts.initialBudget.cacheWriteTokens,
+                  ),
+                }
+              : {}),
+            ...(isFiniteNonNeg(opts.initialBudget?.turns)
+              ? { turns: Math.floor(opts.initialBudget.turns) }
+              : {}),
             estimatedCostUsd: sanitizeBudgetNum(
               opts.initialBudget?.estimatedCostUsd,
             ),
@@ -1895,22 +1915,32 @@ export class TroopController {
       const run = this.store.getRun();
       if (!run) return null;
 
+      const isFiniteNonNeg = (v: unknown): v is number =>
+        typeof v === "number" && Number.isFinite(v) && v >= 0;
       const sanitizeNonNegInt = (v: unknown): number =>
+        isFiniteNonNeg(v) ? Math.floor(v) : 0;
+      const sanitizePosInt = (v: unknown): number =>
         typeof v === "number" && Number.isFinite(v) && v > 0
           ? Math.floor(v)
           : 0;
-      const sanitizeNonNegFloat = (v: unknown): number =>
+      const sanitizePosFloat = (v: unknown): number =>
         typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0;
 
-      const spawnsDelta = sanitizeNonNegInt(delta.spawnsUsed);
-      const inputDelta = sanitizeNonNegInt(delta.inputTokens);
-      const outputDelta = sanitizeNonNegInt(delta.outputTokens);
-      const costDelta = sanitizeNonNegFloat(delta.estimatedCostUsd);
+      const spawnsDelta = sanitizePosInt(delta.spawnsUsed);
+      const inputDelta = sanitizePosInt(delta.inputTokens);
+      const outputDelta = sanitizePosInt(delta.outputTokens);
+      const cacheReadDelta = sanitizePosInt(delta.cacheReadTokens);
+      const cacheWriteDelta = sanitizePosInt(delta.cacheWriteTokens);
+      const turnsDelta = sanitizePosInt(delta.turns);
+      const costDelta = sanitizePosFloat(delta.estimatedCostUsd);
 
       if (
         spawnsDelta === 0 &&
         inputDelta === 0 &&
         outputDelta === 0 &&
+        cacheReadDelta === 0 &&
+        cacheWriteDelta === 0 &&
+        turnsDelta === 0 &&
         costDelta === 0
       ) {
         return run;
@@ -1922,18 +1952,45 @@ export class TroopController {
         outputTokens: run.budget.outputTokens + outputDelta,
         estimatedCostUsd: run.budget.estimatedCostUsd + costDelta,
       };
+      if (
+        isFiniteNonNeg(run.budget.cacheReadTokens) ||
+        isFiniteNonNeg(delta.cacheReadTokens)
+      ) {
+        nextBudget.cacheReadTokens =
+          sanitizeNonNegInt(run.budget.cacheReadTokens) + cacheReadDelta;
+      }
+      if (
+        isFiniteNonNeg(run.budget.cacheWriteTokens) ||
+        isFiniteNonNeg(delta.cacheWriteTokens)
+      ) {
+        nextBudget.cacheWriteTokens =
+          sanitizeNonNegInt(run.budget.cacheWriteTokens) + cacheWriteDelta;
+      }
+      if (isFiniteNonNeg(run.budget.turns) || isFiniteNonNeg(delta.turns)) {
+        nextBudget.turns = sanitizeNonNegInt(run.budget.turns) + turnsDelta;
+      }
+
       const updated = this.store.updateRun({ budget: nextBudget });
       const trimmedSource = source.trim() || "external";
+
+      const auditUsage: RunUsage = {
+        inputTokens: inputDelta,
+        outputTokens: outputDelta,
+        ...(isFiniteNonNeg(delta.cacheReadTokens)
+          ? { cacheReadTokens: cacheReadDelta }
+          : {}),
+        ...(isFiniteNonNeg(delta.cacheWriteTokens)
+          ? { cacheWriteTokens: cacheWriteDelta }
+          : {}),
+        ...(isFiniteNonNeg(delta.turns) ? { turns: turnsDelta } : {}),
+        costUsd: costDelta,
+      };
 
       this.appendAudit({
         type: "budget_updated",
         role: "troop-scout",
         runnerRunId: trimmedSource,
-        usage: {
-          inputTokens: inputDelta,
-          outputTokens: outputDelta,
-          costUsd: costDelta,
-        },
+        usage: auditUsage,
         totalBudget: updated.budget,
       });
       this.emitStateChange();
@@ -2271,7 +2328,7 @@ export class TroopController {
   }
 
   private async recycleStalledWorker(info: ChildStallInfo): Promise<void> {
-    if (this.closed || !info.taskId) return;
+    if (this.closed || info.role !== "troop-worker" || !info.taskId) return;
     const taskId = info.taskId;
 
     const detachPlan = await this.withLock(async () => {

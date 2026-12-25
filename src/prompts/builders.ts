@@ -1,5 +1,8 @@
 import { isFailureOutcome } from "../dag.ts";
-import { formatReviewLensesForPrompt } from "../review-policy.ts";
+import {
+  formatReviewLensesForPrompt,
+  parseDiffReviewMetrics,
+} from "../review-policy.ts";
 import type {
   BlackboardEntry,
   ProposedTask,
@@ -665,6 +668,9 @@ export interface FinalVerifierPromptInput {
   contractsMarkdown: string;
   blackboardEntries: readonly BlackboardEntry[];
   diffText: string;
+  diffStat?: string;
+  changedFiles?: readonly string[];
+  diffTruncated?: boolean;
   subdirPrefix?: string;
   reviewLenses?: readonly ReviewLens[];
   schemaFeedback?: string;
@@ -725,9 +731,49 @@ export function buildFinalVerifierPrompt(
     sections.push(passedVerifySection);
   }
 
-  sections.push(
-    `## Complete Integrated Diff (${run.baseCommit}..${run.expectedIntegrationSha})\n\`\`\`diff\n${truncateText(diffText.trim(), MAX_PROMPT_DIFF_CHARS)}\n\`\`\``,
-  );
+  if (input.diffStat?.trim()) {
+    sections.push(
+      `## Complete Integrated Diff Stat (${run.baseCommit}..${run.expectedIntegrationSha})\n\`\`\`text\n${input.diffStat.trim()}\n\`\`\``,
+    );
+  }
+
+  const trimmedDiff = diffText.trim();
+  const renderedDiff = truncateText(trimmedDiff, MAX_PROMPT_DIFF_CHARS);
+  const isDiffTruncated =
+    input.diffTruncated === true || trimmedDiff.length > MAX_PROMPT_DIFF_CHARS;
+
+  const diffSectionParts: string[] = [
+    `## Complete Integrated Diff (${run.baseCommit}..${run.expectedIntegrationSha})`,
+  ];
+  if (isDiffTruncated) {
+    diffSectionParts.push(
+      `> **WARNING — INLINE DIFF TRUNCATED**: The inline patch below was truncated to fit the prompt size budget, so some changed files or hunks are omitted. Do NOT assume the inline patch is complete — review the full diff stat above and inspect omitted files directly in the repository using \`read\` and \`grep\` (and \`find\`/\`ls\` if needed) before issuing your verdict.`,
+    );
+    if (input.changedFiles && input.changedFiles.length > 0) {
+      const inlineFiles = new Set(
+        parseDiffReviewMetrics(renderedDiff).changedFiles,
+      );
+      const omittedFiles = input.changedFiles.filter((file) => {
+        const normalized = file
+          .trim()
+          .replace(/\\/g, "/")
+          .replace(/^\.\//, "")
+          .replace(/\/+/g, "/");
+        return normalized.length > 0 && !inlineFiles.has(normalized);
+      });
+      if (omittedFiles.length > 0) {
+        diffSectionParts.push(
+          `Omitted files not shown in the inline patch (inspect via \`read\`/\`grep\`):\n${omittedFiles.map((f) => `- \`${f}\``).join("\n")}`,
+        );
+      } else if (!input.diffStat?.trim()) {
+        diffSectionParts.push(
+          `Changed files across the complete integrated diff:\n${input.changedFiles.map((f) => `- \`${f}\``).join("\n")}`,
+        );
+      }
+    }
+  }
+  diffSectionParts.push(`\`\`\`diff\n${renderedDiff}\n\`\`\``);
+  sections.push(diffSectionParts.join("\n\n"));
 
   if (input.schemaFeedback?.trim()) {
     sections.push(

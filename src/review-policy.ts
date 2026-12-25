@@ -15,6 +15,14 @@ export type {
   WorkerDifficulty,
 };
 
+export interface DiffFileNumstat {
+  path: string;
+  previousPath?: string;
+  addedLines: number;
+  deletedLines: number;
+  isBinary?: boolean;
+}
+
 export interface DiffReviewMetrics {
   changedFiles: string[];
   addedLines: number;
@@ -26,7 +34,9 @@ export interface DiffReviewMetrics {
 
 export interface SelectReviewLensesInput {
   changedFiles: readonly string[];
+  numstat?: readonly DiffFileNumstat[];
   diffText: string;
+  diffTruncated?: boolean;
   ownedPaths?: readonly string[];
   taskRisk?: TaskRisk;
   taskComplexity?: TaskComplexity;
@@ -708,6 +718,87 @@ function computeProdDiffLineCounts(details: ParsedDiffDetails): {
   };
 }
 
+function collectNumstatPaths(
+  numstat: readonly DiffFileNumstat[] | undefined,
+): string[] {
+  if (!numstat || numstat.length === 0) return [];
+  const paths: string[] = [];
+  for (const entry of numstat) {
+    if (entry.previousPath) {
+      const normPrev = normalizePath(entry.previousPath);
+      if (normPrev) paths.push(normPrev);
+    }
+    const normPath = normalizePath(entry.path);
+    if (normPath) paths.push(normPath);
+  }
+  return paths;
+}
+
+function mergeUntruncatedDiffMetrics(
+  parsedMetrics: DiffReviewMetrics,
+  changedFiles?: readonly string[],
+  numstat?: readonly DiffFileNumstat[],
+): DiffReviewMetrics {
+  const numstatPaths = collectNumstatPaths(numstat);
+  const extraFiles = (changedFiles ?? [])
+    .map(normalizePath)
+    .filter((p) => p.length > 0);
+  if (numstatPaths.length === 0 && extraFiles.length === 0) {
+    return parsedMetrics;
+  }
+
+  const allFiles = Array.from(
+    new Set([...numstatPaths, ...extraFiles, ...parsedMetrics.changedFiles]),
+  );
+
+  let addedLines = parsedMetrics.addedLines;
+  let deletedLines = parsedMetrics.deletedLines;
+  if (numstat && numstat.length > 0) {
+    addedLines = 0;
+    deletedLines = 0;
+    for (const entry of numstat) {
+      addedLines += entry.addedLines;
+      deletedLines += entry.deletedLines;
+    }
+  }
+
+  let hasProdChanges = false;
+  let hasTestChanges = false;
+  for (const filePath of allFiles) {
+    if (isTestFilePath(filePath)) {
+      hasTestChanges = true;
+    } else if (isProdFilePath(filePath)) {
+      hasProdChanges = true;
+    }
+  }
+
+  return {
+    changedFiles: allFiles,
+    addedLines,
+    deletedLines,
+    totalChangedLines: addedLines + deletedLines,
+    hasProdChanges,
+    hasTestChanges,
+  };
+}
+
+function computeNumstatProdChangedLines(
+  numstat: readonly DiffFileNumstat[] | undefined,
+): number | undefined {
+  if (!numstat || numstat.length === 0) return undefined;
+  let prodChangedLines = 0;
+  for (const entry of numstat) {
+    const paths = [
+      ...(entry.previousPath ? [normalizePath(entry.previousPath)] : []),
+      normalizePath(entry.path),
+    ].filter((p) => p.length > 0);
+    if (paths.some(isProdFilePath)) {
+      prodChangedLines += entry.addedLines + entry.deletedLines;
+    }
+  }
+  return prodChangedLines;
+}
+
 export function parseDiffReviewMetrics(diffText: string): DiffReviewMetrics {
   return metricsFromParsedDiff(parseDiffDetails(diffText));
 }
@@ -717,9 +808,11 @@ function selectReviewLensesWithDetails(
   parsedDetails: ParsedDiffDetails,
 ): ReviewLens[] {
   const parsedMetrics = metricsFromParsedDiff(parsedDetails);
+  const numstatPaths = collectNumstatPaths(input.numstat);
 
   const allChangedFiles = Array.from(
     new Set([
+      ...numstatPaths,
       ...input.changedFiles.map(normalizePath).filter((p) => p.length > 0),
       ...parsedMetrics.changedFiles,
     ]),
@@ -825,6 +918,9 @@ function selectReviewLensesWithDetails(
   }
 
   // 4. Test gaps lens
+  const numstatProdChangedLines = computeNumstatProdChangedLines(input.numstat);
+  const effectiveProdChangedLines =
+    numstatProdChangedLines ?? prodLines.prodChangedLines;
   const hasEdgeCaseCriteriaWithoutTests =
     !hasTestChanges &&
     (input.acceptanceCriteria ?? []).some((criterion) =>
@@ -833,7 +929,8 @@ function selectReviewLensesWithDetails(
   const hasNonTrivialProdWithoutTests =
     hasProdChanges &&
     !hasTestChanges &&
-    prodLines.prodChangedLines >= TEST_GAP_MIN_CHANGED_LINES;
+    (effectiveProdChangedLines >= TEST_GAP_MIN_CHANGED_LINES ||
+      (input.diffTruncated === true && numstatProdChangedLines === undefined));
   const isRiskyFinalReview =
     input.isFinalReview === true &&
     (input.taskRisk === "high" || input.taskRisk === "medium");
@@ -1081,6 +1178,9 @@ export interface FinalReviewSkipInput {
   tasks: readonly Pick<TaskNode, "id" | "status" | "attempts">[];
   contractVersion: number;
   diffText: string;
+  changedFiles?: readonly string[];
+  numstat?: readonly DiffFileNumstat[];
+  diffTruncated?: boolean;
 }
 
 export interface FinalReviewSkipDecision {
@@ -1091,15 +1191,28 @@ export interface FinalReviewSkipDecision {
 
 /**
  * Determines whether holistic `finalAdversarialReview` is redundant for a run:
- * - Only docs or tests changed across the entire integrated diff, OR
+ * - Only docs or tests changed across the entire integrated diff (verified from
+ *   full untruncated `numstat`/`changedFiles` when provided, and never skipping
+ *   on a truncated patch without full file inventory), OR
  * - A single integrated task already passed fresh per-task adversarial review
  *   with no subsequent contract amendments (`contractVersion === 1`).
  */
 export function evaluateFinalReviewSkip(
   input: FinalReviewSkipInput,
 ): FinalReviewSkipDecision {
-  const metrics = parseDiffReviewMetrics(input.diffText);
-  if (!metrics.hasProdChanges) {
+  const parsedMetrics = parseDiffReviewMetrics(input.diffText);
+  const metrics = mergeUntruncatedDiffMetrics(
+    parsedMetrics,
+    input.changedFiles,
+    input.numstat,
+  );
+  const hasUntruncatedFileInventory =
+    (input.numstat !== undefined && input.numstat.length > 0) ||
+    (input.changedFiles !== undefined && input.changedFiles.length > 0);
+  const canTrustDocsOrTestsOnly =
+    input.diffTruncated !== true || hasUntruncatedFileInventory;
+
+  if (!metrics.hasProdChanges && canTrustDocsOrTestsOnly) {
     return {
       shouldSkip: true,
       reason: "docs_or_tests_only",

@@ -24,6 +24,7 @@ import {
   taskBranch,
   taskRef,
 } from "../src/worktree.ts";
+import { parseDiffNumstatZ } from "../src/worktree/manager.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -1515,7 +1516,7 @@ describe("Dependency provisioning, traps & applyIntegration", () => {
         repo.baseCommit,
       );
 
-      // diffStatAndPatch reports diff and supports truncation
+      // diffStatAndPatch reports diff, untruncated changedFiles/numstat, and supports truncation
       const diffInfo = await wm.diffStatAndPatch(
         repo.baseCommit,
         cand.candidateCommitSha,
@@ -1523,6 +1524,27 @@ describe("Dependency provisioning, traps & applyIntegration", () => {
       );
       assert.ok(diffInfo.stat.includes("src/a.ts"));
       assert.equal(diffInfo.truncated, true);
+      assert.deepEqual(diffInfo.changedFiles, ["src/a.ts"]);
+      assert.equal(diffInfo.numstat.length, 1);
+      assert.equal(diffInfo.numstat[0]?.path, "src/a.ts");
+      assert.equal(diffInfo.numstat[0]?.addedLines, 1);
+      assert.equal(diffInfo.numstat[0]?.deletedLines, 1);
+
+      // parseDiffNumstatZ handles normal, binary, rename, and spaces cleanly
+      const parsedNumstat = parseDiffNumstatZ(
+        "12\t3\tsrc/a.ts\x00-\t-\tassets/logo.png\x000\t0\t\x00src/old name.ts\x00src/new name.ts\x00",
+      );
+      assert.deepEqual(parsedNumstat, [
+        { path: "src/a.ts", addedLines: 12, deletedLines: 3, isBinary: false },
+        { path: "assets/logo.png", addedLines: 0, deletedLines: 0, isBinary: true },
+        {
+          path: "src/new name.ts",
+          previousPath: "src/old name.ts",
+          addedLines: 0,
+          deletedLines: 0,
+          isBinary: false,
+        },
+      ]);
 
       // Dirty ctx.cwd (tracked modification): ff / merge / cherry-pick MUST refuse, while branch MUST succeed
       const origB = await fs.readFile(path.join(repo.root, "src/b.ts"), "utf8");

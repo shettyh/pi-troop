@@ -14,6 +14,7 @@ import type {
   ProposedTask,
   RunConfig,
   RunStatus,
+  RunUsage,
   SwarmRun,
   TaskAttempt,
   TaskNode,
@@ -94,6 +95,7 @@ CREATE TABLE IF NOT EXISTS attempts (
   difficulty TEXT,
   model_used TEXT,
   thinking_used TEXT,
+  usage_json TEXT,
   started_at TEXT NOT NULL,
   ended_at TEXT NOT NULL,
   PRIMARY KEY (task_id, attempt)
@@ -231,6 +233,7 @@ export interface AttemptRow {
   difficulty?: string | null;
   model_used?: string | null;
   thinking_used?: string | null;
+  usage_json?: string | null;
   started_at: string;
   ended_at: string;
 }
@@ -298,6 +301,81 @@ export function ensureAdditiveColumns(db: DatabaseSync): void {
   ensureColumn("attempts", "difficulty", "TEXT");
   ensureColumn("attempts", "model_used", "TEXT");
   ensureColumn("attempts", "thinking_used", "TEXT");
+  ensureColumn("attempts", "usage_json", "TEXT");
+}
+
+function normalizePersistedBudget(raw: unknown): BudgetState {
+  const obj =
+    typeof raw === "object" && raw !== null && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : {};
+  const finiteNonNeg = (v: unknown): number =>
+    typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0;
+
+  const budget: BudgetState = {
+    spawnsUsed: Math.floor(finiteNonNeg(obj.spawnsUsed)),
+    inputTokens: Math.floor(finiteNonNeg(obj.inputTokens)),
+    outputTokens: Math.floor(finiteNonNeg(obj.outputTokens)),
+    estimatedCostUsd: finiteNonNeg(obj.estimatedCostUsd),
+  };
+  if (
+    typeof obj.cacheReadTokens === "number" &&
+    Number.isFinite(obj.cacheReadTokens) &&
+    obj.cacheReadTokens >= 0
+  ) {
+    budget.cacheReadTokens = Math.floor(obj.cacheReadTokens);
+  }
+  if (
+    typeof obj.cacheWriteTokens === "number" &&
+    Number.isFinite(obj.cacheWriteTokens) &&
+    obj.cacheWriteTokens >= 0
+  ) {
+    budget.cacheWriteTokens = Math.floor(obj.cacheWriteTokens);
+  }
+  if (
+    typeof obj.turns === "number" &&
+    Number.isFinite(obj.turns) &&
+    obj.turns >= 0
+  ) {
+    budget.turns = Math.floor(obj.turns);
+  }
+  return budget;
+}
+
+function normalizePersistedRunUsage(raw: unknown): RunUsage | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return undefined;
+  }
+  const obj = raw as Record<string, unknown>;
+  const finiteNonNeg = (v: unknown): number =>
+    typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0;
+  const usage: RunUsage = {
+    inputTokens: Math.floor(finiteNonNeg(obj.inputTokens)),
+    outputTokens: Math.floor(finiteNonNeg(obj.outputTokens)),
+    costUsd: finiteNonNeg(obj.costUsd),
+  };
+  if (
+    typeof obj.cacheReadTokens === "number" &&
+    Number.isFinite(obj.cacheReadTokens) &&
+    obj.cacheReadTokens >= 0
+  ) {
+    usage.cacheReadTokens = Math.floor(obj.cacheReadTokens);
+  }
+  if (
+    typeof obj.cacheWriteTokens === "number" &&
+    Number.isFinite(obj.cacheWriteTokens) &&
+    obj.cacheWriteTokens >= 0
+  ) {
+    usage.cacheWriteTokens = Math.floor(obj.cacheWriteTokens);
+  }
+  if (
+    typeof obj.turns === "number" &&
+    Number.isFinite(obj.turns) &&
+    obj.turns >= 0
+  ) {
+    usage.turns = Math.floor(obj.turns);
+  }
+  return usage;
 }
 
 export function rowToSwarmRun(row: RunRow): SwarmRun {
@@ -319,7 +397,7 @@ export function rowToSwarmRun(row: RunRow): SwarmRun {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     config: resolveRunConfig(JSON.parse(row.config_json) as Partial<RunConfig>),
-    budget: JSON.parse(row.budget_json) as BudgetState,
+    budget: normalizePersistedBudget(JSON.parse(row.budget_json)),
   };
   if (row.pause_reason !== null) {
     run.pauseReason = row.pause_reason as PauseReason;
@@ -386,6 +464,12 @@ export function rowToAttempt(row: AttemptRow): TaskAttempt {
   }
   if (typeof row.thinking_used === "string" && row.thinking_used.length > 0) {
     attempt.thinkingUsed = row.thinking_used;
+  }
+  if (typeof row.usage_json === "string" && row.usage_json.length > 0) {
+    const parsedUsage = normalizePersistedRunUsage(JSON.parse(row.usage_json));
+    if (parsedUsage) {
+      attempt.usage = parsedUsage;
+    }
   }
   return attempt;
 }

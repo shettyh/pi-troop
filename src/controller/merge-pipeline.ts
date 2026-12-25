@@ -57,6 +57,36 @@ import {
 const MAX_VERIFIER_BACKOFF_MS = 2_000;
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*m/g;
 const MAX_VERIFY_SUMMARY_LINE_CHARS = 140;
+const VERIFY_MISSING_BINARY_OUTPUT_RE =
+  /\bcommand not found\b|\bnot recognized as an internal or external command\b|\b(?:sh|bash|zsh|dash|ash|ksh):\s*(?:\d+:\s*)?[^:\n]+:\s*not found\b|\b(?:spawn|execFile)(?:Sync)?\b[^\n]*\bENOENT\b|\bENOENT\b[^\n]*\b(?:spawn|execFile)(?:Sync)?\b/i;
+
+/**
+ * Detects runtime missing-binary / environment setup errors in a failed
+ * verification command (POSIX exit 127, shell `command not found` / `not found`,
+ * Windows `not recognized as an internal or external command`, or `ENOENT`
+ * while spawning the command). Intentionally ignores ordinary test/runtime
+ * file-not-found (`ENOENT: no such file or directory, open ...`) failures so
+ * real worker bugs continue through normal `verify_cmd_failed` retries.
+ */
+export function detectVerifyMissingBinaryError(
+  failedCommand: NonNullable<RunVerifyCommandsResult["failedCommand"]> | undefined,
+): { reason: string } | null {
+  if (!failedCommand || failedCommand.aborted) return null;
+  if (failedCommand.exitCode === 127) {
+    return { reason: "exit 127 (command not found)" };
+  }
+  const combinedOutput = [
+    failedCommand.stderr.trim(),
+    failedCommand.stdout.trim(),
+  ]
+    .filter(Boolean)
+    .join("\n");
+  const match = VERIFY_MISSING_BINARY_OUTPUT_RE.exec(combinedOutput);
+  if (match) {
+    return { reason: match[0] };
+  }
+  return null;
+}
 
 function extractVerifyOutputSummary(
   stdout: string,
@@ -584,7 +614,7 @@ export async function runMergeLane(
     attempt: attemptNum,
     requestId: task.pendingSpawnRequestId ?? `merge-${task.id}-${attemptNum}`,
     runnerRunId: task.activeRunId,
-    startedAt: nowIso(),
+    startedAt: spawnedEvent?.timestamp ?? nowIso(),
     baseIntegrationSha: expectedIntegrationSha,
     attemptBaseSha,
     contractVersion: task.activeContractVersion ?? run.contractVersion,
@@ -877,6 +907,41 @@ export async function runMergeLane(
             .filter(Boolean)
             .join("\n")
         : `Verification left unexpected dirty paths: ${verifyRes.dirtyPaths.join(", ")}`;
+
+      const missingBinary = detectVerifyMissingBinaryError(failedCmd);
+      if (missingBinary && failedCmd) {
+        await resetVerifyClean();
+        await host.withLock(async () => {
+          if (host.isClosed()) return;
+          const live = host.store.getTask(task.id);
+          if (live && live.status === "verifying") {
+            host.store.updateTask(task.id, {
+              status: "queued_for_merge",
+              candidateCommitSha: null,
+            });
+            host.appendAudit({
+              type: "task_status_changed",
+              taskId: task.id,
+              from: "verifying",
+              to: "queued_for_merge",
+              reason: `Step 3 verification missing binary/runtime environment (${missingBinary.reason})`,
+            });
+          }
+          const detailSuffix = output ? `:\n${output}\n` : ". ";
+          const msg = `Task "${task.id}" (Step 3 verify): verification command "${failedCmd.command}" failed due to missing binary or runtime environment (${missingBinary.reason}, exit ${failedCmd.exitCode})${detailSuffix}Install missing dependencies/tools, ensure PATH or worktreeSetupCommand is configured, and resume to continue.`;
+          host.setLastDiagnostic(msg);
+          host.appendAudit({
+            type: "error",
+            scope: "worktree_setup",
+            taskId: task.id,
+            message: msg,
+          });
+          host.initiateDrainPauseLocked("setup_required", msg);
+          host.emitStateChange();
+        });
+        return;
+      }
+
       const summary = failedCmd
         ? `Command "${failedCmd.command}" failed (exit ${failedCmd.exitCode}):\n${output}`
         : output;
@@ -1589,6 +1654,9 @@ async function runFinalVerifierStep(
   args: {
     verifyWt: string;
     diffText: string;
+    diffStat?: string;
+    changedFiles?: readonly string[];
+    diffTruncated?: boolean;
     lenses: readonly ReviewLens[];
     passedVerifyCommands?: readonly PassedVerifyCommandSummary[];
     stepAbortSignal: AbortSignal;
@@ -1605,8 +1673,16 @@ async function runFinalVerifierStep(
   | { kind: "ceiling_blocked"; pauseReason: PauseReason; diagnostic: string }
   | { kind: "verifier_error"; diagnostic: string }
 > {
-  const { verifyWt, diffText, lenses, passedVerifyCommands, stepAbortSignal } =
-    args;
+  const {
+    verifyWt,
+    diffText,
+    diffStat,
+    changedFiles,
+    diffTruncated,
+    lenses,
+    passedVerifyCommands,
+    stepAbortSignal,
+  } = args;
   const isInterrupted = () =>
     host.isClosed() ||
     stepAbortSignal.aborted ||
@@ -1635,6 +1711,9 @@ async function runFinalVerifierStep(
         contractsMarkdown: ctx.contractsMarkdown,
         blackboardEntries: ctx.blackboardEntries,
         diffText,
+        ...(diffStat !== undefined ? { diffStat } : {}),
+        ...(changedFiles !== undefined ? { changedFiles } : {}),
+        ...(diffTruncated !== undefined ? { diffTruncated } : {}),
         subdirPrefix: host.worktree.subdirPrefix,
         reviewLenses: lenses,
         schemaFeedback,
@@ -1787,6 +1866,31 @@ export async function runFinalVerification(
       const errorText = failed
         ? [failed.stdout.trim(), failed.stderr.trim()].filter(Boolean).join("\n")
         : `dirty paths: ${verifyRes.dirtyPaths.join(", ")}`;
+      const missingBinary = detectVerifyMissingBinaryError(failed);
+      if (missingBinary && failed) {
+        await resetVerifyClean();
+        await host.withLock(async () => {
+          if (
+            host.isClosed() ||
+            verifySignal.aborted ||
+            host.requireRun().status !== "verifying_final"
+          ) {
+            return;
+          }
+          const detailSuffix = errorText ? `:\n${errorText}\n` : ". ";
+          const msg = `Final verification: command "${failed.command}" failed due to missing binary or runtime environment (${missingBinary.reason}, exit ${failed.exitCode})${detailSuffix}Install missing dependencies/tools, ensure PATH or worktreeSetupCommand is configured, and resume to continue.`;
+          host.setLastDiagnostic(msg);
+          host.appendAudit({
+            type: "error",
+            scope: "worktree_setup",
+            message: msg,
+          });
+          host.emitAlert(msg, "warning");
+          host.transitionToPausedLocked("setup_required");
+        });
+        return;
+      }
+
       const diag = failed
         ? `Final verification command "${failed.command}" failed (exit ${failed.exitCode}):\n${errorText}`
         : `Final verification left unexpected dirty paths: ${verifyRes.dirtyPaths.join(", ")}`;
@@ -1816,10 +1920,22 @@ export async function runFinalVerification(
 
     const combinedDiff =
       run.baseCommit === expectedSha
-        ? { stat: "", patch: "", truncated: false }
+        ? {
+            stat: "",
+            patch: "",
+            truncated: false,
+            changedFiles: [] as string[],
+            numstat: [],
+          }
         : await host.worktree.diffStatAndPatch(run.baseCommit, expectedSha);
 
-    if (combinedDiff.patch.trim().length > 0) {
+    const combinedChangedFiles = combinedDiff.changedFiles ?? [];
+    const combinedNumstat = combinedDiff.numstat ?? [];
+
+    if (
+      combinedDiff.patch.trim().length > 0 ||
+      combinedChangedFiles.length > 0
+    ) {
       const lensContext = await host.withLock(async () => {
         const liveRun = host.requireRun();
         const contractsMarkdown = verifyPinnedContractsLocked(host);
@@ -1831,6 +1947,9 @@ export async function runFinalVerification(
         tasks: lensContext.allTasks,
         contractVersion: lensContext.liveRun.contractVersion,
         diffText: combinedDiff.patch,
+        changedFiles: combinedChangedFiles,
+        numstat: combinedNumstat,
+        diffTruncated: combinedDiff.truncated,
       });
 
       if (skipFinal.shouldSkip) {
@@ -1841,8 +1960,10 @@ export async function runFinalVerification(
         });
       } else {
         const lenses = selectReviewLenses({
-          changedFiles: [],
+          changedFiles: combinedChangedFiles,
+          numstat: combinedNumstat,
           diffText: combinedDiff.patch,
+          diffTruncated: combinedDiff.truncated,
           ownedPaths: lensContext.allTasks.flatMap((t) => t.ownedPaths),
           taskRisk: highestTier(lensContext.allTasks, (t) => t.risk),
           taskComplexity: highestTier(lensContext.allTasks, (t) => t.complexity),
@@ -1851,12 +1972,17 @@ export async function runFinalVerification(
           acceptanceCriteria: lensContext.allTasks.flatMap(
             (t) => t.acceptanceCriteria,
           ),
+          hasProdChanges: skipFinal.metrics.hasProdChanges,
+          hasTestChanges: skipFinal.metrics.hasTestChanges,
           isFinalReview: true,
         });
 
         const finalOutcome = await runFinalVerifierStep(host, {
           verifyWt,
           diffText: combinedDiff.patch,
+          diffStat: combinedDiff.stat,
+          changedFiles: combinedChangedFiles,
+          diffTruncated: combinedDiff.truncated,
           lenses,
           passedVerifyCommands: passedFinalVerifyCommands,
           stepAbortSignal: verifySignal,

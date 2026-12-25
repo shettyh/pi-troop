@@ -1126,6 +1126,65 @@ describe("Prompt builders & retry packet preservation", () => {
     assert.equal(retryFinal.startsWith(stableFinalPrefix), true);
   });
 
+  it("includes full diffStat, truncation warning with read/grep guidance, and omitted files in buildFinalVerifierPrompt", () => {
+    const run = makeSampleRun();
+    const task = makeSampleTask({ id: "t1" });
+    const diffStat = [
+      " docs/aaa-guide.md   | 1200 ++++++++++++++++++++++++++++++++++++++++++++",
+      " src/auth/session.ts |   45 ++",
+      " 2 files changed, 1245 insertions(+)",
+    ].join("\n");
+
+    const prompt = buildFinalVerifierPrompt({
+      run,
+      tasks: [task],
+      contractsMarkdown: "# Contract v1",
+      blackboardEntries: [],
+      diffText: "diff --git a/docs/aaa-guide.md b/docs/aaa-guide.md\n+# Guide\n",
+      diffStat,
+      changedFiles: ["docs/aaa-guide.md", "src/auth/session.ts"],
+      diffTruncated: true,
+    });
+
+    assert.match(prompt, /## Complete Integrated Diff Stat/);
+    assert.ok(prompt.includes("src/auth/session.ts |   45 ++"));
+    assert.match(prompt, /INLINE DIFF TRUNCATED/);
+    assert.match(prompt, /`read`.*`grep`/);
+    assert.match(prompt, /Omitted files not shown in the inline patch/);
+    assert.ok(prompt.includes("- `src/auth/session.ts`"));
+    assert.equal(prompt.includes("- `docs/aaa-guide.md`"), false);
+
+    // Also triggers truncation warning automatically if diffText exceeds 64,000 chars even when diffTruncated is omitted
+    const hugePrompt = buildFinalVerifierPrompt({
+      run,
+      tasks: [task],
+      contractsMarkdown: "# Contract v1",
+      blackboardEntries: [],
+      diffText: `diff --git a/docs/a.md b/docs/a.md\n+${"x".repeat(65_000)}\n`,
+      changedFiles: ["docs/a.md", "src/late.ts"],
+    });
+    assert.match(hugePrompt, /INLINE DIFF TRUNCATED/);
+    assert.ok(hugePrompt.includes("- `src/late.ts`"));
+
+    // KV cache prefix stability still holds with diffStat + diffTruncated when schemaFeedback is appended
+    const retryPrompt = buildFinalVerifierPrompt({
+      run,
+      tasks: [task],
+      contractsMarkdown: "# Contract v1",
+      blackboardEntries: [],
+      diffText: "diff --git a/docs/aaa-guide.md b/docs/aaa-guide.md\n+# Guide\n",
+      diffStat,
+      changedFiles: ["docs/aaa-guide.md", "src/auth/session.ts"],
+      diffTruncated: true,
+      schemaFeedback: "Fix blocker path",
+    });
+    const stablePrefix = prompt.slice(
+      0,
+      prompt.indexOf("## Verdict Requirements"),
+    );
+    assert.equal(retryPrompt.startsWith(stablePrefix), true);
+  });
+
   it("renders Upstream Dependency Handoffs right after Assigned Task for integrated deps with committed notes", () => {
     const run = makeSampleRun();
     const depIntegrated = makeSampleTask({

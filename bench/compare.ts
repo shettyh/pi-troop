@@ -1,10 +1,19 @@
 import { execFile } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { buildCleanGitEnv } from "../src/io.ts";
-import type { PersistedTroopConfig } from "../src/user-config.ts";
+import {
+  validatePersistedConfig,
+  type PersistedTroopConfig,
+} from "../src/user-config.ts";
 import { createEmptyBucketCounts } from "./attribution.ts";
 import {
   discoverPiSubagentsExtensionPath,
@@ -14,6 +23,7 @@ import {
 } from "./pi-exec.ts";
 import {
   enrichMetricsWithFalsePositiveCheck,
+  extractGradeAssertionCounts,
   extractRunMetrics,
   findLatestRunId,
   gradeScenarioRepo,
@@ -21,25 +31,130 @@ import {
 } from "./runner.ts";
 import { DOGFOOD_SCENARIOS } from "./scenarios/index.ts";
 import type {
+  BuiltinCompareArm,
   CompareArm,
+  CompareArmConfigEntry,
   CompareArmRunResult,
   CompareArmSummary,
   CompareReport,
   CompareScenarioRow,
   DogfoodScenario,
   MastFailureBucket,
+  PhaseTimingMetrics,
   SwarmRunMetrics,
 } from "./types.ts";
 
 const execFileAsync = promisify(execFile);
 
-export const VALID_COMPARE_ARMS: readonly CompareArm[] = Object.freeze([
+export const VALID_COMPARE_ARMS: readonly BuiltinCompareArm[] = Object.freeze([
   "single",
   "troop",
 ]);
 
-export function parseCompareArms(raw?: string): CompareArm[] {
+export const COMPARE_ARM_NAME_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+/**
+ * Parses a single `--arm-config <name>=<path/to/troop.json|inline-json>` argument
+ * into a validated `PersistedTroopConfig` entry.
+ */
+export function parseArmConfigSpec(raw: string): CompareArmConfigEntry {
+  const trimmed = raw.trim();
+  const eqIdx = trimmed.indexOf("=");
+  if (eqIdx <= 0 || eqIdx === trimmed.length - 1) {
+    throw new Error(
+      `Invalid --arm-config "${raw}". Expected "<name>=<path/to/troop.json>" or "<name>=<inline-json>".`,
+    );
+  }
+
+  const name = trimmed.slice(0, eqIdx).trim();
+  const spec = trimmed.slice(eqIdx + 1).trim();
+
+  if (!COMPARE_ARM_NAME_REGEX.test(name)) {
+    throw new Error(
+      `Invalid arm name "${name}" in --arm-config. Must match ${COMPARE_ARM_NAME_REGEX.source}.`,
+    );
+  }
+  if (name === "single") {
+    throw new Error(
+      `Cannot attach --arm-config to built-in "single" arm; use a troop arm name such as "troop" or "troop-tiered".`,
+    );
+  }
+  if (!spec) {
+    throw new Error(`Missing config path or inline JSON for --arm-config "${name}".`);
+  }
+
+  if (spec.startsWith("{")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(spec);
+    } catch (err) {
+      throw new Error(
+        `Malformed inline JSON in --arm-config "${name}": ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    const config = validatePersistedConfig(parsed, {
+      sourceLabel: `--arm-config ${name}`,
+    });
+    return { name, config, source: "inline" };
+  }
+
+  const resolvedPath = path.resolve(spec);
+  if (!existsSync(resolvedPath)) {
+    throw new Error(
+      `Arm config file not found for "${name}": ${resolvedPath}`,
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(resolvedPath, "utf8"));
+  } catch (err) {
+    const label = err instanceof SyntaxError ? "Malformed JSON in" : "Failed to read";
+    throw new Error(
+      `${label} --arm-config "${name}" (${resolvedPath}): ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  const config = validatePersistedConfig(parsed, {
+    sourceLabel: `--arm-config ${name} (${resolvedPath})`,
+  });
+  return { name, config, source: resolvedPath };
+}
+
+/**
+ * Parses repeatable `--arm-config` arguments into an ordered map keyed by arm name.
+ */
+export function parseArmConfigArgs(
+  rawArgs: readonly string[],
+): Record<string, PersistedTroopConfig> {
+  const out: Record<string, PersistedTroopConfig> = {};
+  for (const raw of rawArgs) {
+    const entry = parseArmConfigSpec(raw);
+    if (entry.name in out) {
+      throw new Error(`Duplicate --arm-config specified for arm "${entry.name}".`);
+    }
+    out[entry.name] = entry.config;
+  }
+  return out;
+}
+
+export function parseCompareArms(
+  raw?: string,
+  customArmNames?: readonly string[],
+): CompareArm[] {
+  const normalizedCustom: string[] = [];
+  if (customArmNames) {
+    const seenCustom = new Set<string>();
+    for (const name of customArmNames) {
+      const trimmed = name.trim();
+      if (!trimmed || trimmed === "single" || seenCustom.has(trimmed)) continue;
+      seenCustom.add(trimmed);
+      normalizedCustom.push(trimmed);
+    }
+  }
+
   if (!raw || raw.trim().length === 0) {
+    if (normalizedCustom.length > 0) {
+      return ["single", ...normalizedCustom];
+    }
     return ["single", "troop"];
   }
   const tokens = raw
@@ -47,14 +162,19 @@ export function parseCompareArms(raw?: string): CompareArm[] {
     .map((s) => s.trim())
     .filter(Boolean);
   if (tokens.length === 0) {
+    if (normalizedCustom.length > 0) {
+      return ["single", ...normalizedCustom];
+    }
     return ["single", "troop"];
   }
+
+  const allowed = new Set<string>([...VALID_COMPARE_ARMS, ...normalizedCustom]);
   const seen = new Set<CompareArm>();
   const out: CompareArm[] = [];
   for (const token of tokens) {
-    if (!(VALID_COMPARE_ARMS as readonly string[]).includes(token)) {
+    if (!allowed.has(token)) {
       throw new Error(
-        `Invalid compare arm "${token}". Valid arms: ${VALID_COMPARE_ARMS.join(", ")}`,
+        `Invalid compare arm "${token}". Valid arms: ${[...allowed].join(", ")}`,
       );
     }
     const arm = token as CompareArm;
@@ -67,20 +187,36 @@ export function parseCompareArms(raw?: string): CompareArm[] {
 }
 
 /**
- * Builds an isolated models-only global config JSON object for the `troop`
+ * Builds an isolated models-only global config JSON object for a troop
  * compare arm, passed via `PI_TROOP_GLOBAL_CONFIG` so the materialized
  * scenario repo stays 100% clean and isolated from `~/.pi/agent/troop.json`.
+ *
+ * When `armConfig` is supplied (via `--arm-config`), its validated model slots
+ * are preserved verbatim; CLI `--model`/`--thinking` only fills `models.default`
+ * when `armConfig.models.default` is unset.
  */
 export function buildArmGlobalConfig(
-  opts: Pick<CompareArmExecutionOptions, "model" | "thinking"> = {},
+  opts: Pick<CompareArmExecutionOptions, "model" | "thinking" | "armConfig"> = {},
 ): PersistedTroopConfig {
-  const modelSpec = formatModelSpec(opts.model, opts.thinking);
-  if (!modelSpec) {
+  const fallbackModelSpec = formatModelSpec(opts.model, opts.thinking);
+  if (opts.armConfig) {
+    const validated = validatePersistedConfig(opts.armConfig);
+    if (!fallbackModelSpec || validated.models?.default !== undefined) {
+      return validated;
+    }
+    return {
+      models: {
+        default: fallbackModelSpec,
+        ...validated.models,
+      },
+    };
+  }
+  if (!fallbackModelSpec) {
     return {};
   }
   return {
     models: {
-      default: modelSpec,
+      default: fallbackModelSpec,
     },
   };
 }
@@ -178,6 +314,12 @@ export interface CompareArmExecutionOptions {
   checkFalsePositives?: boolean;
   piSubagentsPath?: string;
   keepRepos?: boolean;
+  /** Per-arm troop.json override for the arm currently being executed. */
+  armConfig?: PersistedTroopConfig;
+  /** Full named arm-config map keyed by arm name. */
+  armConfigs?: Record<string, PersistedTroopConfig>;
+  /** Deterministic git commit timestamp shared across all arms for one scenario. */
+  baseCommitDate?: string;
 }
 
 export type CompareArmExecutor = (
@@ -191,7 +333,11 @@ export async function executeLiveCompareArm(
   arm: CompareArm,
   opts: CompareArmExecutionOptions = {},
 ): Promise<CompareArmRunResult> {
-  const { repoRoot, baseCommit } = await materializeScenarioRepo(scenario);
+  const { repoRoot, baseCommit } = await materializeScenarioRepo(
+    scenario,
+    undefined,
+    opts.baseCommitDate ? { commitDate: opts.baseCommitDate } : undefined,
+  );
   try {
     if (arm === "single") {
       const args: string[] = [
@@ -218,14 +364,32 @@ export async function executeLiveCompareArm(
 
       await commitDirtyWorkingTreeIfNeeded(repoRoot, "single");
       const grade = await gradeScenarioRepo(scenario, repoRoot, "HEAD");
+      const cacheReadTokens = res.parsed.cacheReadTokens;
+      const cacheWriteTokens = res.parsed.cacheWriteTokens;
+      const totalTokens =
+        res.parsed.inputTokens +
+        res.parsed.outputTokens +
+        cacheReadTokens +
+        cacheWriteTokens;
 
       return {
         scenarioId: scenario.id,
         arm,
+        baseCommit,
         passed: grade.passed,
+        ...(grade.assertionsPassed !== undefined &&
+        grade.assertionsTotal !== undefined
+          ? {
+              assertionsPassed: grade.assertionsPassed,
+              assertionsTotal: grade.assertionsTotal,
+            }
+          : {}),
         durationMs: res.durationMs,
         inputTokens: res.parsed.inputTokens,
         outputTokens: res.parsed.outputTokens,
+        cacheReadTokens,
+        cacheWriteTokens,
+        totalTokens,
         estimatedCostUsd: Number(res.parsed.estimatedCostUsd.toFixed(6)),
         turns: res.parsed.turns,
         exitCode: res.exitCode,
@@ -242,20 +406,30 @@ export async function executeLiveCompareArm(
       };
     }
 
-    // Troop arm (`troop`)
+    // Troop arm (`troop` or custom named arm from `--arm-config`)
     const piTroopRoot = getPiTroopRepoRoot();
     const piSubagentsPath = discoverPiSubagentsExtensionPath(
       opts.piSubagentsPath,
     );
+    const armConfig = opts.armConfig ?? opts.armConfigs?.[arm];
 
     const tempCfgDir = mkdtempSync(path.join(tmpdir(), "pi-troop-compare-cfg-"));
     const tempConfigPath = path.join(tempCfgDir, "troop.json");
 
     let res: Awaited<ReturnType<typeof runPiCommand>>;
+    const armStartMs = Date.now();
     try {
       writeFileSync(
         tempConfigPath,
-        `${JSON.stringify(buildArmGlobalConfig(opts), null, 2)}\n`,
+        `${JSON.stringify(
+          buildArmGlobalConfig({
+            model: opts.model,
+            thinking: opts.thinking,
+            ...(armConfig ? { armConfig } : {}),
+          }),
+          null,
+          2,
+        )}\n`,
         "utf8",
       );
 
@@ -295,7 +469,10 @@ export async function executeLiveCompareArm(
     let metrics: SwarmRunMetrics | undefined;
     if (latestRunId) {
       try {
-        metrics = extractRunMetrics(repoRoot, latestRunId);
+        metrics = extractRunMetrics(repoRoot, latestRunId, {
+          totalWallClockMs: res.durationMs,
+          wallClockStartedAtMs: armStartMs,
+        });
         if (opts.checkFalsePositives) {
           metrics = await enrichMetricsWithFalsePositiveCheck(
             scenario,
@@ -330,9 +507,21 @@ export async function executeLiveCompareArm(
     const grade = await gradeScenarioRepo(scenario, repoRoot, gradeRef);
 
     const inputTokens =
-      (metrics?.budget.inputTokens ?? 0) + res.parsed.inputTokens;
+      (metrics?.tokens.inputTokens ?? metrics?.budget.inputTokens ?? 0) +
+      res.parsed.inputTokens;
     const outputTokens =
-      (metrics?.budget.outputTokens ?? 0) + res.parsed.outputTokens;
+      (metrics?.tokens.outputTokens ?? metrics?.budget.outputTokens ?? 0) +
+      res.parsed.outputTokens;
+    const cacheReadTokens =
+      (metrics?.tokens.cacheReadTokens ?? metrics?.budget.cacheReadTokens ?? 0) +
+      res.parsed.cacheReadTokens;
+    const cacheWriteTokens =
+      (metrics?.tokens.cacheWriteTokens ?? metrics?.budget.cacheWriteTokens ?? 0) +
+      res.parsed.cacheWriteTokens;
+    const totalTokens =
+      inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
+    const totalTurns =
+      (metrics?.tokens.turns ?? metrics?.budget.turns ?? 0) + res.parsed.turns;
     const estimatedCostUsd = Number(
       (
         (metrics?.budget.estimatedCostUsd ?? 0) + res.parsed.estimatedCostUsd
@@ -358,12 +547,23 @@ export async function executeLiveCompareArm(
     return {
       scenarioId: scenario.id,
       arm,
+      baseCommit,
       passed: grade.passed,
+      ...(grade.assertionsPassed !== undefined &&
+      grade.assertionsTotal !== undefined
+        ? {
+            assertionsPassed: grade.assertionsPassed,
+            assertionsTotal: grade.assertionsTotal,
+          }
+        : {}),
       durationMs: res.durationMs,
       inputTokens,
       outputTokens,
+      cacheReadTokens,
+      cacheWriteTokens,
+      totalTokens,
       estimatedCostUsd,
-      ...(res.parsed.turns > 0 ? { turns: res.parsed.turns } : {}),
+      ...(totalTurns > 0 ? { turns: totalTurns } : {}),
       exitCode: res.exitCode,
       grade,
       ...(metrics ? { metrics } : {}),
@@ -386,6 +586,29 @@ function median(values: readonly number[]): number {
   return Math.round((sorted[mid - 1]! + sorted[mid]!) / 2);
 }
 
+function resolveRunAssertions(
+  run: CompareArmRunResult,
+): { passed: number; total: number } | undefined {
+  if (
+    run.assertionsPassed !== undefined &&
+    run.assertionsTotal !== undefined &&
+    run.assertionsTotal > 0
+  ) {
+    return { passed: run.assertionsPassed, total: run.assertionsTotal };
+  }
+  if (
+    run.grade?.assertionsPassed !== undefined &&
+    run.grade?.assertionsTotal !== undefined &&
+    run.grade.assertionsTotal > 0
+  ) {
+    return {
+      passed: run.grade.assertionsPassed,
+      total: run.grade.assertionsTotal,
+    };
+  }
+  return extractGradeAssertionCounts(run.grade?.commands);
+}
+
 export function summarizeCompareReport(
   arms: readonly CompareArm[],
   rows: readonly CompareScenarioRow[],
@@ -405,6 +628,24 @@ export function summarizeCompareReport(
     const totalDurationMs = durations.reduce((a, b) => a + b, 0);
     const totalInputTokens = runs.reduce((a, b) => a + b.inputTokens, 0);
     const totalOutputTokens = runs.reduce((a, b) => a + b.outputTokens, 0);
+    const totalCacheReadTokens = runs.reduce(
+      (a, b) => a + (b.cacheReadTokens ?? 0),
+      0,
+    );
+    const totalCacheWriteTokens = runs.reduce(
+      (a, b) => a + (b.cacheWriteTokens ?? 0),
+      0,
+    );
+    const totalTokens = runs.reduce(
+      (a, b) =>
+        a +
+        (b.totalTokens ??
+          b.inputTokens +
+            b.outputTokens +
+            (b.cacheReadTokens ?? 0) +
+            (b.cacheWriteTokens ?? 0)),
+      0,
+    );
     const totalEstimatedCostUsd = runs.reduce(
       (a, b) => a + b.estimatedCostUsd,
       0,
@@ -414,6 +655,46 @@ export function summarizeCompareReport(
       0,
     );
     const fastPathCount = runs.filter((r) => r.singleAgentFastPath).length;
+
+    let assertionsPassed = 0;
+    let assertionsTotal = 0;
+    for (const r of runs) {
+      const counts = resolveRunAssertions(r);
+      if (counts) {
+        assertionsPassed += counts.passed;
+        assertionsTotal += counts.total;
+      }
+    }
+
+    let hasPhases = false;
+    let hasOutside = false;
+    const phaseAcc: PhaseTimingMetrics = {
+      scoutMs: 0,
+      waveMs: 0,
+      mergeWaitMs: 0,
+      verifyCmdMs: 0,
+      verifierMs: 0,
+      finalReviewMs: 0,
+    };
+    let outsideAcc = 0;
+    for (const r of runs) {
+      const p = r.metrics?.phases;
+      if (!p) continue;
+      hasPhases = true;
+      phaseAcc.scoutMs += p.scoutMs;
+      phaseAcc.waveMs += p.waveMs;
+      phaseAcc.mergeWaitMs += p.mergeWaitMs;
+      phaseAcc.verifyCmdMs += p.verifyCmdMs;
+      phaseAcc.verifierMs += p.verifierMs;
+      phaseAcc.finalReviewMs += p.finalReviewMs;
+      if (p.outsideControllerMs !== undefined) {
+        hasOutside = true;
+        outsideAcc += p.outsideControllerMs;
+      }
+    }
+    if (hasOutside) {
+      phaseAcc.outsideControllerMs = outsideAcc;
+    }
 
     const attributionByBucket = createEmptyBucketCounts();
     let falsePositivesConfirmed = 0;
@@ -433,14 +714,27 @@ export function summarizeCompareReport(
       total,
       passed,
       passRate: total > 0 ? Number((passed / total).toFixed(3)) : 0,
+      ...(assertionsTotal > 0
+        ? {
+            assertionsPassed,
+            assertionsTotal,
+            assertionPassRate: Number(
+              (assertionsPassed / assertionsTotal).toFixed(3),
+            ),
+          }
+        : {}),
       avgDurationMs: total > 0 ? Math.round(totalDurationMs / total) : 0,
       medianDurationMs: median(durations),
       totalDurationMs,
       totalInputTokens,
       totalOutputTokens,
+      totalCacheReadTokens,
+      totalCacheWriteTokens,
+      totalTokens,
       totalEstimatedCostUsd: Number(totalEstimatedCostUsd.toFixed(6)),
       totalHumanInterventions,
       fastPathCount,
+      ...(hasPhases ? { phaseTotalsMs: phaseAcc } : {}),
       attributionByBucket,
       falsePositivesConfirmed,
     });
@@ -463,6 +757,29 @@ export function summarizeCompareReport(
           (
             summary.totalEstimatedCostUsd / singleSummary.totalEstimatedCostUsd
           ).toFixed(2),
+        );
+      }
+      if (
+        singleSummary.totalInputTokens > 0 &&
+        summary.totalInputTokens >= 0
+      ) {
+        summary.inputTokenRatioVsSingle = Number(
+          (summary.totalInputTokens / singleSummary.totalInputTokens).toFixed(2),
+        );
+      }
+      if (
+        singleSummary.totalOutputTokens > 0 &&
+        summary.totalOutputTokens >= 0
+      ) {
+        summary.outputTokenRatioVsSingle = Number(
+          (
+            summary.totalOutputTokens / singleSummary.totalOutputTokens
+          ).toFixed(2),
+        );
+      }
+      if (singleSummary.totalTokens > 0 && summary.totalTokens >= 0) {
+        summary.totalTokenRatioVsSingle = Number(
+          (summary.totalTokens / singleSummary.totalTokens).toFixed(2),
         );
       }
     }
@@ -506,10 +823,29 @@ export async function runCompare(
     throw new Error("No scenarios selected for compare");
   }
 
+  let normalizedArmConfigs: Record<string, PersistedTroopConfig> | undefined;
+  if (options.armConfigs && Object.keys(options.armConfigs).length > 0) {
+    normalizedArmConfigs = {};
+    for (const [armName, cfg] of Object.entries(options.armConfigs)) {
+      if (!COMPARE_ARM_NAME_REGEX.test(armName)) {
+        throw new Error(`Invalid arm name "${armName}" in armConfigs.`);
+      }
+      if (armName === "single") {
+        throw new Error(`Cannot attach armConfig to built-in "single" arm.`);
+      }
+      normalizedArmConfigs[armName] = validatePersistedConfig(cfg, {
+        sourceLabel: `armConfig ${armName}`,
+      });
+    }
+  }
+
+  const customArmNames = normalizedArmConfigs
+    ? Object.keys(normalizedArmConfigs)
+    : [];
   const arms: CompareArm[] =
     options.arms && options.arms.length > 0
       ? [...options.arms]
-      : ["single", "troop"];
+      : parseCompareArms(undefined, customArmNames);
   const executor = options.executor ?? executeLiveCompareArm;
 
   const rows: CompareScenarioRow[] = [];
@@ -517,6 +853,9 @@ export async function runCompare(
   let completed = 0;
 
   for (const scenario of scenarios) {
+    // Share one deterministic commit timestamp across every arm of this scenario
+    // so every arm starts from the exact same git baseCommit SHA.
+    const baseCommitDate = options.baseCommitDate ?? new Date().toISOString();
     const row: CompareScenarioRow = {
       scenarioId: scenario.id,
       title: scenario.title,
@@ -524,9 +863,15 @@ export async function runCompare(
       arms: {},
     };
     for (const arm of arms) {
+      const armConfig = normalizedArmConfigs?.[arm];
       let result: CompareArmRunResult;
       try {
-        result = await executor(scenario, arm, options);
+        result = await executor(scenario, arm, {
+          ...options,
+          baseCommitDate,
+          ...(normalizedArmConfigs ? { armConfigs: normalizedArmConfigs } : {}),
+          ...(armConfig ? { armConfig } : {}),
+        });
       } catch (err) {
         result = {
           scenarioId: scenario.id,
@@ -542,6 +887,9 @@ export async function runCompare(
           error: err instanceof Error ? err.message : String(err),
         };
       }
+      if (result.baseCommit && !row.baseCommit) {
+        row.baseCommit = result.baseCommit;
+      }
       row.arms[arm] = result;
       completed++;
       options.onArmFinished?.(result, completed, totalRuns);
@@ -554,6 +902,7 @@ export async function runCompare(
     ...(options.model ? { model: options.model } : {}),
     ...(options.thinking ? { thinking: options.thinking } : {}),
     arms,
+    ...(normalizedArmConfigs ? { armConfigs: normalizedArmConfigs } : {}),
     checkFalsePositives: options.checkFalsePositives === true,
     summaries: summarizeCompareReport(arms, rows),
     scenarios: rows,
@@ -563,6 +912,10 @@ export async function runCompare(
 function fmtDur(ms: number): string {
   if (ms < 1000) return `${ms}ms`;
   return `${(ms / 1000).toFixed(1)}s`;
+}
+
+function fmtRatio(v: number | undefined): string {
+  return v !== undefined ? `${v.toFixed(2)}x` : "-";
 }
 
 function fmtAttributionCompact(
@@ -588,24 +941,84 @@ export function formatCompareMarkdown(report: CompareReport): string {
     ...(report.thinking ? [`- **Thinking:** \`${report.thinking}\``] : []),
     `- **Arms:** ${report.arms.map((a) => `\`${a}\``).join(", ")}`,
     `- **Verifier False-Positive Check:** ${report.checkFalsePositives ? "enabled" : "off"}`,
+  ];
+
+  if (report.armConfigs && Object.keys(report.armConfigs).length > 0) {
+    lines.push("", "## Arm Configs", "");
+    for (const [armName, cfg] of Object.entries(report.armConfigs)) {
+      lines.push(`- \`${armName}\`: \`${JSON.stringify(cfg)}\``);
+    }
+  }
+
+  lines.push(
     "",
     "## Arm Summary",
     "",
-    "| Arm | Pass@1 | Avg Time | Median Time | Speedup vs Single | Tokens (in/out) | Est. Cost | Cost Ratio | Interventions | Fast-Path | MAST Attribution |",
-    "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
-  ];
+    "| Arm | Pass@1 | Assertions | Avg Time | Median Time | Speedup vs Single | Tokens (in/out/cacheRead/total) | Token Ratios vs Single (in/out/total) | Est. Cost | Cost Ratio | Interventions | Fast-Path | MAST Attribution |",
+    "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+  );
 
   for (const s of report.summaries) {
     const passStr = `${s.passed}/${s.total} (${(s.passRate * 100).toFixed(0)}%)`;
-    const speedup =
-      s.speedupVsSingle !== undefined ? `${s.speedupVsSingle.toFixed(2)}x` : "-";
-    const costRatio =
-      s.costRatioVsSingle !== undefined
-        ? `${s.costRatioVsSingle.toFixed(2)}x`
+    const assertStr =
+      s.assertionsTotal !== undefined && s.assertionsPassed !== undefined
+        ? `${s.assertionsPassed}/${s.assertionsTotal} (${((s.assertionPassRate ?? 0) * 100).toFixed(0)}%)`
         : "-";
-    const tokStr = `${s.totalInputTokens}/${s.totalOutputTokens}`;
+    const speedup = fmtRatio(s.speedupVsSingle);
+    const costRatio = fmtRatio(s.costRatioVsSingle);
+    const tokStr = `${s.totalInputTokens}/${s.totalOutputTokens}/${s.totalCacheReadTokens}/${s.totalTokens}`;
+    const hasTokenRatios =
+      s.inputTokenRatioVsSingle !== undefined ||
+      s.outputTokenRatioVsSingle !== undefined ||
+      s.totalTokenRatioVsSingle !== undefined;
+    const tokRatios = hasTokenRatios
+      ? `${fmtRatio(s.inputTokenRatioVsSingle)} / ${fmtRatio(s.outputTokenRatioVsSingle)} / ${fmtRatio(s.totalTokenRatioVsSingle)}`
+      : "-";
     lines.push(
-      `| \`${s.arm}\` | ${passStr} | ${fmtDur(s.avgDurationMs)} | ${fmtDur(s.medianDurationMs)} | ${speedup} | ${tokStr} | $${s.totalEstimatedCostUsd.toFixed(4)} | ${costRatio} | ${s.totalHumanInterventions} | ${s.fastPathCount} | ${fmtAttributionCompact(s.attributionByBucket)} |`,
+      `| \`${s.arm}\` | ${passStr} | ${assertStr} | ${fmtDur(s.avgDurationMs)} | ${fmtDur(s.medianDurationMs)} | ${speedup} | ${tokStr} | ${tokRatios} | $${s.totalEstimatedCostUsd.toFixed(4)} | ${costRatio} | ${s.totalHumanInterventions} | ${s.fastPathCount} | ${fmtAttributionCompact(s.attributionByBucket)} |`,
+    );
+  }
+
+  // Per-Phase Latency Breakdown (rendered when any run recorded controller phase timings)
+  const phaseRows: string[] = [];
+  for (const row of report.scenarios) {
+    for (const arm of report.arms) {
+      const r = row.arms[arm];
+      const p = r?.metrics?.phases;
+      if (!r || !p) continue;
+      const outside =
+        p.outsideControllerMs !== undefined
+          ? fmtDur(p.outsideControllerMs)
+          : "-";
+      phaseRows.push(
+        `| \`${row.scenarioId}\` | \`${arm}\` | ${fmtDur(r.metrics!.durationMs)} | ${fmtDur(p.scoutMs)} | ${fmtDur(p.waveMs)} | ${fmtDur(p.mergeWaitMs)} | ${fmtDur(p.verifyCmdMs)} | ${fmtDur(p.verifierMs)} | ${fmtDur(p.finalReviewMs)} | ${outside} |`,
+      );
+    }
+  }
+  for (const s of report.summaries) {
+    const p = s.phaseTotalsMs;
+    if (!p) continue;
+    const outside =
+      p.outsideControllerMs !== undefined
+        ? fmtDur(p.outsideControllerMs)
+        : "-";
+    const ctrlTotal = report.scenarios.reduce(
+      (sum, row) => sum + (row.arms[s.arm]?.metrics?.durationMs ?? 0),
+      0,
+    );
+    phaseRows.push(
+      `| **Total** | \`${s.arm}\` | ${fmtDur(ctrlTotal)} | ${fmtDur(p.scoutMs)} | ${fmtDur(p.waveMs)} | ${fmtDur(p.mergeWaitMs)} | ${fmtDur(p.verifyCmdMs)} | ${fmtDur(p.verifierMs)} | ${fmtDur(p.finalReviewMs)} | ${outside} |`,
+    );
+  }
+
+  if (phaseRows.length > 0) {
+    lines.push(
+      "",
+      "## Per-Phase Latency Breakdown",
+      "",
+      "| Scenario | Arm | Controller | Scout | Wave | Merge Wait | Verify Cmd | Verifier | Final Review | Outside Ctrl |",
+      "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+      ...phaseRows,
     );
   }
 
@@ -627,10 +1040,12 @@ export function formatCompareMarkdown(report: CompareReport): string {
         continue;
       }
       const status = r.passed ? "PASS" : "FAIL";
-      const extras: string[] = [
-        fmtDur(r.durationMs),
-        `$${r.estimatedCostUsd.toFixed(4)}`,
-      ];
+      const extras: string[] = [];
+      const assertions = resolveRunAssertions(r);
+      if (assertions) {
+        extras.push(`${assertions.passed}/${assertions.total}`);
+      }
+      extras.push(fmtDur(r.durationMs), `$${r.estimatedCostUsd.toFixed(4)}`);
       if (r.singleAgentFastPath) extras.push("fast-path");
       if (r.metrics) {
         extras.push(`${r.metrics.tasksIntegrated}/${r.metrics.tasksTotal}t`);

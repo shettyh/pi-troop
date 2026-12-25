@@ -505,6 +505,22 @@ describe("end-to-end deterministic reference smoke", () => {
       assert.ok(result.metrics.totalAttempts >= result.metrics.tasksTotal);
       assert.ok(result.metrics.durationMs >= 0);
       assert.ok(result.metrics.budget.spawnsUsed > 0);
+      assert.ok(
+        result.metrics.tokens.totalTokens >=
+          result.metrics.budget.inputTokens +
+            result.metrics.budget.outputTokens,
+      );
+      assert.ok(result.metrics.phases.scoutMs >= 0);
+      assert.ok(result.metrics.phases.waveMs >= 0);
+      assert.ok(result.metrics.phases.mergeWaitMs >= 0);
+      assert.ok(result.metrics.phases.verifyCmdMs >= 0);
+      assert.ok(result.metrics.phases.verifierMs >= 0);
+      assert.ok(result.metrics.phases.finalReviewMs >= 0);
+      assert.ok((result.postGrade.assertionsTotal ?? 0) > 0);
+      assert.equal(
+        result.postGrade.assertionsPassed,
+        result.postGrade.assertionsTotal,
+      );
 
       if (scenario.id === "proposal-splice") {
         assert.equal(result.metrics.contractVersion, 1);
