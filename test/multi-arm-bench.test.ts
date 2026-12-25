@@ -27,10 +27,17 @@ import {
   type SwarmRunMetrics,
 } from "../bench/index.ts";
 import { resolveRunConfig } from "../src/config.ts";
+import { TroopController } from "../src/controller.ts";
+import {
+  executeTroopScout,
+  mergeBudgetState,
+} from "../src/extension/scout-tool.ts";
+import { FakeRunnerAdapter, type FakeRunHandle } from "../src/runner/fake.ts";
 import { mapRpcUsage } from "../src/runner/pi-subagents-rpc-protocol.ts";
 import { TroopStore } from "../src/store.ts";
 import type { TroopEvent } from "../src/types.ts";
 import type { PersistedTroopConfig } from "../src/user-config.ts";
+import { WorktreeManager } from "../src/worktree.ts";
 
 const tempDirs: string[] = [];
 
@@ -1204,5 +1211,259 @@ describe("multi-arm --arm-config parsing, token ratios on $0 models, and scoreca
     assert.match(gradeRes.stdout, /\+12000cacheRead\/\+500cacheWrite, total=15100/);
     assert.match(gradeRes.stdout, /turns=4/);
     assert.match(gradeRes.stdout, /Phases:\s+scout=1\.00s, wave=7\.00s/);
+  });
+});
+
+describe("scout & external budget parity (cacheReadTokens, cacheWriteTokens, turns)", () => {
+  it("accumulates and merges optional cache/turn fields in executeTroopScout and mergeBudgetState while keeping legacy shape when omitted", async () => {
+    // Legacy merge without optional fields keeps exact 4-field shape
+    const legacyMerged = mergeBudgetState(
+      { spawnsUsed: 1, inputTokens: 100, outputTokens: 20, estimatedCostUsd: 0.01 },
+      { spawnsUsed: 2, inputTokens: 300, outputTokens: 80, estimatedCostUsd: 0.02 },
+    );
+    assert.deepEqual(legacyMerged, {
+      spawnsUsed: 3,
+      inputTokens: 400,
+      outputTokens: 100,
+      estimatedCostUsd: 0.03,
+    });
+    assert.equal("cacheReadTokens" in legacyMerged, false);
+    assert.equal("cacheWriteTokens" in legacyMerged, false);
+    assert.equal("turns" in legacyMerged, false);
+
+    // Cache-aware merge preserves & sums optional fields across mixed legacy/new operands
+    const mixedMerged = mergeBudgetState(legacyMerged, {
+      spawnsUsed: 1,
+      inputTokens: 50,
+      outputTokens: 25,
+      cacheReadTokens: 4_200,
+      cacheWriteTokens: 350,
+      turns: 3,
+      estimatedCostUsd: 0,
+    });
+    assert.equal(mixedMerged.cacheReadTokens, 4_200);
+    assert.equal(mixedMerged.cacheWriteTokens, 350);
+    assert.equal(mixedMerged.turns, 3);
+
+    const preservedMerged = mergeBudgetState(mixedMerged, {
+      spawnsUsed: 1,
+      inputTokens: 10,
+      outputTokens: 5,
+      estimatedCostUsd: 0,
+    });
+    assert.equal(preservedMerged.cacheReadTokens, 4_200);
+    assert.equal(preservedMerged.cacheWriteTokens, 350);
+    assert.equal(preservedMerged.turns, 3);
+
+    // executeTroopScout accumulates cacheReadTokens/cacheWriteTokens/turns into usageDelta
+    const repoRoot = makeTempDir("pi-troop-scout-budget-");
+    const { repoRoot: matRoot } = await materializeScenarioRepo(
+      waveFanoutScenario,
+      path.join(repoRoot, "repo"),
+    );
+    const missingGlobalCfg = path.join(repoRoot, "missing-global.json");
+
+    let callIdx = 0;
+    const runner = new FakeRunnerAdapter({
+      onSpawn: (_req, handle) => {
+        callIdx += 1;
+        if (callIdx === 1) {
+          handle.complete({
+            output: "Findings 1",
+            usage: {
+              inputTokens: 500,
+              outputTokens: 120,
+              cacheReadTokens: 8_000,
+              cacheWriteTokens: 600,
+              turns: 2,
+              costUsd: 0,
+            },
+          });
+        } else {
+          handle.complete({
+            output: "Findings 2",
+            usage: {
+              inputTokens: 300,
+              outputTokens: 80,
+              cacheReadTokens: 2_500,
+              turns: 1,
+              costUsd: 0.01,
+            },
+          });
+        }
+      },
+    });
+
+    const res = await executeTroopScout(
+      {
+        queries: [
+          { id: "q1", topic: "Topic 1", question: "Q1" },
+          { id: "q2", topic: "Topic 2", question: "Q2" },
+        ],
+      },
+      {
+        repoRoot: matRoot,
+        runner,
+        userConfigOpts: { env: { PI_TROOP_GLOBAL_CONFIG: missingGlobalCfg } },
+      },
+    );
+
+    assert.equal(res.ok, true);
+    assert.equal(res.usageDelta.spawnsUsed, 2);
+    assert.equal(res.usageDelta.inputTokens, 800);
+    assert.equal(res.usageDelta.outputTokens, 200);
+    assert.equal(res.usageDelta.cacheReadTokens, 10_500);
+    assert.equal(res.usageDelta.cacheWriteTokens, 600);
+    assert.equal(res.usageDelta.turns, 3);
+    assert.ok(Math.abs(res.usageDelta.estimatedCostUsd - 0.01) < 1e-9);
+  });
+
+  it("forwards cacheReadTokens/cacheWriteTokens/turns through createFromPlan initialBudget and recordExternalBudget without dropping existing counters", async () => {
+    const tmp = makeTempDir("pi-troop-ctrl-ext-budget-");
+    const { repoRoot } = await materializeScenarioRepo(
+      waveFanoutScenario,
+      path.join(tmp, "repo"),
+    );
+    const cacheRoot = path.join(tmp, "cache");
+    const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+    let workerHandle: FakeRunHandle | undefined;
+    const runner = new FakeRunnerAdapter({
+      onSpawn: (_req, handle) => {
+        workerHandle = handle;
+      },
+    });
+
+    const controller = await TroopController.createFromPlan(
+      {
+        goal: "Verify external budget parity",
+        contractsMarkdown: "# Contracts\n",
+        tasks: [
+          {
+            id: "t1",
+            title: "Task 1",
+            description: "Work on src/types.ts",
+            ownedPaths: ["src/types.ts"],
+            acceptanceCriteria: ["ok"],
+          },
+        ],
+      },
+      {
+        repoRoot,
+        worktreeManager: wm,
+        runner,
+        config: { verifierPolicy: "off" },
+        initialBudget: {
+          spawnsUsed: 2,
+          inputTokens: 800,
+          outputTokens: 200,
+          cacheReadTokens: 10_500,
+          cacheWriteTokens: 600,
+          turns: 3,
+          estimatedCostUsd: 0.01,
+        },
+      },
+    );
+
+    try {
+      const deadline = Date.now() + 5_000;
+      while (!workerHandle && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.ok(workerHandle, "worker should spawn");
+
+      const seeded = controller.getSnapshot().run.budget;
+      assert.equal(seeded.cacheReadTokens, 10_500);
+      assert.equal(seeded.cacheWriteTokens, 600);
+      assert.equal(seeded.turns, 3);
+
+      // Mid-wave external scout budget WITH cacheRead/cacheWrite/turns (costUsd=0)
+      const afterScout = await controller.recordExternalBudget(
+        "mid-wave-scout-1",
+        {
+          spawnsUsed: 1,
+          inputTokens: 400,
+          outputTokens: 100,
+          cacheReadTokens: 5_000,
+          cacheWriteTokens: 250,
+          turns: 2,
+          estimatedCostUsd: 0,
+        },
+      );
+      assert.ok(afterScout);
+      assert.equal(afterScout!.budget.cacheReadTokens, 15_500);
+      assert.equal(afterScout!.budget.cacheWriteTokens, 850);
+      assert.equal(afterScout!.budget.turns, 5);
+
+      // Verify budget_updated audit event carries cacheReadTokens/cacheWriteTokens/turns
+      const scoutEvent = controller
+        .getRecentAuditEvents(50)
+        .find(
+          (e) =>
+            e.type === "budget_updated" && e.runnerRunId === "mid-wave-scout-1",
+        );
+      assert.ok(scoutEvent && scoutEvent.type === "budget_updated");
+      assert.equal(scoutEvent.usage.cacheReadTokens, 5_000);
+      assert.equal(scoutEvent.usage.cacheWriteTokens, 250);
+      assert.equal(scoutEvent.usage.turns, 2);
+
+      // Subsequent external budget WITHOUT cache/turns MUST preserve existing counters
+      const afterLegacy = await controller.recordExternalBudget(
+        "mid-wave-scout-legacy",
+        {
+          spawnsUsed: 1,
+          inputTokens: 100,
+          outputTokens: 50,
+          estimatedCostUsd: 0.005,
+        },
+      );
+      assert.ok(afterLegacy);
+      assert.equal(afterLegacy!.budget.cacheReadTokens, 15_500);
+      assert.equal(afterLegacy!.budget.cacheWriteTokens, 850);
+      assert.equal(afterLegacy!.budget.turns, 5);
+
+      // Cache-only external delta (zero input/output/cost/spawns) is NOT silently dropped
+      const afterCacheOnly = await controller.recordExternalBudget(
+        "mid-wave-cache-only",
+        {
+          cacheReadTokens: 1_000,
+          turns: 1,
+        },
+      );
+      assert.ok(afterCacheOnly);
+      assert.equal(afterCacheOnly!.budget.cacheReadTokens, 16_500);
+      assert.equal(afterCacheOnly!.budget.cacheWriteTokens, 850);
+      assert.equal(afterCacheOnly!.budget.turns, 6);
+
+      // Complete worker cleanly and wait for its usage to be recorded before aborting
+      workerHandle!.complete({
+        usage: {
+          inputTokens: 700,
+          outputTokens: 150,
+          cacheReadTokens: 3_500,
+          cacheWriteTokens: 150,
+          turns: 4,
+          costUsd: 0.02,
+        },
+      });
+      const usageDeadline = Date.now() + 5_000;
+      while (
+        controller.getSnapshot().run.budget.inputTokens < 2_000 &&
+        Date.now() < usageDeadline
+      ) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      await controller.abort();
+
+      const metrics = extractRunMetrics(repoRoot, controller.runId);
+      assert.equal(metrics.tokens.inputTokens, 2_000);
+      assert.equal(metrics.tokens.outputTokens, 500);
+      assert.equal(metrics.tokens.cacheReadTokens, 20_000);
+      assert.equal(metrics.tokens.cacheWriteTokens, 1_000);
+      assert.equal(metrics.tokens.totalTokens, 23_500);
+      assert.equal(metrics.tokens.turns, 10);
+    } finally {
+      await controller.shutdown();
+    }
   });
 });

@@ -225,6 +225,12 @@ function emptyBudgetState(): BudgetState {
   };
 }
 
+const isFiniteNonNeg = (v: unknown): v is number =>
+  typeof v === "number" && Number.isFinite(v) && v >= 0;
+
+const safeNonNegInt = (v: unknown): number =>
+  isFiniteNonNeg(v) ? Math.floor(v) : 0;
+
 function accumulateUsage(target: BudgetState, usage: RunUsage | undefined): void {
   if (!usage) return;
   if (Number.isFinite(usage.inputTokens) && usage.inputTokens > 0) {
@@ -232,6 +238,18 @@ function accumulateUsage(target: BudgetState, usage: RunUsage | undefined): void
   }
   if (Number.isFinite(usage.outputTokens) && usage.outputTokens > 0) {
     target.outputTokens += Math.floor(usage.outputTokens);
+  }
+  if (isFiniteNonNeg(usage.cacheReadTokens)) {
+    target.cacheReadTokens =
+      safeNonNegInt(target.cacheReadTokens) + Math.floor(usage.cacheReadTokens);
+  }
+  if (isFiniteNonNeg(usage.cacheWriteTokens)) {
+    target.cacheWriteTokens =
+      safeNonNegInt(target.cacheWriteTokens) +
+      Math.floor(usage.cacheWriteTokens);
+  }
+  if (isFiniteNonNeg(usage.turns)) {
+    target.turns = safeNonNegInt(target.turns) + Math.floor(usage.turns);
   }
   if (Number.isFinite(usage.costUsd) && usage.costUsd > 0) {
     target.estimatedCostUsd += usage.costUsd;
@@ -242,12 +260,32 @@ export function mergeBudgetState(
   base: BudgetState | null | undefined,
   delta: BudgetState,
 ): BudgetState {
-  return {
+  const merged: BudgetState = {
     spawnsUsed: (base?.spawnsUsed ?? 0) + delta.spawnsUsed,
     inputTokens: (base?.inputTokens ?? 0) + delta.inputTokens,
     outputTokens: (base?.outputTokens ?? 0) + delta.outputTokens,
     estimatedCostUsd: (base?.estimatedCostUsd ?? 0) + delta.estimatedCostUsd,
   };
+  if (
+    isFiniteNonNeg(base?.cacheReadTokens) ||
+    isFiniteNonNeg(delta.cacheReadTokens)
+  ) {
+    merged.cacheReadTokens =
+      safeNonNegInt(base?.cacheReadTokens) +
+      safeNonNegInt(delta.cacheReadTokens);
+  }
+  if (
+    isFiniteNonNeg(base?.cacheWriteTokens) ||
+    isFiniteNonNeg(delta.cacheWriteTokens)
+  ) {
+    merged.cacheWriteTokens =
+      safeNonNegInt(base?.cacheWriteTokens) +
+      safeNonNegInt(delta.cacheWriteTokens);
+  }
+  if (isFiniteNonNeg(base?.turns) || isFiniteNonNeg(delta.turns)) {
+    merged.turns = safeNonNegInt(base?.turns) + safeNonNegInt(delta.turns);
+  }
+  return merged;
 }
 
 function formatScoutFindingsReport(
