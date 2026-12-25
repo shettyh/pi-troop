@@ -2787,12 +2787,17 @@ export function registerTroopOrchestratorHooksAndTools(
             params.taskId.trim(),
           );
           const inspection = ctrl.inspectTask(resolvedTaskId);
-          return textResult(formatTaskInspection(inspection), {
-            ok: true,
-            action: "task",
-            taskId: resolvedTaskId,
-            status: inspection.task.status,
-          });
+          return textResult(
+            formatTaskInspection(inspection, Date.now(), {
+              allTasks: snap.tasks,
+            }),
+            {
+              ok: true,
+              action: "task",
+              taskId: resolvedTaskId,
+              status: inspection.task.status,
+            },
+          );
         }
         case "diff": {
           const rawTaskRef = params.taskId?.trim();

@@ -1337,10 +1337,16 @@ function areHunkLinesPureDeclarations(
           }
         }
       } else if (stripped[cur] === "{") {
-        // Named import `import { Foo, type Bar } from "..."`
+        // Named import: in non-.d.ts files every specifier must carry explicit `type`
+        // (e.g. `import { type Foo, type Bar } from "..."`) so runtime value imports
+        // cannot bypass per-task review.
         const closePos = scanBalancedBlockEnd(stripped, cur, "{", "}");
         if (closePos === -1) return { valid: false, sawDeclaration: false };
-        if (!validateSpecifierList(stripped.slice(cur + 1, closePos - 1), false)) {
+        const inner = stripped.slice(cur + 1, closePos - 1);
+        if (!isAmbientDts && inner.trim().length === 0) {
+          return { valid: false, sawDeclaration: false };
+        }
+        if (!validateSpecifierList(inner, !isAmbientDts)) {
           return { valid: false, sawDeclaration: false };
         }
         cur = skipWs(stripped, closePos);
@@ -1422,8 +1428,8 @@ function areHunkLinesPureDeclarations(
         }
       }
 
-      // `export * (as X)? from "..."`
-      if (stripped[cur] === "*") {
+      // `export * (as X)? from "..."` — ambient `.d.ts` only (runtime barrel in `.ts` must use `export type *`)
+      if (isAmbientDts && stripped[cur] === "*") {
         let next = skipWs(stripped, cur + 1);
         if (matchKeywordAt(stripped, next, "as")) {
           next = skipWs(stripped, next + 2);
@@ -1452,7 +1458,10 @@ function areHunkLinesPureDeclarations(
         const inner = stripped.slice(cur + 1, closePos - 1);
         let next = skipWs(stripped, closePos);
         if (matchKeywordAt(stripped, next, "from")) {
-          if (!validateSpecifierList(inner, false)) {
+          if (!isAmbientDts && inner.trim().length === 0) {
+            return { valid: false, sawDeclaration: false };
+          }
+          if (!validateSpecifierList(inner, !isAmbientDts)) {
             return { valid: false, sawDeclaration: false };
           }
           next = skipWs(stripped, next + "from".length);
@@ -2080,6 +2089,7 @@ export function evaluatePerTaskReviewGate(
     input.perMergeVerifyCommandsRan > 0 &&
     input.perMergeVerifyPassed !== false;
   if (
+    reasons.length > 0 &&
     input.finalAdversarialReviewEnabled === true &&
     perMergeVerifyClean &&
     metrics.hasProdChanges &&

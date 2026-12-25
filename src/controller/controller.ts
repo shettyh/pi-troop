@@ -6,6 +6,7 @@ import {
   VALID_ROLES,
   assertValidId,
   generateRunId,
+  isResolvedRunConfig,
   resolveAdvisorModel,
   resolveRunConfig,
   sha256,
@@ -509,8 +510,15 @@ export class TroopController {
     const runnerWithCaps = opts.runner as RunnerAdapter & {
       supportsRpcSuppressNotify?: () => boolean;
     };
+    const configAlreadyResolved = isResolvedRunConfig(opts.config);
     const mergedConfig = resolveRunConfig({
       ...opts.config,
+      ...(configAlreadyResolved && opts.config?.scoutToolBudget === undefined
+        ? { scoutToolBudget: null }
+        : {}),
+      ...(configAlreadyResolved && opts.config?.verifierToolBudget === undefined
+        ? { verifierToolBudget: null }
+        : {}),
       ...(opts.config?.maxVerifierRetries === undefined
         ? { maxVerifierRetries: DEFAULT_MAX_VERIFIER_RETRIES }
         : {}),

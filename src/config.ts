@@ -499,12 +499,17 @@ function assertNonNegativeInteger(value: unknown, field: string): number {
 
 const RESOLVED_RUN_CONFIG_BRAND = Symbol("pi-troop.resolvedRunConfig");
 
-export function resolveRunConfig(partial?: RunConfigInput): RunConfig {
-  const isAlreadyResolved = Boolean(
-    partial &&
-      (partial as Record<PropertyKey, unknown>)[RESOLVED_RUN_CONFIG_BRAND] ===
+export function isResolvedRunConfig(value: unknown): value is RunConfig {
+  return Boolean(
+    value &&
+      typeof value === "object" &&
+      (value as Record<PropertyKey, unknown>)[RESOLVED_RUN_CONFIG_BRAND] ===
         true,
   );
+}
+
+export function resolveRunConfig(partial?: RunConfigInput): RunConfig {
+  const isAlreadyResolved = isResolvedRunConfig(partial);
   const maxConcurrency =
     partial?.maxConcurrency ?? DEFAULT_RUN_CONFIG.maxConcurrency;
   const maxQueuedForMerge = partial?.maxQueuedForMerge ?? maxConcurrency;

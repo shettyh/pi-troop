@@ -4,7 +4,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+  ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
 import type { Component, TUI } from "@earendil-works/pi-tui";
 import {
   extractTaskFailureReason,
@@ -27,6 +31,7 @@ import {
   verifierAgentNodeId,
   workerAgentNodeId,
 } from "../src/extension/agent-stream-store.ts";
+import { registerTroopOrchestratorHooksAndTools } from "../src/extension/orchestrator-tools.ts";
 import { TroopTreeController } from "../src/extension/tree-controller.ts";
 import {
   TroopTreeWidget,
@@ -1216,5 +1221,95 @@ describe("Mission-Control UX 4: Model & Tier Visibility in formatStatusReport & 
       modelUsed: "anthropic/claude-opus-4-6",
       thinkingUsed: "high",
     });
+  });
+
+  it("troop_inspect(action='task') passes allTasks to formatTaskInspection so dependency statuses and blocked-upstream reasons render", async () => {
+    const parentFailed = makeTask({
+      id: "auth-types",
+      title: "Define auth types",
+      status: "failed",
+      attempts: [
+        {
+          attempt: 1,
+          contractVersion: 1,
+          baseIntegrationSha: "11111111",
+          attemptBaseSha: "11111111",
+          outcome: "verify_cmd_failed",
+          summary: "tsc failed on UserToken",
+          startedAt: "2026-12-25T12:00:00Z",
+          endedAt: "2026-12-25T12:00:30Z",
+        },
+      ],
+    });
+    const childBlocked = makeTask({
+      id: "auth-mw",
+      title: "Build auth middleware",
+      status: "blocked",
+      dependsOn: ["auth-types"],
+      difficulty: "medium",
+    });
+    const snap = makeSnapshot({ tasks: [parentFailed, childBlocked] });
+    const inspection: TaskInspection = {
+      runId: snap.run.id,
+      task: childBlocked,
+      blackboard: [],
+      proposals: [],
+    };
+
+    const tools = new Map<string, ToolDefinition>();
+    const fakePi = {
+      on() {},
+      registerTool(def: ToolDefinition) {
+        tools.set(def.name, def);
+      },
+    } as unknown as ExtensionAPI;
+
+    const fakeCtrl = {
+      getSnapshot: () => snap,
+      inspectTask: (id: string) => {
+        assert.equal(id, "auth-mw");
+        return inspection;
+      },
+    };
+
+    registerTroopOrchestratorHooksAndTools(fakePi, {
+      resolveRepoRoot: () => process.cwd(),
+      getUserConfigOpts: () => ({}),
+      ensureRunner: () => ({ runner: null }),
+      getActiveOrWarmSnapshot: () => snap,
+      getLandingState: () => null,
+      recordLandingState: () => {},
+      getController: async () => fakeCtrl as never,
+      dispatchFromPlan: async () => fakeCtrl as never,
+      recordScoutUsage: () => {},
+      suppressWakeupForRunId: () => () => {},
+      handleTerminal: async () => undefined,
+      clearHandledPauseKey: () => {},
+      emitPlanUpdatedMilestone: () => {},
+      recordTurnOrigin: () => {},
+      resetTurnOrigin: () => {},
+      isAutonomousTurn: () => false,
+      refreshWidget: () => {},
+      syncAndRefresh: () => {},
+      clearController: () => {},
+      emitUndoMilestone: () => {},
+    });
+
+    const inspectTool = tools.get("troop_inspect");
+    assert.ok(inspectTool, "troop_inspect tool should be registered");
+    const res = await inspectTool.execute(
+      "call-inspect-task",
+      { action: "task", taskId: "auth-mw" },
+      undefined,
+      undefined,
+      { cwd: process.cwd(), hasUI: false } as never,
+    );
+    const text =
+      res.content[0] && "text" in res.content[0] ? res.content[0].text : "";
+    assert.match(text, /Dependencies: auth-types \(failed\)/);
+    assert.match(
+      text,
+      /Reason: blocked by auth-types \(failed\)/,
+    );
   });
 });

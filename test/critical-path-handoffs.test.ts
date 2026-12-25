@@ -723,17 +723,33 @@ describe("isPureDeclarationDiff & Wave-0 pure-declaration review deferral", () =
         "  Write = 1 << 1,",
         "}",
         "export type { EventEmitter };",
-        'export * from "./shared-types.ts";',
+        'export type * from "./shared-types.ts";',
+        'export { type MetricId as PublicMetricId } from "./ids.ts";',
       ],
       [],
       { isNewFile: true },
     );
     assert.equal(isPureDeclarationDiff(pureWave0, ["src/types.ts"]), true);
 
-    // Ambient .d.ts with declare namespace is pure
+    // Non-.d.ts type-only named imports are pure
+    const typeOnlyImport = makeFileDiff(
+      "src/types.ts",
+      [
+        'import { type Foo, type Bar as Baz } from "./foo.ts";',
+        "export interface Composite { foo: Foo; baz: Baz; }",
+      ],
+      [],
+      { isNewFile: true },
+    );
+    assert.equal(isPureDeclarationDiff(typeOnlyImport, ["src/types.ts"]), true);
+
+    // Ambient .d.ts with declare namespace & bare re-exports is pure
     const ambientDts = makeFileDiff(
       "src/ambient.d.ts",
       [
+        'import { ExistingType } from "./existing.js";',
+        'export * from "./shared.js";',
+        'export { ExistingType } from "./existing.js";',
         "declare namespace Metrics {",
         "  export interface Registry {",
         "    get(name: string): number | undefined;",
@@ -793,6 +809,42 @@ describe("isPureDeclarationDiff & Wave-0 pure-declaration review deferral", () =
       [
         "bare local value export",
         makeFileDiff("src/types.ts", ["export { add, sub };"]),
+      ],
+      [
+        "runtime barrel export * from in .ts",
+        makeFileDiff("src/index.ts", ['export * from "./server.ts";'], [], {
+          isNewFile: true,
+        }),
+      ],
+      [
+        "runtime value re-export export { val } from in .ts",
+        makeFileDiff(
+          "src/index.ts",
+          ['export { createApp } from "./app.ts";'],
+          [],
+          { isNewFile: true },
+        ),
+      ],
+      [
+        "runtime value import import { val } from in .ts",
+        makeFileDiff(
+          "src/types.ts",
+          [
+            'import { createApp } from "./app.ts";',
+            "export interface AppWrapper { id: string; }",
+          ],
+          [],
+          { isNewFile: true },
+        ),
+      ],
+      [
+        "empty named side-effect import in .ts",
+        makeFileDiff(
+          "src/types.ts",
+          ['import {} from "./polyfill.ts";', "export interface X { a: number; }"],
+          [],
+          { isNewFile: true },
+        ),
       ],
       [
         "contract-breaking deletion/edit",
@@ -927,6 +979,40 @@ describe("isPureDeclarationDiff & Wave-0 pure-declaration review deferral", () =
     );
     assert.equal(policyAlways.shouldReview, true);
     assert.deepEqual(policyAlways.reasons, ["policy_always"]);
+
+    // 9. Already-clean task with 0 trigger reasons keeps "low_risk_clean_pass" (not relabeled deferred)
+    const alreadyClean = evaluatePerTaskReviewGate(
+      makeBaseGateInput({
+        contractsMarkdown: "# Contracts\nNo file references here.\n",
+        diffText: makeFileDiff(
+          "src/internal-helper-types.ts",
+          ["interface InternalOnly { count: number; }"],
+          [],
+          { isNewFile: true },
+        ),
+      }),
+    );
+    assert.equal(alreadyClean.shouldReview, false);
+    assert.deepEqual(alreadyClean.reasons, ["low_risk_clean_pass"]);
+
+    // 10. Runtime barrel export * / export { createApp } in src/index.ts -> MUST NOT defer
+    const runtimeBarrel = evaluatePerTaskReviewGate(
+      makeBaseGateInput({
+        contractsMarkdown: "# Contracts\nPublic API barrel in `src/index.ts`.\n",
+        taskOwnedPaths: ["src/index.ts"],
+        diffText: makeFileDiff(
+          "src/index.ts",
+          [
+            'export * from "./server.ts";',
+            'export { createApp } from "./app.ts";',
+          ],
+          [],
+          { isNewFile: true },
+        ),
+      }),
+    );
+    assert.equal(runtimeBarrel.shouldReview, true);
+    assert.ok(runtimeBarrel.reasons.includes("contract_surface_change"));
   });
 });
 
@@ -1190,5 +1276,133 @@ describe("End-to-end Wave-0 fast-track + controller-extracted verified upstream 
       hard: 12,
       block: ["read", "grep", "find", "ls"],
     });
+  });
+
+  it("preserves explicit null and pre-resolved unlimited tool budgets through TroopController.createFromPlan and SQLite reload", async () => {
+    // Case A: Raw null opt-out directly in createFromPlan options
+    {
+      const { repoRoot, cacheRoot } = initTempGitRepo();
+      const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+      const verifierSpawns: SpawnRequest[] = [];
+      const runner = new FakeRunnerAdapter({
+        onSpawn: (req, handle) => {
+          if (req.agent === "troop-worker") {
+            writeRelFile(req.cwd, "src/raw.ts", "export const raw = 1;\n");
+            handle.complete();
+            return;
+          }
+          if (req.agent === "troop-verifier") {
+            verifierSpawns.push(req);
+            handle.complete({ structuredOutput: passVerdict() });
+          }
+        },
+      });
+      const ctrl = await TroopController.createFromPlan(
+        {
+          goal: "Raw null unlimited budgets",
+          contractsMarkdown: "# Contracts\n",
+          tasks: [
+            {
+              id: "t1",
+              title: "Write src/raw.ts",
+              description: "Write src/raw.ts",
+              ownedPaths: ["src/raw.ts"],
+              acceptanceCriteria: ["ok"],
+            },
+          ],
+        },
+        {
+          repoRoot,
+          worktreeManager: wm,
+          runner,
+          config: {
+            scoutToolBudget: null,
+            verifierToolBudget: null,
+            verifierPolicy: "always",
+            finalAdversarialReview: false,
+          },
+        },
+      );
+      controllersToClose.push(ctrl);
+      const settled = await ctrl.waitUntilSettled();
+      assert.equal(settled.status, "completed");
+      assert.equal(settled.config.scoutToolBudget, undefined);
+      assert.equal(settled.config.verifierToolBudget, undefined);
+      assert.equal(verifierSpawns.length, 1);
+      assert.equal("toolBudget" in verifierSpawns[0]!, false);
+
+      // Reopen from SQLite (reload) -> unlimited opt-out survives!
+      const reopened = new TroopStore(repoRoot, ctrl.runId);
+      try {
+        const reloadedRun = reopened.getRun()!;
+        assert.equal(reloadedRun.config.scoutToolBudget, undefined);
+        assert.equal(reloadedRun.config.verifierToolBudget, undefined);
+      } finally {
+        reopened.close();
+      }
+    }
+
+    // Case B: Pre-resolved unlimited config (resolveRunConfig({ scoutToolBudget: null, verifierToolBudget: null }))
+    {
+      const { repoRoot, cacheRoot } = initTempGitRepo();
+      const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+      const verifierSpawns: SpawnRequest[] = [];
+      const runner = new FakeRunnerAdapter({
+        onSpawn: (req, handle) => {
+          if (req.agent === "troop-worker") {
+            writeRelFile(req.cwd, "src/pre.ts", "export const pre = 1;\n");
+            handle.complete();
+            return;
+          }
+          if (req.agent === "troop-verifier") {
+            verifierSpawns.push(req);
+            handle.complete({ structuredOutput: passVerdict() });
+          }
+        },
+      });
+      const preResolved = resolveRunConfig({
+        scoutToolBudget: null,
+        verifierToolBudget: null,
+        verifierPolicy: "always",
+        finalAdversarialReview: false,
+      });
+      const ctrl = await TroopController.createFromPlan(
+        {
+          goal: "Pre-resolved unlimited budgets",
+          contractsMarkdown: "# Contracts\n",
+          tasks: [
+            {
+              id: "t1",
+              title: "Write src/pre.ts",
+              description: "Write src/pre.ts",
+              ownedPaths: ["src/pre.ts"],
+              acceptanceCriteria: ["ok"],
+            },
+          ],
+        },
+        {
+          repoRoot,
+          worktreeManager: wm,
+          runner,
+          config: preResolved,
+        },
+      );
+      controllersToClose.push(ctrl);
+      const settled = await ctrl.waitUntilSettled();
+      assert.equal(settled.status, "completed");
+      assert.equal(settled.config.scoutToolBudget, undefined);
+      assert.equal(settled.config.verifierToolBudget, undefined);
+      assert.equal(verifierSpawns.length, 1);
+      assert.equal("toolBudget" in verifierSpawns[0]!, false);
+
+      const reopened = new TroopStore(repoRoot, ctrl.runId);
+      try {
+        const reloadedRun = reopened.getRun()!;
+        assert.equal(reloadedRun.config.scoutToolBudget, undefined);
+        assert.equal(reloadedRun.config.verifierToolBudget, undefined);
+      } finally {
+        reopened.close();
+      }
+    }
   });
 });

@@ -1,3 +1,4 @@
+import type { RunConfigInput } from "../config.ts";
 import type { ProposalArbitrationResult } from "../proposals.ts";
 import type { recomputeTaskStates } from "../dag.ts";
 import type { TroopStore } from "../store.ts";
@@ -74,7 +75,7 @@ export interface CreateFromPlanInput {
 }
 
 export interface CreateFromPlanOptions extends TroopControllerOptions {
-  config?: Partial<RunConfig>;
+  config?: RunConfigInput;
   baseRef?: string;
   initialBudget?: Partial<BudgetState>;
 }
