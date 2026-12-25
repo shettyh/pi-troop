@@ -1982,7 +1982,11 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     assert.equal(stallAlert.level, "warning");
     assert.match(stallAlert.message, /running \d+s/);
     assert.match(stallAlert.message, /last action: bash: cargo build --release/);
-    assert.match(stallAlert.message, /\/troop status t1/);
+    assert.match(stallAlert.message, /Inspect "t1" in the tree widget/);
+    assert.doesNotMatch(
+      stallAlert.message,
+      /\/troop (status|pause|resume|abort)/,
+    );
     assert.equal(controller.getSnapshot().activeWorkerActivities?.t1?.stalled, true);
 
     // Subsequent non-bash progress clears stalled flag & updates action

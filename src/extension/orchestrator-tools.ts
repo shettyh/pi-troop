@@ -139,13 +139,165 @@ const HUMAN_CHECKPOINT_PAUSE_REASONS: ReadonlySet<string> = new Set([
 ]);
 
 const RECENT_WAVE_FOLLOWUP_REGEX =
-  /\b(troop|wave|swarm|undo|revert|rollback|apply|land|merge|diff|review\s+branch|follow[- ]?up|stack|next\s+phase|wave\s*2)\b/i;
+  /\b(troop|wave|swarm|undo|revert|rollback|apply|land|merge|diff|review\s+(?:branch|feedback|notes?|comments?|findings?|issues?|blockers?)|non[- ]?blocking\s+notes?|verif(?:ier|ication)|final\s+verify|verify\s+(?:failed|error|output|commands?)|blockers?|blackboard|contract\s+blocker|follow[- ]?up|stack|next\s+phase|wave\s*2|(?:task|tasks|run)\s+(?:fail(?:ed|ure|ures)?|error(?:s)?|status|blocked|skipped|output|logs?)|(?:fail(?:ed|ure|ures)?|blocked|skipped)\s+tasks?|why\s+did\s+(?:it|that|this|the\s+(?:task|build|tests?|checks?|verify|verification|run))\s+fail|what\s+failed|retry\s+(?:it|that|this|the|failed|tasks?)|audit\s+log|diagnostic|remediat(?:e|ion)|escalat(?:ed|ion))\b|(?<!(?:web|service)\s)\bworkers?\b/i;
+
+const RECENT_SCOUT_FOLLOWUP_REGEX =
+  /\b(troop|wave|swarm|scout(?:s|ing)?|dispatch|findings?|plan)\b/i;
+
+const GENERIC_TASK_ID_STOPWORDS: ReadonlySet<string> = new Set([
+  "main",
+  "test",
+  "tests",
+  "docs",
+  "core",
+  "utils",
+  "util",
+  "types",
+  "type",
+  "index",
+  "config",
+  "setup",
+  "build",
+  "clean",
+  "common",
+  "shared",
+  "helper",
+  "helpers",
+  "base",
+  "init",
+  "data",
+  "file",
+  "files",
+  "code",
+  "work",
+  "task",
+  "tasks",
+]);
+
+const DISTINCTIVE_EXTENSIONLESS_BASENAMES: ReadonlySet<string> = new Set([
+  "makefile",
+  "dockerfile",
+  "procfile",
+  "justfile",
+  "rakefile",
+  "gemfile",
+  "podfile",
+  "vagrantfile",
+]);
+
+function escapeRegExp(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function matchesTokenBoundary(lowerPrompt: string, lowerToken: string): boolean {
+  if (!lowerToken) return false;
+  const re = new RegExp(
+    `(?<![a-z0-9_-])${escapeRegExp(lowerToken)}(?![a-z0-9_-])`,
+  );
+  return re.test(lowerPrompt);
+}
+
+function matchesPathOrFileBoundary(
+  lowerPrompt: string,
+  lowerCandidate: string,
+): boolean {
+  if (!lowerCandidate) return false;
+  const re = new RegExp(
+    `(?<![a-z0-9_.-])${escapeRegExp(lowerCandidate)}(?![a-z0-9_-]|\\.[a-z0-9_-])`,
+  );
+  return re.test(lowerPrompt);
+}
+
+function collectPathCandidates(rawPaths: readonly string[]): string[] {
+  const candidates = new Set<string>();
+  for (const raw of rawPaths) {
+    if (typeof raw !== "string") continue;
+    const normalized = raw
+      .trim()
+      .replace(/\\/g, "/")
+      .replace(/^\.\//, "")
+      .replace(/\/+$/, "");
+    if (!normalized) continue;
+
+    // Strip glob segments (e.g. "src/auth/**" -> "src/auth", "src/auth/*.ts" -> "src/auth").
+    if (/[*?[\]{}]/.test(normalized)) {
+      const segments = normalized.split("/");
+      const staticPrefix: string[] = [];
+      for (const seg of segments) {
+        if (/[*?[\]{}]/.test(seg)) break;
+        if (seg.length > 0) staticPrefix.push(seg);
+      }
+      if (staticPrefix.length >= 2) {
+        candidates.add(staticPrefix.join("/").toLowerCase());
+      }
+      continue;
+    }
+
+    const lowerPath = normalized.toLowerCase();
+    if (lowerPath.includes("/")) {
+      candidates.add(lowerPath);
+    }
+    const base = path.posix.basename(lowerPath);
+    if (
+      base &&
+      base !== "." &&
+      base !== ".." &&
+      (/\.[a-z0-9]+$/.test(base) || DISTINCTIVE_EXTENSIONLESS_BASENAMES.has(base))
+    ) {
+      candidates.add(base);
+    }
+  }
+  return Array.from(candidates);
+}
+
+function isDistinctiveTaskId(taskId: string): boolean {
+  const lower = taskId.trim().toLowerCase();
+  if (!lower) return false;
+  // Indexed short slugs like "t1", "t2", "q1"
+  if (/^[a-z]\d+$/.test(lower)) return true;
+  // Kebab/snake slugs like "auth-types", "sqlite_adapter"
+  if (lower.length >= 3 && /[-_]/.test(lower)) return true;
+  // Non-generic single-word IDs
+  return lower.length >= 4 && !GENERIC_TASK_ID_STOPWORDS.has(lower);
+}
+
+export interface RecentScoutContext {
+  topics: string[];
+  queryIds: string[];
+  focusPaths: string[];
+}
+
+/**
+ * Determines whether a new user prompt is plausibly following up on a recent
+ * pre-dispatch `troop_scout` turn (e.g. asking about scout findings or
+ * approving/dispatching a wave) versus starting an unrelated user turn.
+ */
+export function isPromptRelatedToRecentScout(
+  prompt: string | undefined,
+  scoutContext: RecentScoutContext,
+): boolean {
+  if (typeof prompt !== "string" || prompt.trim().length === 0) {
+    return true;
+  }
+  if (RECENT_SCOUT_FOLLOWUP_REGEX.test(prompt)) {
+    return true;
+  }
+  const lower = prompt.toLowerCase();
+  for (const id of scoutContext.queryIds) {
+    if (id.length >= 3 && matchesTokenBoundary(lower, id.toLowerCase())) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
  * Determines whether a new user prompt is plausibly following up on a recently
  * completed/failed warm wave (e.g. "undo that", "apply the branch", "show diff",
- * referencing the run ID or branch name). Unrelated prompts return `false` so
- * sticky warm wave state clears immediately instead of lingering forever.
+ * "what did the verifier say?", "why did that task fail?", or mentioning a run
+ * ID, branch name, task ID, or touched file path/basename). Unrelated prompts
+ * return `false` so sticky warm wave state clears immediately instead of
+ * lingering forever.
  */
 export function isPromptRelatedToRecentWave(
   prompt: string | undefined,
@@ -174,6 +326,44 @@ export function isPromptRelatedToRecentWave(
   ) {
     return true;
   }
+
+  const touchedPaths: string[] = [];
+  for (const task of snapshot.tasks) {
+    if (task.id && isDistinctiveTaskId(task.id)) {
+      if (matchesTokenBoundary(lower, task.id.trim().toLowerCase())) {
+        return true;
+      }
+    }
+    if (Array.isArray(task.ownedPaths)) {
+      touchedPaths.push(...task.ownedPaths);
+    }
+    if (Array.isArray(task.attempts)) {
+      for (const attempt of task.attempts) {
+        const blockers = attempt.verdict?.blockers;
+        if (Array.isArray(blockers)) {
+          for (const blocker of blockers) {
+            if (typeof blocker.path === "string" && blocker.path.trim()) {
+              touchedPaths.push(blocker.path);
+            }
+          }
+        }
+      }
+    }
+  }
+  if (Array.isArray(snapshot.recentBlackboard)) {
+    for (const entry of snapshot.recentBlackboard) {
+      if (Array.isArray(entry.paths)) {
+        touchedPaths.push(...entry.paths);
+      }
+    }
+  }
+
+  for (const candidate of collectPathCandidates(touchedPaths)) {
+    if (matchesPathOrFileBoundary(lower, candidate)) {
+      return true;
+    }
+  }
+
   return false;
 }
 
@@ -749,6 +939,50 @@ export function registerTroopOrchestratorHooksAndTools(
   pi: ExtensionAPI,
   host: TroopOrchestratorHost,
 ): void {
+  let activeScoutCalls = 0;
+  let recentScoutContext: RecentScoutContext | null = null;
+
+  const mergeRecentScoutContext = (
+    prev: RecentScoutContext | null,
+    queries: ReadonlyArray<{
+      id?: string;
+      topic: string;
+      focusPaths?: string[];
+    }>,
+    resolvedIds?: readonly string[],
+  ): RecentScoutContext => {
+    const topics = new Set<string>(prev?.topics ?? []);
+    const queryIds = new Set<string>(prev?.queryIds ?? []);
+    const focusPaths = new Set<string>(prev?.focusPaths ?? []);
+    for (const q of queries) {
+      if (typeof q.topic === "string" && q.topic.trim()) {
+        topics.add(q.topic.trim());
+      }
+      if (typeof q.id === "string" && q.id.trim()) {
+        queryIds.add(q.id.trim());
+      }
+      if (Array.isArray(q.focusPaths)) {
+        for (const fp of q.focusPaths) {
+          if (typeof fp === "string" && fp.trim()) {
+            focusPaths.add(fp.trim());
+          }
+        }
+      }
+    }
+    if (resolvedIds) {
+      for (const id of resolvedIds) {
+        if (typeof id === "string" && id.trim()) {
+          queryIds.add(id.trim());
+        }
+      }
+    }
+    return {
+      topics: Array.from(topics).slice(-24),
+      queryIds: Array.from(queryIds).slice(-24),
+      focusPaths: Array.from(focusPaths).slice(-48),
+    };
+  };
+
   // 1. Dynamic system prompt context injection (zero overhead when idle, zero tool locking)
   if (typeof pi.on === "function") {
     pi.on("before_agent_start", (event, ctx) => {
@@ -782,6 +1016,27 @@ export function registerTroopOrchestratorHooksAndTools(
         rawEv.prompt.trim().length > 0 &&
         !isPromptRelatedToRecentWave(rawEv.prompt, snap, landing)
       ) {
+        recentScoutContext = null;
+        host.clearWarmState?.(ctx);
+        return undefined;
+      }
+
+      // Clear completed/stale scout-only widget when Pi scouted and took the
+      // direct fast path without dispatching a wave (snap === null). Guard
+      // against live scouts in progress and bench/scout-eval dry-run mode.
+      const env = host.getUserConfigOpts()?.env ?? process.env;
+      const isDryRunDispatch = env.PI_TROOP_DRY_RUN_DISPATCH === "1";
+      if (
+        !snap &&
+        activeScoutCalls === 0 &&
+        recentScoutContext !== null &&
+        !isDryRunDispatch &&
+        rawEv.messageType === "user" &&
+        typeof rawEv.prompt === "string" &&
+        rawEv.prompt.trim().length > 0 &&
+        !isPromptRelatedToRecentScout(rawEv.prompt, recentScoutContext)
+      ) {
+        recentScoutContext = null;
         host.clearWarmState?.(ctx);
         return undefined;
       }
@@ -897,36 +1152,55 @@ export function registerTroopOrchestratorHooksAndTools(
         ? activeSnap.run.config.maxBudgetUsd
         : undefined;
 
-      const res = await executeTroopScout(
-        {
-          queries: params.queries,
-          includeRepoContext: params.includeRepoContext,
-        },
-        {
-          repoRoot,
-          cwd: ctx.cwd,
-          runner,
-          activeRunId,
-          activeGoal,
-          hasUI: ctx.hasUI,
-          currentRunCostUsd,
-          ...(activeMaxBudgetUsd !== undefined
-            ? { maxBudgetUsd: activeMaxBudgetUsd }
-            : {}),
-          userConfigOpts: host.getUserConfigOpts(),
-          signal,
-          onAgentTelemetry: host.onScoutTelemetry
-            ? (event) => {
-                host.onScoutTelemetry?.(ctx, event);
-              }
-            : undefined,
-          onUpdate: onUpdate
-            ? (update) => {
-                onUpdate(update);
-              }
-            : undefined,
-        },
-      );
+      activeScoutCalls += 1;
+      let emittedScoutTelemetry = false;
+      let scoutSettled = false;
+      let resolvedScoutIds: string[] | undefined;
+      let res: Awaited<ReturnType<typeof executeTroopScout>>;
+      try {
+        res = await executeTroopScout(
+          {
+            queries: params.queries,
+            includeRepoContext: params.includeRepoContext,
+          },
+          {
+            repoRoot,
+            cwd: ctx.cwd,
+            runner,
+            activeRunId,
+            activeGoal,
+            hasUI: ctx.hasUI,
+            currentRunCostUsd,
+            ...(activeMaxBudgetUsd !== undefined
+              ? { maxBudgetUsd: activeMaxBudgetUsd }
+              : {}),
+            userConfigOpts: host.getUserConfigOpts(),
+            signal,
+            onAgentTelemetry: host.onScoutTelemetry
+              ? (event) => {
+                  emittedScoutTelemetry = true;
+                  host.onScoutTelemetry?.(ctx, event);
+                }
+              : undefined,
+            onUpdate: onUpdate
+              ? (update) => {
+                  onUpdate(update);
+                }
+              : undefined,
+          },
+        );
+        scoutSettled = true;
+        resolvedScoutIds = res.results.map((r) => r.id);
+      } finally {
+        activeScoutCalls = Math.max(0, activeScoutCalls - 1);
+        if (!isWaveActive && (emittedScoutTelemetry || scoutSettled)) {
+          recentScoutContext = mergeRecentScoutContext(
+            recentScoutContext,
+            params.queries,
+            resolvedScoutIds,
+          );
+        }
+      }
 
       host.recordScoutUsage(res.usageDelta);
 
@@ -1161,6 +1435,7 @@ export function registerTroopOrchestratorHooksAndTools(
           wait: shouldWait,
         },
       );
+      recentScoutContext = null;
 
       const startedSnap = ctrl.getSnapshot();
       const phases = collectPhases(startedSnap.tasks);

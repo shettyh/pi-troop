@@ -1462,10 +1462,11 @@ function appendRightHintToLine(
     (acc, seg) => acc + visibleWidth(seg.text),
     0,
   );
-  if (width >= 60) {
+  if (width >= 30) {
+    const minGap = width >= 60 ? 2 : 1;
     for (const hintText of candidates) {
       const hintWidth = visibleWidth(hintText);
-      if (baseWidth + 2 + hintWidth <= width) {
+      if (baseWidth + minGap + hintWidth <= width) {
         const pad = width - baseWidth - hintWidth;
         return renderSegmentsClamped(
           [
@@ -2158,8 +2159,9 @@ export class TroopTreeWidget implements Component, Focusable {
         : Array.isArray(hint) && hint.length > 0
           ? hint[hint.length - 1]
           : undefined;
+    const hintMinGap = width >= 60 ? 2 : 1;
     const hintBudget =
-      shortestHint && width >= 60 ? visibleWidth(shortestHint) + 2 : 0;
+      shortestHint && width >= 30 ? visibleWidth(shortestHint) + hintMinGap : 0;
     const summaryWidth = summarySegments.reduce(
       (acc, s) => acc + visibleWidth(s.text),
       0,
@@ -2330,6 +2332,8 @@ export class TroopTreeWidget implements Component, Focusable {
         this.renderRootLine(width, nowMs, [
           "↑/↓ select · Enter stream · Esc editor",
           "↑/↓ · Enter · Esc",
+          "↑/↓·Esc",
+          "Esc",
         ]),
       );
       this.renderedRowTargets.push({ kind: "root" });
@@ -2401,8 +2405,8 @@ export class TroopTreeWidget implements Component, Focusable {
     const hint =
       this.cachedNodes.length > 0
         ? hasLiveAgents
-          ? ["Alt+T tree", "Alt+T"]
-          : ["↓ / Alt+T tree", "Alt+T tree", "↓ tree"]
+          ? ["↓/Alt+T tree", "↓/Alt+T", "↓"]
+          : ["↓ / Alt+T tree", "↓/Alt+T", "↓ tree", "↓"]
         : undefined;
     lines.push(this.renderRootLine(width, nowMs, hint));
     this.renderedRowTargets.push({ kind: "root" });

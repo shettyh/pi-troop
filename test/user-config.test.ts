@@ -760,6 +760,7 @@ describe("unified /troop models SettingsList overlay UI", () => {
 
     // Initial render: all slots inherit session model, [r reasoning] must NOT appear
     const initialRender = overlay.render(100).join("\n");
+    assert.match(initialRender, /Default \(all roles\)/);
     assert.match(initialRender, /Scout/);
     assert.match(initialRender, /Verifier/);
     assert.match(initialRender, /Workers \(default\)/);
@@ -774,7 +775,8 @@ describe("unified /troop models SettingsList overlay UI", () => {
     overlay.handleInput("r");
     assert.doesNotMatch(overlay.render(100).join("\n"), /Reasoning for/);
 
-    // Select Scout (row 0) -> pick non-reasoning haiku (item index 2: Inherit, Custom, haiku)
+    // Move down to Scout (row 1, after Default (all roles) at row 0) -> pick non-reasoning haiku (item index 2: Inherit, Custom, haiku)
+    overlay.handleInput("\x1b[B"); // Scout
     overlay.handleInput("\r");
     overlay.handleInput("\x1b[B"); // Custom
     overlay.handleInput("\x1b[B"); // haiku (reasoning: false)
@@ -784,7 +786,7 @@ describe("unified /troop models SettingsList overlay UI", () => {
     assert.doesNotMatch(overlay.render(100).join("\n"), /Reasoning for/);
     assert.doesNotMatch(overlay.render(100).join("\n"), /\[r reasoning\]/);
 
-    // Move down to Verifier (row 1) -> select reasoning-capable opus -> 1-keypress 'h' for high
+    // Move down to Verifier (row 2) -> select reasoning-capable opus -> 1-keypress 'h' for high
     overlay.handleInput("\x1b[B"); // Verifier
     overlay.handleInput("\r");
     overlay.handleInput("\x1b[B"); // Custom
@@ -897,8 +899,8 @@ describe("unified /troop models SettingsList overlay UI", () => {
       onClose: () => {},
     });
 
-    // Clicking top border (y=0), subtitle (y=1), divider (y=2), or footer/bottom border (y=13) must NOT handle or open picker
-    for (const y of [0, 1, 2, 13, 14, 15]) {
+    // Clicking top border (y=0), subtitle (y=1), divider (y=2), or footer/bottom border (y=14..16) must NOT handle or open picker
+    for (const y of [0, 1, 2, 14, 15, 16]) {
       assert.equal(
         overlay.handleMouse({ type: "click", button: "left", x: 5, y } as never),
         undefined,
@@ -907,25 +909,29 @@ describe("unified /troop models SettingsList overlay UI", () => {
     }
     assert.doesNotMatch(overlay.render(100).join("\n"), /Select model for/);
 
-    // Clicking y=3 (first slot row after 3-line top chrome) selects Scout (index 0) and opens model picker
-    overlay.handleMouse({ type: "press", button: "left", x: 5, y: 3 } as never);
+    // Clicking y=4 (second slot row after 3-line top chrome + Default row at y=3) selects Scout (index 1) and opens model picker
+    overlay.handleMouse({ type: "press", button: "left", x: 5, y: 4 } as never);
     const clickRes = overlay.handleMouse({
       type: "click",
       button: "left",
       x: 5,
-      y: 3,
+      y: 4,
     } as never);
     assert.equal(clickRes?.handled, true);
     assert.equal(overlay.getSelectedSlot().id, "scout.model");
     assert.match(overlay.render(100).join("\n"), /Select model for Scout/);
 
-    // Inside model_picker (4 header rows: top border + subtitle + divider + title), y=3 is out of bounds and y=6 (4+2) selects haiku
+    // Inside model_picker (5 header rows: top border + subtitle + divider + title + filter bar), y=3/y=4 are out of bounds and y=7 (5+2) selects haiku
     assert.equal(
       overlay.handleMouse({ type: "click", button: "left", x: 5, y: 3 } as never),
       undefined,
     );
-    overlay.handleMouse({ type: "press", button: "left", x: 5, y: 6 } as never);
-    overlay.handleMouse({ type: "click", button: "left", x: 5, y: 6 } as never);
+    assert.equal(
+      overlay.handleMouse({ type: "click", button: "left", x: 5, y: 4 } as never),
+      undefined,
+    );
+    overlay.handleMouse({ type: "press", button: "left", x: 5, y: 7 } as never);
+    overlay.handleMouse({ type: "click", button: "left", x: 5, y: 7 } as never);
     assert.equal(loadGlobalConfig(opts).models?.scout, "anthropic/claude-haiku-4");
 
     // Fallback select wizard: cancelling reasoning select (undefined) must NOT save the model
@@ -1000,18 +1006,19 @@ describe("unified /troop models SettingsList overlay UI", () => {
       }
     }
 
-    // Pressing Space on main view opens model picker just like Enter
+    // Pressing Space on main view (row 0 = Default (all roles)) opens model picker just like Enter
     overlay.handleInput(" ");
     const pickerLines = overlay.render(80);
     assertBoxGeometry(pickerLines, 80);
-    assert.match(pickerLines.join("\n"), /Select model for Scout/);
+    assert.match(pickerLines.join("\n"), /Select model for Default \(all roles\)/);
+    assert.match(pickerLines.join("\n"), /Filter:/);
 
     // Navigate to Custom input and verify bordered geometry there too
     overlay.handleInput("\x1b[B"); // Custom provider/model...
     overlay.handleInput("\r");
     const customLines = overlay.render(80);
     assertBoxGeometry(customLines, 80);
-    assert.match(customLines.join("\n"), /Custom model for Scout/);
+    assert.match(customLines.join("\n"), /Custom model for Default \(all roles\)/);
 
     // Back out, open picker again, pick reasoning-capable opus, verify reasoning picker box
     overlay.handleInput("\x1b");
@@ -1022,7 +1029,7 @@ describe("unified /troop models SettingsList overlay UI", () => {
     overlay.handleInput("\r");
     const reasoningLines = overlay.render(80);
     assertBoxGeometry(reasoningLines, 80);
-    assert.match(reasoningLines.join("\n"), /Reasoning for Scout/);
+    assert.match(reasoningLines.join("\n"), /Reasoning for Default \(all roles\)/);
 
     // loadEffectiveConfigWithWarnings references /troop models (not removed /troop configure show)
     const cfgPath = resolveGlobalConfigPath(opts);

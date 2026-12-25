@@ -1309,7 +1309,12 @@ describe("TroopController end-to-end & fault-injection suite", () => {
     assert.equal(stallAlerts.length, 1);
     assert.equal(stallAlerts[0].level, "warning");
     assert.match(stallAlerts[0].message, /task "t1"/);
-    assert.match(stallAlerts[0].message, /\/troop pause --stop-active/);
+    assert.match(stallAlerts[0].message, /Inspect "t1" in the tree widget/);
+    assert.match(stallAlerts[0].message, /\/troop stop/);
+    assert.doesNotMatch(
+      stallAlerts[0].message,
+      /\/troop (status|pause|resume|abort)/,
+    );
 
     const events = controller.store.readEvents();
     const stallEvents = events.filter((e) => e.type === "stall_detected");
@@ -2091,11 +2096,15 @@ describe("TroopController end-to-end & fault-injection suite", () => {
     assert.equal(blockerAlerts.length, 1);
     const alertMsg = blockerAlerts[0]!.message;
     assert.equal(alertMsg.includes("\n"), false, "Alert should collapse newlines");
-    assert.match(alertMsg, /… \(run \/troop status t1 for full details\)$/);
+    assert.match(
+      alertMsg,
+      /… \(inspect "t1" in the tree widget or ask Pi in chat for full details\)$/,
+    );
     assert.doesNotMatch(alertMsg, /reported contract_blocker/);
+    assert.doesNotMatch(alertMsg, /\/troop (status|pause|resume|abort)/);
     // Verify the word before the ellipsis is a complete word from the original summary
     const previewMatch = alertMsg.match(
-      /posted contract_blocker: (.+)… \(run \/troop status t1 for full details\)$/,
+      /posted contract_blocker: (.+)… \(inspect "t1" in the tree widget or ask Pi in chat for full details\)$/,
     );
     assert.ok(previewMatch, "Expected truncated preview with ellipsis");
     const previewText = previewMatch[1]!;

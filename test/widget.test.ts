@@ -1843,12 +1843,12 @@ describe("Interactive Focusable TroopTreeWidget, AgentStreamOverlay, and 5-condi
     }
   });
 
-  it("shows collision-free Alt+T hint when agents are live, ↓ / Alt+T when idle, and supports attachTerminalInput + Alt+Down / Option+T entry", () => {
+  it("keeps ↓ visible alongside Alt+T when agents are live, renders compact hints on <60 cols, and supports attachTerminalInput + Alt+Down / Option+T entry", () => {
     const widget = new TroopTreeWidget({
       getNowMs: () => Date.parse("2026-12-19T10:05:30Z"),
     });
 
-    // Active worker -> shows Alt+T tree (collision-free when pi-subagents is live)
+    // Active worker -> keeps ↓ visible alongside Alt+T (↓/Alt+T tree on wide terminals)
     widget.update({
       snapshot: makeSnapshot({
         tasks: [makeTask({ id: "t1", status: "running" })],
@@ -1856,10 +1856,14 @@ describe("Interactive Focusable TroopTreeWidget, AgentStreamOverlay, and 5-condi
       }),
     });
     const activeRoot = widget.render(100)[0]!;
-    assert.match(activeRoot, /Alt\+T tree$/);
-    assert.doesNotMatch(activeRoot, /↓ \/ Alt\+T tree/);
+    assert.match(activeRoot, /↓\/Alt\+T tree$/);
 
-    // Idle / completed run -> shows ↓ / Alt+T tree
+    // Narrower <60 col terminal with active worker still renders a compact hint where space permits
+    const narrowActive52 = widget.render(52)[0]!;
+    assert.ok(measureVisibleWidth(narrowActive52) <= 52);
+    assert.match(narrowActive52, /↓(\/Alt\+T)?$/);
+
+    // Idle / completed run -> shows ↓ / Alt+T tree on wide terminals and compact ↓ hint on <60 cols
     widget.update({
       snapshot: makeSnapshot({
         run: makeRun({ status: "completed" }),
@@ -1869,6 +1873,9 @@ describe("Interactive Focusable TroopTreeWidget, AgentStreamOverlay, and 5-condi
     });
     const idleRoot = widget.render(110)[0]!;
     assert.match(idleRoot, /↓ \/ Alt\+T tree$/);
+    const narrowIdle48 = widget.render(48)[0]!;
+    assert.ok(measureVisibleWidth(narrowIdle48) <= 48);
+    assert.match(narrowIdle48, /↓(\/Alt\+T| tree)?$/);
 
     // shouldEnterTreeOnTerminalInput accepts ↓, Alt+Down (\x1b[1;3B), and macOS Option+T (†)
     const fakeEditorObj = {

@@ -245,10 +245,10 @@ export class TroopController {
         }
         const steerHint =
           isSteerableWorker && info.taskId
-            ? `Use /troop status ${info.taskId}, ask Pi in chat to steer it, /troop pause --stop-active to cancel and retry, or /troop stop.`
+            ? `Inspect "${info.taskId}" in the tree widget (↓/Alt+T), ask Pi in chat to steer it or pause, or run /troop stop to abort.`
             : info.taskId
-              ? `Use /troop status ${info.taskId}, /troop pause --stop-active to cancel and retry, or /troop stop.`
-              : `Use /troop pause --stop-active to cancel and retry, or /troop stop.`;
+              ? `Inspect "${info.taskId}" in the tree widget (↓/Alt+T), ask Pi in chat to pause or retry it, or run /troop stop to abort.`
+              : `Inspect the wave in the tree widget (↓/Alt+T), ask Pi in chat to pause or retry, or run /troop stop to abort.`;
         this.emitAlert(
           `Stall detected: ${targetDesc} has been quiet for ${idleSec}s (${detailParts.join(", ")}). ${steerHint}`,
           "warning",
@@ -395,7 +395,7 @@ export class TroopController {
     const active = findActiveRun(worktree.repoRoot);
     if (active) {
       throw new Error(
-        `Active pi-troop run "${active.id}" (${active.status}) already exists in ${worktree.repoRoot}. Use /troop status, /troop resume, or /troop stop first.`,
+        `Active pi-troop run "${active.id}" (${active.status}) already exists in ${worktree.repoRoot}. Inspect via the tree widget (↓/Alt+T), ask Pi in chat to inspect, pause, or resume it, or run /troop stop to abort.`,
       );
     }
 
