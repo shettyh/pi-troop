@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import {
   normalizeWorkerDifficulty,
   resolveRunConfig,
+  type RunConfigInput,
 } from "./config.ts";
 import type {
   AdvisorAdvice,
@@ -13,10 +14,12 @@ import type {
   BlackboardEntryKind,
   BlackboardEntryStatus,
   BudgetState,
+  IntegratedFileStat,
+  IntegratedSymbolSummary,
+  IntegratedTaskDigest,
   PauseReason,
   ProposalStatus,
   ProposedTask,
-  RunConfig,
   RunStatus,
   RunUsage,
   SwarmRun,
@@ -82,7 +85,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   worktree_branch TEXT,
   candidate_commit_sha TEXT,
   retry_context_json TEXT,
-  steering_notes_json TEXT
+  steering_notes_json TEXT,
+  integrated_digest_json TEXT
 );
 
 CREATE TABLE IF NOT EXISTS attempts (
@@ -243,6 +247,7 @@ export interface TaskRow {
   worktree_branch: string | null;
   candidate_commit_sha: string | null;
   steering_notes_json?: string | null;
+  integrated_digest_json?: string | null;
 }
 
 export interface AttemptRow {
@@ -340,6 +345,7 @@ export function ensureAdditiveColumns(db: DatabaseSync): void {
   ensureColumn("runs", "last_failure_signature", "TEXT");
   ensureColumn("tasks", "retry_context_json", "TEXT");
   ensureColumn("tasks", "steering_notes_json", "TEXT");
+  ensureColumn("tasks", "integrated_digest_json", "TEXT");
   ensureColumn("tasks", "complexity", "TEXT");
   ensureColumn("tasks", "difficulty", "TEXT");
   ensureColumn("tasks", "risk", "TEXT");
@@ -442,7 +448,7 @@ export function rowToSwarmRun(row: RunRow): SwarmRun {
     status: row.status as RunStatus,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
-    config: resolveRunConfig(JSON.parse(row.config_json) as Partial<RunConfig>),
+    config: resolveRunConfig(JSON.parse(row.config_json) as RunConfigInput),
     budget: normalizePersistedBudget(JSON.parse(row.budget_json)),
   };
   if (row.pause_reason !== null) {
@@ -526,6 +532,87 @@ export function rowToAttempt(row: AttemptRow): TaskAttempt {
   return attempt;
 }
 
+function normalizePersistedIntegratedDigest(
+  raw: unknown,
+): IntegratedTaskDigest | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return undefined;
+  }
+  const obj = raw as Record<string, unknown>;
+  const safeNonNegInt = (v: unknown): number =>
+    typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0;
+
+  const changedFiles: IntegratedFileStat[] = [];
+  if (Array.isArray(obj.changedFiles)) {
+    for (const item of obj.changedFiles) {
+      if (typeof item !== "object" || item === null || Array.isArray(item)) {
+        continue;
+      }
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.path !== "string" || rec.path.trim().length === 0) {
+        continue;
+      }
+      const stat: IntegratedFileStat = {
+        path: rec.path.trim(),
+        addedLines: safeNonNegInt(rec.addedLines),
+        deletedLines: safeNonNegInt(rec.deletedLines),
+      };
+      if (
+        typeof rec.previousPath === "string" &&
+        rec.previousPath.trim().length > 0
+      ) {
+        stat.previousPath = rec.previousPath.trim();
+      }
+      if (rec.isBinary === true) {
+        stat.isBinary = true;
+      }
+      changedFiles.push(stat);
+    }
+  }
+
+  const exportedSymbols: IntegratedSymbolSummary[] = [];
+  if (Array.isArray(obj.exportedSymbols)) {
+    for (const item of obj.exportedSymbols) {
+      if (typeof item !== "object" || item === null || Array.isArray(item)) {
+        continue;
+      }
+      const rec = item as Record<string, unknown>;
+      if (
+        typeof rec.file !== "string" ||
+        rec.file.trim().length === 0 ||
+        typeof rec.signature !== "string" ||
+        rec.signature.trim().length === 0
+      ) {
+        continue;
+      }
+      exportedSymbols.push({
+        file: rec.file.trim(),
+        signature: rec.signature.trim(),
+      });
+    }
+  }
+
+  const digest: IntegratedTaskDigest = {
+    changedFiles,
+    exportedSymbols,
+  };
+  if (
+    typeof obj.truncatedFilesCount === "number" &&
+    Number.isFinite(obj.truncatedFilesCount) &&
+    obj.truncatedFilesCount > 0
+  ) {
+    digest.truncatedFilesCount = Math.floor(obj.truncatedFilesCount);
+  }
+  if (
+    typeof obj.truncatedSymbolsCount === "number" &&
+    Number.isFinite(obj.truncatedSymbolsCount) &&
+    obj.truncatedSymbolsCount > 0
+  ) {
+    digest.truncatedSymbolsCount = Math.floor(obj.truncatedSymbolsCount);
+  }
+  return digest;
+}
+
 export function rowToTaskNode(row: TaskRow, attempts: TaskAttempt[]): TaskNode {
   const node: TaskNode = {
     id: row.id,
@@ -591,6 +678,21 @@ export function rowToTaskNode(row: TaskRow, attempts: TaskAttempt[]): TaskNode {
       if (notes.length > 0) {
         node.steeringNotes = notes;
       }
+    }
+  }
+  if (
+    typeof row.integrated_digest_json === "string" &&
+    row.integrated_digest_json.length > 0
+  ) {
+    try {
+      const parsedDigest = normalizePersistedIntegratedDigest(
+        JSON.parse(row.integrated_digest_json),
+      );
+      if (parsedDigest) {
+        node.integratedDigest = parsedDigest;
+      }
+    } catch {
+      // Ignore corrupted integrated digest JSON on read.
     }
   }
   return node;

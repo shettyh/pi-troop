@@ -14,7 +14,10 @@ import { readRepoMemory } from "../repo-memory.ts";
 import {
   evaluateFinalReviewSkip,
   evaluatePerTaskReviewGate,
+  isDocsOnlyPath,
+  isTestFilePath,
   selectReviewLenses,
+  type DiffFileNumstat,
 } from "../review-policy.ts";
 import {
   computeUsedDowngradedTier,
@@ -27,6 +30,9 @@ import {
 } from "../task-lookup.ts";
 import type {
   AttemptOutcome,
+  IntegratedFileStat,
+  IntegratedSymbolSummary,
+  IntegratedTaskDigest,
   PauseReason,
   ReviewLens,
   RunConfig,
@@ -57,6 +63,11 @@ import {
 const MAX_VERIFIER_BACKOFF_MS = 2_000;
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*m/g;
 const MAX_VERIFY_SUMMARY_LINE_CHARS = 140;
+export const INTEGRATED_DIGEST_MAX_BYTES = 1536;
+export const INTEGRATED_DIGEST_MAX_SYMBOLS = 25;
+export const INTEGRATED_DIGEST_MAX_FILES = 25;
+const INTEGRATED_DIGEST_MAX_SIGNATURE_CHARS = 120;
+const INTEGRATED_DIGEST_DIFF_SCAN_MAX_BYTES = 256 * 1024;
 const VERIFY_MISSING_BINARY_OUTPUT_RE =
   /\bcommand not found\b|\bnot recognized as an internal or external command\b|\b(?:sh|bash|zsh|dash|ash|ksh):\s*(?:\d+:\s*)?[^:\n]+:\s*not found\b|\b(?:spawn|execFile)(?:Sync)?\b[^\n]*\bENOENT\b|\bENOENT\b[^\n]*\b(?:spawn|execFile)(?:Sync)?\b/i;
 
@@ -283,6 +294,579 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
   });
 }
 
+export interface ExtractIntegratedTaskDigestInput {
+  diffPatch: string;
+  numstat?: readonly DiffFileNumstat[];
+  maxBytes?: number;
+  maxSymbols?: number;
+  maxFiles?: number;
+}
+
+const TS_JS_EXT_RE = /\.(?:d\.(?:[cm]?ts)|[cm]?ts|tsx|[cm]?js|jsx)$/i;
+const PYTHON_EXT_RE = /\.pyi?$/i;
+const GO_EXT_RE = /\.go$/i;
+const RUST_EXT_RE = /\.rs$/i;
+
+const TS_JS_EXPORT_DECL_RE =
+  /^\s{0,2}(export\s+(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:type|interface|class|function|const|let|var|enum|namespace)\s+[A-Za-z_$][\w$]*.*)$/;
+const TS_JS_EXPORT_REEXPORT_RE =
+  /^\s{0,2}(export\s+(?:type\s+)?(?:\{[^}]+\}|\*(?:\s+as\s+[A-Za-z_$][\w$]*)?)(?:\s+from\s+["'][^"']+["'])?)\s*;?$/;
+const PYTHON_EXPORT_DECL_RE =
+  /^((?:async\s+)?def\s+[A-Za-z][\w]*\b.*|class\s+[A-Za-z][\w]*\b.*)$/;
+const GO_EXPORT_DECL_RE =
+  /^(func\s+(?:\([^)]*\)\s*)?[A-Z][\w]*\s*(?:\[[^\]]*\])?\s*\(.*|type\s+[A-Z][\w]*\b.*)$/;
+const RUST_EXPORT_DECL_RE =
+  /^\s{0,4}(pub(?:\([^)]*\))?\s+(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?(?:extern\s+(?:"[^"]*"\s+)?)?(?:fn|struct|enum|trait|type)\s+[A-Za-z_][\w]*\b.*)$/;
+
+function normalizeDigestPath(raw: string): string {
+  return raw
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^\.\//, "")
+    .replace(/\/+/g, "/");
+}
+
+function unquoteDigestPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed
+      .slice(1, -1)
+      .replace(/\\"/g, '"')
+      .replace(/\\\\/g, "\\");
+  }
+  return trimmed;
+}
+
+function stripTrailingInlineComment(line: string, marker: "//" | "#"): string {
+  let inSingle = false;
+  let inDouble = false;
+  let inBacktick = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (inSingle) {
+      if (ch === "\\" && i + 1 < line.length) i++;
+      else if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === "\\" && i + 1 < line.length) i++;
+      else if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (inBacktick) {
+      if (ch === "\\" && i + 1 < line.length) i++;
+      else if (ch === "`") inBacktick = false;
+      continue;
+    }
+    if (ch === "'") inSingle = true;
+    else if (ch === '"') inDouble = true;
+    else if (ch === "`") inBacktick = true;
+    else if (marker === "//" && ch === "/" && line[i + 1] === "/") {
+      return line.slice(0, i);
+    } else if (marker === "#" && ch === "#") {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function clampSignature(sig: string): string {
+  const collapsed = sig.replace(/\s+/g, " ").trim().replace(/;+$/, "").trim();
+  if (collapsed.length <= INTEGRATED_DIGEST_MAX_SIGNATURE_CHARS) {
+    return collapsed;
+  }
+  return `${collapsed.slice(0, INTEGRATED_DIGEST_MAX_SIGNATURE_CHARS - 3).trimEnd()}...`;
+}
+
+function findTopLevelOpenBraceIndex(sig: string): number {
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let angleDepth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inBacktick = false;
+  for (let i = 0; i < sig.length; i++) {
+    const ch = sig[i]!;
+    if (inSingle) {
+      if (ch === "\\" && i + 1 < sig.length) i++;
+      else if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === "\\" && i + 1 < sig.length) i++;
+      else if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (inBacktick) {
+      if (ch === "\\" && i + 1 < sig.length) i++;
+      else if (ch === "`") inBacktick = false;
+      continue;
+    }
+    if (ch === "'") inSingle = true;
+    else if (ch === '"') inDouble = true;
+    else if (ch === "`") inBacktick = true;
+    else if (ch === "=" && sig[i + 1] === ">") i++;
+    else if (ch === "(") parenDepth++;
+    else if (ch === ")" && parenDepth > 0) parenDepth--;
+    else if (ch === "[") bracketDepth++;
+    else if (ch === "]" && bracketDepth > 0) bracketDepth--;
+    else if (ch === "<") angleDepth++;
+    else if (ch === ">" && angleDepth > 0) angleDepth--;
+    else if (
+      ch === "{" &&
+      parenDepth === 0 &&
+      bracketDepth === 0 &&
+      angleDepth === 0
+    ) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function stripPythonHeaderColonAndBody(sig: string): string {
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < sig.length; i++) {
+    const ch = sig[i]!;
+    if (inSingle) {
+      if (ch === "\\" && i + 1 < sig.length) i++;
+      else if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === "\\" && i + 1 < sig.length) i++;
+      else if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (ch === "'") inSingle = true;
+    else if (ch === '"') inDouble = true;
+    else if (ch === "(") parenDepth++;
+    else if (ch === ")" && parenDepth > 0) parenDepth--;
+    else if (ch === "[") bracketDepth++;
+    else if (ch === "]" && bracketDepth > 0) bracketDepth--;
+    else if (ch === ":" && parenDepth === 0 && bracketDepth === 0) {
+      return sig.slice(0, i).trim();
+    }
+  }
+  return sig.trim();
+}
+
+function extractSymbolSignatureFromAddedLine(
+  filePath: string,
+  rawLine: string,
+): string | null {
+  if (TS_JS_EXT_RE.test(filePath)) {
+    const clean = stripTrailingInlineComment(rawLine, "//").trimEnd();
+    const reexportMatch = TS_JS_EXPORT_REEXPORT_RE.exec(clean);
+    if (reexportMatch) {
+      return clampSignature(reexportMatch[1]!);
+    }
+    const declMatch = TS_JS_EXPORT_DECL_RE.exec(clean);
+    if (!declMatch) return null;
+    let sig = declMatch[1]!.replace(/\s+/g, " ").trim();
+    if (/\b(?:function|class|enum|namespace|interface)\b/.test(sig)) {
+      const braceIdx = findTopLevelOpenBraceIndex(sig);
+      if (braceIdx !== -1) sig = sig.slice(0, braceIdx).trim();
+    } else if (/\b(?:const|let|var)\b/.test(sig)) {
+      const arrowBodyIdx = sig.indexOf("=>");
+      if (arrowBodyIdx !== -1) {
+        sig = sig.slice(0, arrowBodyIdx + 2).trim();
+      } else {
+        const eqIdx = sig.indexOf("=");
+        if (eqIdx !== -1) {
+          const rhs = sig.slice(eqIdx + 1).trim();
+          if (
+            rhs.length === 0 ||
+            rhs.startsWith("{") ||
+            rhs.startsWith("[") ||
+            rhs.startsWith("(") ||
+            rhs.startsWith("new ") ||
+            rhs.startsWith("function") ||
+            rhs.startsWith("async ") ||
+            sig.length > 80
+          ) {
+            sig = sig.slice(0, eqIdx).trim();
+          }
+        }
+      }
+    } else if (/\btype\b/.test(sig)) {
+      if (sig.endsWith("=")) {
+        sig = sig.slice(0, -1).trim();
+      } else if (sig.endsWith("{")) {
+        sig = sig.slice(0, -1).trim();
+      }
+    }
+    return sig.length > 0 ? clampSignature(sig) : null;
+  }
+
+  if (PYTHON_EXT_RE.test(filePath)) {
+    const clean = stripTrailingInlineComment(rawLine, "#").trimEnd();
+    const match = PYTHON_EXPORT_DECL_RE.exec(clean);
+    if (!match) return null;
+    const sig = stripPythonHeaderColonAndBody(match[1]!);
+    return sig.length > 0 ? clampSignature(sig) : null;
+  }
+
+  if (GO_EXT_RE.test(filePath)) {
+    const clean = stripTrailingInlineComment(rawLine, "//").trimEnd();
+    const match = GO_EXPORT_DECL_RE.exec(clean);
+    if (!match) return null;
+    let sig = match[1]!.trim();
+    const braceIdx = findTopLevelOpenBraceIndex(sig);
+    if (braceIdx !== -1) sig = sig.slice(0, braceIdx).trim();
+    return sig.length > 0 ? clampSignature(sig) : null;
+  }
+
+  if (RUST_EXT_RE.test(filePath)) {
+    const clean = stripTrailingInlineComment(rawLine, "//").trimEnd();
+    const match = RUST_EXPORT_DECL_RE.exec(clean);
+    if (!match) return null;
+    let sig = match[1]!.trim();
+    const braceIdx = findTopLevelOpenBraceIndex(sig);
+    if (braceIdx !== -1) sig = sig.slice(0, braceIdx).trim();
+    return sig.length > 0 ? clampSignature(sig) : null;
+  }
+
+  return null;
+}
+
+function parsePatchFilesForDigest(diffPatch: string): Array<{
+  path: string;
+  previousPath?: string;
+  addedLines: number;
+  deletedLines: number;
+  isBinary: boolean;
+  addedContentLines: string[];
+}> {
+  if (!diffPatch || diffPatch.trim().length === 0) return [];
+  const lines = diffPatch.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+  const out: Array<{
+    path: string;
+    previousPath?: string;
+    addedLines: number;
+    deletedLines: number;
+    isBinary: boolean;
+    addedContentLines: string[];
+  }> = [];
+
+  let current: {
+    aPath?: string;
+    bPath?: string;
+    renameTo?: string;
+    addedLines: number;
+    deletedLines: number;
+    isBinary: boolean;
+    inHunk: boolean;
+    addedContentLines: string[];
+  } | null = null;
+
+  const flush = (): void => {
+    if (!current) return;
+    const resolved =
+      current.renameTo && current.renameTo !== "/dev/null"
+        ? current.renameTo
+        : current.bPath && current.bPath !== "/dev/null"
+          ? current.bPath
+          : current.aPath && current.aPath !== "/dev/null"
+            ? current.aPath
+            : undefined;
+    if (resolved) {
+      const previousPath =
+        current.aPath &&
+        current.aPath !== "/dev/null" &&
+        current.aPath !== resolved
+          ? current.aPath
+          : undefined;
+      out.push({
+        path: resolved,
+        ...(previousPath ? { previousPath } : {}),
+        addedLines: current.addedLines,
+        deletedLines: current.deletedLines,
+        isBinary: current.isBinary,
+        addedContentLines: current.addedContentLines,
+      });
+    }
+    current = null;
+  };
+
+  const cleanHeader = (raw: string, prefix: "a" | "b"): string | undefined => {
+    const withoutTab = raw.split("\t")[0] ?? "";
+    const unq = unquoteDigestPath(withoutTab);
+    if (!unq) return undefined;
+    if (unq === "/dev/null") return "/dev/null";
+    const stripped = unq.startsWith(`${prefix}/`) ? unq.slice(2) : unq;
+    const norm = normalizeDigestPath(stripped);
+    return norm.length > 0 ? norm : undefined;
+  };
+
+  for (const line of lines) {
+    if (line.startsWith("diff --git ")) {
+      flush();
+      current = {
+        addedLines: 0,
+        deletedLines: 0,
+        isBinary: false,
+        inHunk: false,
+        addedContentLines: [],
+      };
+      const rest = line.slice("diff --git ".length).trim();
+      const bIdx = rest.lastIndexOf(" b/");
+      if (bIdx !== -1) {
+        current.aPath = cleanHeader(rest.slice(0, bIdx), "a");
+        current.bPath = cleanHeader(rest.slice(bIdx + 1), "b");
+      }
+      continue;
+    }
+    if (
+      line === "GIT binary patch" ||
+      (line.startsWith("Binary files ") && line.endsWith(" differ"))
+    ) {
+      if (!current) {
+        current = {
+          addedLines: 0,
+          deletedLines: 0,
+          isBinary: true,
+          inHunk: false,
+          addedContentLines: [],
+        };
+      }
+      current.isBinary = true;
+      current.inHunk = false;
+      continue;
+    }
+    if (line.startsWith("@@ ")) {
+      if (!current) {
+        current = {
+          addedLines: 0,
+          deletedLines: 0,
+          isBinary: false,
+          inHunk: true,
+          addedContentLines: [],
+        };
+      }
+      current.inHunk = true;
+      continue;
+    }
+    if (!current || !current.inHunk) {
+      if (line.startsWith("rename from ")) {
+        if (current) {
+          current.aPath = normalizeDigestPath(
+            unquoteDigestPath(line.slice("rename from ".length)),
+          );
+        }
+        continue;
+      }
+      if (line.startsWith("rename to ")) {
+        if (current) {
+          current.renameTo = normalizeDigestPath(
+            unquoteDigestPath(line.slice("rename to ".length)),
+          );
+        }
+        continue;
+      }
+      if (line.startsWith("--- ")) {
+        if (!current) {
+          current = {
+            addedLines: 0,
+            deletedLines: 0,
+            isBinary: false,
+            inHunk: false,
+            addedContentLines: [],
+          };
+        }
+        current.aPath = cleanHeader(line.slice(4), "a");
+        continue;
+      }
+      if (line.startsWith("+++ ")) {
+        if (!current) {
+          current = {
+            addedLines: 0,
+            deletedLines: 0,
+            isBinary: false,
+            inHunk: false,
+            addedContentLines: [],
+          };
+        }
+        current.bPath = cleanHeader(line.slice(4), "b");
+        continue;
+      }
+      continue;
+    }
+
+    if (current.isBinary) continue;
+    if (line.startsWith("+")) {
+      current.addedLines += 1;
+      current.addedContentLines.push(line.slice(1));
+    } else if (line.startsWith("-")) {
+      current.deletedLines += 1;
+    }
+  }
+  flush();
+  return out;
+}
+
+/**
+ * Deterministically extracts a compact, byte-bounded `IntegratedTaskDigest`
+ * from an integrated task's diff (`--numstat` + added exported symbol signatures)
+ * with zero extra LLM calls.
+ */
+export function extractIntegratedTaskDigest(
+  input: ExtractIntegratedTaskDigestInput,
+): IntegratedTaskDigest {
+  const maxBytes = Math.max(
+    64,
+    Math.floor(input.maxBytes ?? INTEGRATED_DIGEST_MAX_BYTES),
+  );
+  const maxSymbols = Math.max(
+    0,
+    Math.floor(input.maxSymbols ?? INTEGRATED_DIGEST_MAX_SYMBOLS),
+  );
+  const maxFiles = Math.max(
+    0,
+    Math.floor(input.maxFiles ?? INTEGRATED_DIGEST_MAX_FILES),
+  );
+
+  const patchSections = parsePatchFilesForDigest(input.diffPatch);
+
+  // 1. Build canonical file stats list (prefer authoritative --numstat when provided)
+  const rawFiles: IntegratedFileStat[] = [];
+  const seenFilePaths = new Set<string>();
+  if (input.numstat && input.numstat.length > 0) {
+    for (const entry of input.numstat) {
+      const normPath = normalizeDigestPath(entry.path);
+      if (!normPath || seenFilePaths.has(normPath)) continue;
+      seenFilePaths.add(normPath);
+      const stat: IntegratedFileStat = {
+        path: normPath,
+        addedLines: Math.max(0, Math.floor(entry.addedLines)),
+        deletedLines: Math.max(0, Math.floor(entry.deletedLines)),
+      };
+      if (entry.previousPath) {
+        const normPrev = normalizeDigestPath(entry.previousPath);
+        if (normPrev && normPrev !== normPath) {
+          stat.previousPath = normPrev;
+        }
+      }
+      if (entry.isBinary) {
+        stat.isBinary = true;
+      }
+      rawFiles.push(stat);
+    }
+  } else {
+    for (const section of patchSections) {
+      if (seenFilePaths.has(section.path)) continue;
+      seenFilePaths.add(section.path);
+      const stat: IntegratedFileStat = {
+        path: section.path,
+        addedLines: section.addedLines,
+        deletedLines: section.deletedLines,
+      };
+      if (section.previousPath) {
+        stat.previousPath = section.previousPath;
+      }
+      if (section.isBinary) {
+        stat.isBinary = true;
+      }
+      rawFiles.push(stat);
+    }
+  }
+
+  // 2. Deterministically extract exported symbol signatures from added non-test/non-docs lines
+  const rawSymbols: IntegratedSymbolSummary[] = [];
+  const seenSymbolKeys = new Set<string>();
+  for (const section of patchSections) {
+    if (
+      section.isBinary ||
+      isDocsOnlyPath(section.path) ||
+      isTestFilePath(section.path)
+    ) {
+      continue;
+    }
+    for (const addedLine of section.addedContentLines) {
+      const signature = extractSymbolSignatureFromAddedLine(
+        section.path,
+        addedLine,
+      );
+      if (!signature) continue;
+      const dedupeKey = `${section.path}\0${signature}`;
+      if (seenSymbolKeys.has(dedupeKey)) continue;
+      seenSymbolKeys.add(dedupeKey);
+      rawSymbols.push({ file: section.path, signature });
+    }
+  }
+
+  // 3. Enforce strict file count, symbol count, and serialized UTF-8 byte budget
+  const buildCandidate = (
+    files: IntegratedFileStat[],
+    symbols: IntegratedSymbolSummary[],
+  ): IntegratedTaskDigest => {
+    const truncatedFilesCount = rawFiles.length - files.length;
+    const truncatedSymbolsCount = rawSymbols.length - symbols.length;
+    const digest: IntegratedTaskDigest = {
+      changedFiles: files,
+      exportedSymbols: symbols,
+    };
+    if (truncatedFilesCount > 0) {
+      digest.truncatedFilesCount = truncatedFilesCount;
+    }
+    if (truncatedSymbolsCount > 0) {
+      digest.truncatedSymbolsCount = truncatedSymbolsCount;
+    }
+    return digest;
+  };
+
+  const fits = (
+    files: IntegratedFileStat[],
+    symbols: IntegratedSymbolSummary[],
+  ): boolean =>
+    Buffer.byteLength(
+      JSON.stringify(buildCandidate(files, symbols)),
+      "utf8",
+    ) <= maxBytes;
+
+  const selectedFiles: IntegratedFileStat[] = [];
+  const selectedSymbols: IntegratedSymbolSummary[] = [];
+
+  // Reserve room for exported symbols when both files and symbols are present
+  const fileByteSoftLimit =
+    rawSymbols.length > 0 && maxSymbols > 0
+      ? Math.max(128, Math.floor(maxBytes * 0.55))
+      : maxBytes;
+
+  for (const file of rawFiles) {
+    if (selectedFiles.length >= maxFiles) break;
+    const nextFiles = [...selectedFiles, file];
+    const nextBytes = Buffer.byteLength(
+      JSON.stringify(buildCandidate(nextFiles, selectedSymbols)),
+      "utf8",
+    );
+    if (nextBytes > maxBytes) break;
+    if (selectedFiles.length > 0 && nextBytes > fileByteSoftLimit) break;
+    selectedFiles.push(file);
+  }
+
+  for (const sym of rawSymbols) {
+    if (selectedSymbols.length >= maxSymbols) break;
+    const nextSymbols = [...selectedSymbols, sym];
+    if (!fits(selectedFiles, nextSymbols)) break;
+    selectedSymbols.push(sym);
+  }
+
+  // If room remains after symbols, backfill any skipped files up to maxFiles/maxBytes
+  if (selectedFiles.length < Math.min(rawFiles.length, maxFiles)) {
+    for (let i = selectedFiles.length; i < Math.min(rawFiles.length, maxFiles); i++) {
+      const nextFiles = [...selectedFiles, rawFiles[i]!];
+      if (!fits(nextFiles, selectedSymbols)) break;
+      selectedFiles.push(rawFiles[i]!);
+    }
+  }
+
+  return buildCandidate(selectedFiles, selectedSymbols);
+}
+
 /**
  * Shared post-CAS SQLite commit & pruning routine for both Step 5 integration
  * and split-brain cold-start recovery.
@@ -301,6 +885,8 @@ export async function commitIntegratedTask(
     workerHeadSha: string | undefined;
     summary: string;
     verdict?: VerifierVerdict;
+    diffText?: string;
+    integratedDigest?: IntegratedTaskDigest;
     difficulty?: WorkerDifficulty;
     modelUsed?: string;
     thinkingUsed?: string;
@@ -309,6 +895,55 @@ export async function commitIntegratedTask(
   },
 ): Promise<void> {
   const { task, attemptNum } = args;
+
+  let resolvedDigest: IntegratedTaskDigest | undefined = args.integratedDigest;
+  if (!resolvedDigest) {
+    try {
+      if (args.expectedIntegrationSha !== args.newIntegrationSha) {
+        const diffInfo = await host.worktree.diffStatAndPatch(
+          args.expectedIntegrationSha,
+          args.newIntegrationSha,
+          INTEGRATED_DIGEST_DIFF_SCAN_MAX_BYTES,
+        );
+        const extracted = extractIntegratedTaskDigest({
+          diffPatch: diffInfo.patch || args.diffText || "",
+          numstat: diffInfo.numstat,
+        });
+        if (
+          extracted.changedFiles.length > 0 ||
+          extracted.exportedSymbols.length > 0
+        ) {
+          resolvedDigest = extracted;
+        }
+      } else if (args.diffText && args.diffText.trim().length > 0) {
+        const extracted = extractIntegratedTaskDigest({
+          diffPatch: args.diffText,
+        });
+        if (
+          extracted.changedFiles.length > 0 ||
+          extracted.exportedSymbols.length > 0
+        ) {
+          resolvedDigest = extracted;
+        }
+      }
+    } catch {
+      if (args.diffText && args.diffText.trim().length > 0) {
+        try {
+          const fallback = extractIntegratedTaskDigest({
+            diffPatch: args.diffText,
+          });
+          if (
+            fallback.changedFiles.length > 0 ||
+            fallback.exportedSymbols.length > 0
+          ) {
+            resolvedDigest = fallback;
+          }
+        } catch {
+          // Best-effort digest extraction must never block Step 5 integration.
+        }
+      }
+    }
+  }
 
   const commit = () => {
     const currentRun = host.requireRun();
@@ -347,6 +982,9 @@ export async function commitIntegratedTask(
         activeRunId: null,
         pendingSpawnRequestId: null,
         integratedContractVersion: args.contractVersion,
+        ...(resolvedDigest !== undefined
+          ? { integratedDigest: resolvedDigest }
+          : {}),
       });
       const committedCount = host.store.commitAttemptBlackboard(
         task.id,
@@ -1003,6 +1641,9 @@ export async function runMergeLane(
     taskOwnedPaths: gateSnap.liveTask.ownedPaths,
     taskAcceptanceCriteria: gateSnap.liveTask.acceptanceCriteria,
     perMergeVerifyCommandsRan: allStep3Cmds.length,
+    perMergeVerifyPassed:
+      allStep3Cmds.length > 0 &&
+      passedStep3VerifyCommands.length === allStep3Cmds.length,
     priorFailedAttemptCount: countFailedAttempts(gateSnap.liveTask),
     steeringNotesCount: gateSnap.liveTask.steeringNotes?.length ?? 0,
     contractVersion: gateSnap.liveRun.contractVersion,
@@ -1258,6 +1899,7 @@ export async function runMergeLane(
     workerHeadSha: snap.workerHeadSha,
     summary: "Integrated cleanly onto integration branch",
     verdict: finalVerdict,
+    diffText,
     difficulty: meta.difficulty,
     modelUsed: meta.modelUsed,
     thinkingUsed: meta.thinkingUsed,

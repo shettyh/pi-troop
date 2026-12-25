@@ -7,6 +7,8 @@ import { formatAdvisorOutputInstructions } from "./schemas.ts";
 import type {
   AdvisorAdvice,
   BlackboardEntry,
+  IntegratedFileStat,
+  IntegratedTaskDigest,
   PauseReason,
   ProposedTask,
   ReviewLens,
@@ -67,10 +69,64 @@ function formatPassedVerifyCommandsSection(
   ].join("\n");
 }
 
-function buildUpstreamDependencyHandoffsSection(
+function formatIntegratedFileStat(file: IntegratedFileStat): string {
+  const pathPart = file.previousPath
+    ? `\`${file.previousPath}\` -> \`${file.path}\``
+    : `\`${file.path}\``;
+  if (file.isBinary) {
+    return `${pathPart} (binary)`;
+  }
+  return `${pathPart} (+${file.addedLines}/-${file.deletedLines})`;
+}
+
+function formatIntegratedDigestHandoffLines(
+  digest: IntegratedTaskDigest,
+): string[] {
+  const lines: string[] = [];
+  if (digest.changedFiles.length > 0) {
+    const fileParts = digest.changedFiles.map(formatIntegratedFileStat);
+    if (digest.truncatedFilesCount && digest.truncatedFilesCount > 0) {
+      fileParts.push(`+${digest.truncatedFilesCount} more file(s)`);
+    }
+    lines.push(`  - Verified integrated changes: ${fileParts.join(", ")}`);
+  } else if (digest.exportedSymbols.length > 0) {
+    lines.push(`  - Verified integrated changes:`);
+  }
+
+  if (digest.exportedSymbols.length > 0) {
+    const byFile = new Map<string, string[]>();
+    for (const sym of digest.exportedSymbols) {
+      let list = byFile.get(sym.file);
+      if (!list) {
+        list = [];
+        byFile.set(sym.file, list);
+      }
+      list.push(`\`${sym.signature}\``);
+    }
+    const truncatedSuffix =
+      digest.truncatedSymbolsCount && digest.truncatedSymbolsCount > 0
+        ? ` (+${digest.truncatedSymbolsCount} more)`
+        : "";
+    if (byFile.size === 1) {
+      const [[file, syms]] = Array.from(byFile.entries());
+      lines.push(
+        `  - Exported symbols (\`${file}\`): ${syms.join(", ")}${truncatedSuffix}`,
+      );
+    } else {
+      lines.push(`  - Exported symbols${truncatedSuffix}:`);
+      for (const [file, syms] of byFile.entries()) {
+        lines.push(`    - \`${file}\`: ${syms.join(", ")}`);
+      }
+    }
+  }
+  return lines;
+}
+
+export function buildUpstreamDependencyHandoffsSection(
   task: TaskNode,
   allTasks: readonly TaskNode[],
   blackboardEntries: readonly BlackboardEntry[],
+  upstreamDigests?: Readonly<Record<string, IntegratedTaskDigest>>,
 ): string | null {
   if (task.dependsOn.length === 0) return null;
   const depSet = new Set(task.dependsOn);
@@ -83,6 +139,13 @@ function buildUpstreamDependencyHandoffsSection(
   for (const dep of integratedDeps) {
     const owned = dep.ownedPaths.map((p) => `\`${p}\``).join(", ");
     lines.push(`- **${dep.id}** — ${dep.title} | owned: ${owned}`);
+    const digest = upstreamDigests?.[dep.id] ?? dep.integratedDigest;
+    if (
+      digest &&
+      (digest.changedFiles.length > 0 || digest.exportedSymbols.length > 0)
+    ) {
+      lines.push(...formatIntegratedDigestHandoffLines(digest));
+    }
     const notes = blackboardEntries
       .filter(
         (e) =>
@@ -216,6 +279,7 @@ export interface WorkerPromptInput {
   contractsMarkdown: string;
   allTasks: readonly TaskNode[];
   blackboardEntries: readonly BlackboardEntry[];
+  upstreamDigests?: Readonly<Record<string, IntegratedTaskDigest>>;
   subdirPrefix?: string;
   retryContext?: WorkerRetryContext;
   contractAmendedNote?: string;
@@ -493,6 +557,7 @@ export function buildWorkerPrompt(input: WorkerPromptInput): string {
     task,
     allTasks,
     blackboardEntries,
+    input.upstreamDigests,
   );
   if (upstreamHandoffsSection) {
     sections.push(upstreamHandoffsSection);

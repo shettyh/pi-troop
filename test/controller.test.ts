@@ -2125,7 +2125,7 @@ describe("TroopController end-to-end & fault-injection suite", () => {
     assert.equal(pendingBlockers[0]!.summary, longBlockerSummary);
   });
 
-  it("22. omits toolBudget on verifier delegations by default and passes configured budgets when set", async () => {
+  it("22. passes sensible default toolBudget on verifier delegations, supports explicit null unlimited opt-out, and passes configured budgets when set", async () => {
     const simpleTasks: CreateFromPlanTaskInput[] = [
       {
         id: "t1",
@@ -2139,7 +2139,7 @@ describe("TroopController end-to-end & fault-injection suite", () => {
 
     const runWithBudget = async (
       goal: string,
-      verifierToolBudget?: { soft?: number; hard: number },
+      verifierToolBudget?: { soft?: number; hard: number } | null,
     ): Promise<SpawnRequest> => {
       const { repoRoot, cacheRoot } = initTempGitRepo();
       const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
@@ -2168,7 +2168,16 @@ describe("TroopController end-to-end & fault-injection suite", () => {
           repoRoot,
           runner,
           worktreeManager: wm,
-          ...(verifierToolBudget ? { config: { verifierToolBudget } } : {}),
+          ...(verifierToolBudget !== undefined
+            ? {
+                config: {
+                  verifierToolBudget: verifierToolBudget as unknown as {
+                    soft?: number;
+                    hard: number;
+                  },
+                },
+              }
+            : {}),
         },
       );
       const settled = await controller.waitUntilSettled();
@@ -2179,9 +2188,17 @@ describe("TroopController end-to-end & fault-injection suite", () => {
       return verifierReq;
     };
 
-    // Case A: Default (unlimited) -> toolBudget key must be completely omitted
-    const defaultReq = await runWithBudget("Unlimited budgets test");
-    assert.equal("toolBudget" in defaultReq, false);
+    // Case A: Default -> sensible bounded default cap ({ soft: 20, hard: 25 })
+    const defaultReq = await runWithBudget("Default bounded verifier budget test");
+    assert.deepEqual(defaultReq.toolBudget, {
+      soft: 20,
+      hard: 25,
+      block: ["read", "grep", "find", "ls"],
+    });
+
+    // Case A2: Explicit null opt-out -> unlimited (toolBudget key completely omitted)
+    const unlimitedReq = await runWithBudget("Explicit unlimited verifier budget", null);
+    assert.equal("toolBudget" in unlimitedReq, false);
 
     // Case B: Configured hard-only budget
     const hardOnlyReq = await runWithBudget("Hard-only verifier budget", { hard: 15 });

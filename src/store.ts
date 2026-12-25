@@ -21,6 +21,7 @@ import {
   isValidWorkerDifficulty,
   resolveRunConfig,
   sha256,
+  type RunConfigInput,
 } from "./config.ts";
 import { validateDag } from "./dag.ts";
 import { writeFileAtomic } from "./io.ts";
@@ -49,6 +50,7 @@ import type {
   BlackboardEntryKind,
   BlackboardEntryStatus,
   BudgetState,
+  IntegratedTaskDigest,
   PauseReason,
   ProposalStatus,
   ProposedTask,
@@ -81,7 +83,7 @@ const TERMINAL_RUN_STATUSES: ReadonlySet<RunStatus> = new Set([
 export interface CreateRunInput {
   goal: string;
   baseCommit: string;
-  config?: Partial<RunConfig>;
+  config?: RunConfigInput;
   status?: RunStatus;
   pauseReason?: PauseReason;
   targetBranch?: string;
@@ -143,6 +145,7 @@ export interface TaskNodeInput {
   worktreeBranch?: string;
   candidateCommitSha?: string;
   steeringNotes?: string[];
+  integratedDigest?: IntegratedTaskDigest;
 }
 
 export interface UpdateTaskPatch {
@@ -172,6 +175,7 @@ export interface UpdateTaskPatch {
   worktreeBranch?: string | null;
   candidateCommitSha?: string | null;
   steeringNotes?: string[] | null;
+  integratedDigest?: IntegratedTaskDigest | null;
 }
 
 export interface AddTaskOptions extends PathMatchOptions {
@@ -331,7 +335,24 @@ const TASK_PATCH_COLUMNS: ReadonlyArray<
   ["worktreeBranch", "worktree_branch", "nullable"],
   ["candidateCommitSha", "candidate_commit_sha", "nullable"],
   ["steeringNotes", "steering_notes_json", "nullable_json"],
+  ["integratedDigest", "integrated_digest_json", "nullable_json"],
 ];
+
+/**
+ * Serializes a resolved RunConfig for SQLite persistence, preserving explicit
+ * unlimited opt-outs (`scoutToolBudget === undefined` / `verifierToolBudget === undefined`)
+ * as JSON `null` so reloading via `resolveRunConfig` never silently re-applies defaults.
+ */
+function serializeRunConfigForStore(config: RunConfig): string {
+  const payload: Record<string, unknown> = { ...config };
+  if (config.scoutToolBudget === undefined) {
+    payload.scoutToolBudget = null;
+  }
+  if (config.verifierToolBudget === undefined) {
+    payload.verifierToolBudget = null;
+  }
+  return JSON.stringify(payload);
+}
 
 export class TroopStore {
   readonly repoRoot: string;
@@ -501,7 +522,7 @@ export class TroopStore {
           run.autoAmendmentsUsed ?? 0,
           run.advisorCallsUsed ?? 0,
           run.lastFailureSignature ?? null,
-          JSON.stringify(run.config),
+          serializeRunConfigForStore(run.config),
           JSON.stringify(run.budget),
           run.createdAt,
           run.updatedAt,
@@ -603,7 +624,7 @@ export class TroopStore {
           next.autoAmendmentsUsed ?? 0,
           next.advisorCallsUsed ?? 0,
           next.lastFailureSignature ?? null,
-          JSON.stringify(next.config),
+          serializeRunConfigForStore(next.config),
           JSON.stringify(next.budget),
           next.updatedAt,
           this.runId,
@@ -788,8 +809,8 @@ export class TroopStore {
           integrated_contract_version, retry_reset_attempt,
           pending_spawn_request_id, active_run_id, attempt_base_sha,
           worktree_path, worktree_branch, candidate_commit_sha,
-          steering_notes_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          steering_notes_json, integrated_digest_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
 
       for (const task of tasks) {
@@ -845,6 +866,9 @@ export class TroopStore {
           task.candidateCommitSha ?? null,
           task.steeringNotes && task.steeringNotes.length > 0
             ? JSON.stringify(task.steeringNotes)
+            : null,
+          task.integratedDigest !== undefined
+            ? JSON.stringify(task.integratedDigest)
             : null,
         );
       }

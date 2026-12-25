@@ -105,6 +105,24 @@ export const VALID_ROLES = Object.freeze([
 
 export const DEFAULT_MAX_ADVISOR_CALLS_PER_RUN = 3;
 
+export const DEFAULT_SCOUT_TOOL_BUDGET: Readonly<ToolBudget> = Object.freeze({
+  soft: 20,
+  hard: 25,
+});
+
+export const DEFAULT_VERIFIER_TOOL_BUDGET: Readonly<ToolBudget> = Object.freeze({
+  soft: 20,
+  hard: 25,
+});
+
+export type RunConfigInput = Omit<
+  Partial<RunConfig>,
+  "scoutToolBudget" | "verifierToolBudget"
+> & {
+  scoutToolBudget?: ToolBudget | null;
+  verifierToolBudget?: ToolBudget | null;
+};
+
 /** Maximum timeoutMs accepted by both pi-subagents delegation and RPC spawn paths (INT32_MAX, ~24.85 days). */
 export const MAX_SUBAGENT_TIMEOUT_MS = 2_147_483_647;
 
@@ -124,6 +142,8 @@ export const DEFAULT_RUN_CONFIG: Readonly<RunConfig> = Object.freeze({
   maxAutoRemediations: 5,
   maxAutoAmendments: 3,
   maxAdvisorCallsPerRun: DEFAULT_MAX_ADVISOR_CALLS_PER_RUN,
+  scoutToolBudget: DEFAULT_SCOUT_TOOL_BUDGET,
+  verifierToolBudget: DEFAULT_VERIFIER_TOOL_BUDGET,
   stallTimeoutMs: 300_000,
   perMergeVerifyCommands: Object.freeze([]) as unknown as string[],
   finalVerifyCommands: Object.freeze([]) as unknown as string[],
@@ -477,7 +497,14 @@ function assertNonNegativeInteger(value: unknown, field: string): number {
   return value;
 }
 
-export function resolveRunConfig(partial?: Partial<RunConfig>): RunConfig {
+const RESOLVED_RUN_CONFIG_BRAND = Symbol("pi-troop.resolvedRunConfig");
+
+export function resolveRunConfig(partial?: RunConfigInput): RunConfig {
+  const isAlreadyResolved = Boolean(
+    partial &&
+      (partial as Record<PropertyKey, unknown>)[RESOLVED_RUN_CONFIG_BRAND] ===
+        true,
+  );
   const maxConcurrency =
     partial?.maxConcurrency ?? DEFAULT_RUN_CONFIG.maxConcurrency;
   const maxQueuedForMerge = partial?.maxQueuedForMerge ?? maxConcurrency;
@@ -598,22 +625,30 @@ export function resolveRunConfig(partial?: Partial<RunConfig>): RunConfig {
   };
 
   if (
-    partial?.scoutToolBudget !== undefined &&
-    partial.scoutToolBudget !== null
+    partial?.scoutToolBudget === null ||
+    (isAlreadyResolved && partial?.scoutToolBudget === undefined)
   ) {
+    // Explicit null (or already-resolved unlimited config) opts out to unlimited scout tool calls.
+  } else if (partial?.scoutToolBudget !== undefined) {
     config.scoutToolBudget = validateToolBudget(
       partial.scoutToolBudget,
       "scoutToolBudget",
     );
+  } else {
+    config.scoutToolBudget = { ...DEFAULT_SCOUT_TOOL_BUDGET };
   }
   if (
-    partial?.verifierToolBudget !== undefined &&
-    partial.verifierToolBudget !== null
+    partial?.verifierToolBudget === null ||
+    (isAlreadyResolved && partial?.verifierToolBudget === undefined)
   ) {
+    // Explicit null (or already-resolved unlimited config) opts out to unlimited verifier tool calls.
+  } else if (partial?.verifierToolBudget !== undefined) {
     config.verifierToolBudget = validateToolBudget(
       partial.verifierToolBudget,
       "verifierToolBudget",
     );
+  } else {
+    config.verifierToolBudget = { ...DEFAULT_VERIFIER_TOOL_BUDGET };
   }
   if (
     partial?.maxTotalSpawns !== undefined &&
@@ -697,6 +732,13 @@ export function resolveRunConfig(partial?: Partial<RunConfig>): RunConfig {
   if (advisorModel !== undefined) {
     config.advisorModel = advisorModel;
   }
+
+  Object.defineProperty(config, RESOLVED_RUN_CONFIG_BRAND, {
+    value: true,
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
 
   return config;
 }
